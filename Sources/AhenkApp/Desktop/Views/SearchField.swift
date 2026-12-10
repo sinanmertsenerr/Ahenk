@@ -59,6 +59,8 @@ struct SearchField: View {
         }
         .animation(.easeOut(duration: 0.15), value: model.search.isLoading)
         .animation(.easeOut(duration: 0.15), value: model.query.isEmpty)
+        // The keyboard is in the field: the source's search gets ready.
+        .onChange(of: isFocused) { if isFocused { model.prepareSearch() } }
         .onChange(of: model.focusRequest) {
             isFocused = true
         }

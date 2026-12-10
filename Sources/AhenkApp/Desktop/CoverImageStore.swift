@@ -13,17 +13,20 @@ final class CoverImageStore {
         /// A song that played: its stored cover when there is no artwork.
         var origin: Track?
         var pixelSize: Int
+        /// The picture as it is (a video's wide frame), not cut square.
+        var isWhole = false
 
         var key: String {
-            if let artwork { return artwork.cacheKey(pixelSize: pixelSize) }
+            if let artwork { return artwork.cacheKey(pixelSize: pixelSize) + (isWhole ? "|whole" : "") }
             if let origin { return "origin:\(origin.source.rawValue):\(origin.id)@\(pixelSize)" }
             return "none"
         }
 
-        init(song: CatalogSong, pixelSize: Int) {
+        init(song: CatalogSong, pixelSize: Int, isWhole: Bool = false) {
             artwork = song.artwork
             origin = song.origin
             self.pixelSize = pixelSize
+            self.isWhole = isWhole
         }
 
         init(artwork: CatalogArtwork?, pixelSize: Int) {
@@ -83,7 +86,7 @@ final class CoverImageStore {
             }.value
             return image.map { NSImage(cgImage: $0.image, size: .zero) }
         case .remote(let url)?:
-            return await remote(url: request.artwork?.url(pixelSize: size) ?? url, pixelSize: size)
+            return await remote(url: request.artwork?.url(pixelSize: size) ?? url, pixelSize: size, whole: request.isWhole)
         case nil:
             guard let origin = request.origin else { return nil }
             if origin.source == .demo, let demo, let artwork = await demo.artwork(for: origin, pixelSize: size) {
@@ -106,7 +109,7 @@ final class CoverImageStore {
         }
     }
 
-    private func remote(url: URL, pixelSize: Int) async -> NSImage? {
+    private func remote(url: URL, pixelSize: Int, whole: Bool = false) async -> NSImage? {
         let key = "url:" + url.absoluteString
         var data = disk?.data(forKey: key)
         if data == nil {
@@ -118,7 +121,8 @@ final class CoverImageStore {
         }
         guard let data else { return nil }
         let decoded = await Task.detached(priority: .utility) {
-            ArtworkImageDecoder.decodeSquare(data, maxPixelSize: pixelSize).map { SendableImage(image: $0.image) }
+            (whole ? ArtworkImageDecoder.decodeWhole(data, maxPixelSize: pixelSize) : ArtworkImageDecoder.decodeSquare(data, maxPixelSize: pixelSize))
+                .map { SendableImage(image: $0.image) }
         }.value
         return decoded.map { NSImage(cgImage: $0.image, size: .zero) }
     }
@@ -261,7 +265,8 @@ extension EnvironmentValues {
 /// album's colours stands in while it loads.
 struct CoverArt: View {
     let request: CoverImageStore.Request
-    var side: CGFloat
+    var width: CGFloat
+    var height: CGFloat
     var cornerRadius: CGFloat
 
     @Environment(\.coverImages) private var store
@@ -269,13 +274,23 @@ struct CoverArt: View {
 
     init(song: CatalogSong, side: CGFloat, cornerRadius: CGFloat, scale: CGFloat = 2) {
         request = CoverImageStore.Request(song: song, pixelSize: Int(side * scale))
-        self.side = side
+        width = side
+        height = side
+        self.cornerRadius = cornerRadius
+    }
+
+    /// A music video's picture, whole: as wide as the video.
+    init(video: CatalogSong, width: CGFloat, cornerRadius: CGFloat, scale: CGFloat = 2) {
+        request = CoverImageStore.Request(song: video, pixelSize: Int(width * scale), isWhole: true)
+        self.width = width
+        height = (width * 9 / 16).rounded()
         self.cornerRadius = cornerRadius
     }
 
     init(artwork: CatalogArtwork?, side: CGFloat, cornerRadius: CGFloat, scale: CGFloat = 2) {
         request = CoverImageStore.Request(artwork: artwork, pixelSize: Int(side * scale))
-        self.side = side
+        width = side
+        height = side
         self.cornerRadius = cornerRadius
     }
 
@@ -291,7 +306,7 @@ struct CoverArt: View {
                 placeholder
             }
         }
-        .frame(width: side, height: side)
+        .frame(width: width, height: height)
         .clipShape(shape)
         .overlay(shape.strokeBorder(.white.opacity(0.1), lineWidth: 0.5))
         .task(id: request) {
@@ -318,7 +333,7 @@ struct CoverArt: View {
         )
         .overlay {
             Image(systemName: "music.note")
-                .font(.system(size: side * 0.32, weight: .light))
+                .font(.system(size: min(width, height) * 0.32, weight: .light))
                 .foregroundStyle(.white.opacity(0.45))
         }
     }

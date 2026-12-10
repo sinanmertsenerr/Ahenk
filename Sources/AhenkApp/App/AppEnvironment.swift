@@ -104,14 +104,117 @@ final class AppEnvironment {
             settings: settings, nowPlaying: nowPlaying, power: power, demo: demo, lookups: lookups,
             songOverride: demo == nil ? nil : options.wallpaperSong,
             forcedKind: options.wallpaperSource.flatMap(WallpaperCandidate.Kind.init(rawValue:)),
-            clipTiming: demo == nil && !services.isDemo
-                ? SongClipTiming(
-                    settings: settings, lyrics: lyrics, bridge: services.browserPlayback as? BridgePlaybackRouter,
-                    cache: CatalogCache(directory: CatalogCache.standardDirectory)
-                )
-                : nil
+            clipTiming: demo == nil && !services.isDemo ? makeClipTiming() : nil
         )
     }()
+
+    /// Where a song falls in its clip: YouTube Music's pairing first, then
+    /// the song tab's own PCM against the clip's PCM (no lyrics needed),
+    /// then Whisper against timed lyrics.
+    private func makeClipTiming() -> SongClipTiming {
+        var holdsSongSound: (@MainActor (NowPlayingSnapshot) -> Bool)?
+        var songSound: (@Sendable (NowPlayingSnapshot, TimeInterval, TimeInterval) async -> ClipSoundAnswer)?
+        if let bridgeServer = services.bridgeServer {
+            let tab: @Sendable (NowPlayingSnapshot) -> BrowserTabReport? = { song in
+                guard let instance = song.instanceIdentifier else { return nil }
+                return bridgeServer.currentTabs.first { $0.tabID == instance && $0.snapshot.track.id == song.track.id }
+            }
+            holdsSongSound = { song in
+                guard let report = tab(song) else { return false }
+                // The extension can hand over YouTube's own stream even when
+                // the capability was not in the last tab report yet.
+                return report.site == .youtubeMusic || report.site == .youtube
+                    || report.bridgeCapabilities.contains(.sound)
+            }
+            songSound = { song, from, seconds in
+                guard let key = tab(song)?.tabID,
+                      let result = await bridgeServer.heldSound(inTab: key, from: from, seconds: seconds), result.ok
+                else { return .failed("the song tab did not give its sound") }
+                return result.sound?.window.map(ClipSoundAnswer.sound)
+                    ?? .notYet(heldUntil: result.sound?.heldUntil)
+            }
+        }
+        // Players that are not a browser tab (Spotify, Apple Music, a file)
+        // are heard through a process tap, as the lyrics sync hears them.
+        let audio = self.audio
+        let isListening = ListeningFlag()
+        let listenToSystemAudio: @MainActor @Sendable (TimeInterval) async -> SongClipTiming.ClippedSound? = { seconds in
+            // One window at a time (the analysis lends the sound to one), and
+            // only while the played app's own sound can be heard.
+            guard audio.hearsFollowedPlayer, isListening.take() else { return nil }
+            defer { isListening.release() }
+            @MainActor final class OneShot {
+                var continuation: CheckedContinuation<SongClipTiming.ClippedSound?, Never>?
+                var watchdog: DispatchWorkItem?
+                private var isFinished = false
+
+                func finish(with value: SongClipTiming.ClippedSound?) {
+                    guard !isFinished else { return }
+                    isFinished = true
+                    watchdog?.cancel()
+                    watchdog = nil
+                    continuation?.resume(returning: value)
+                    continuation = nil
+                }
+            }
+            let shot = OneShot()
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { (continuation: CheckedContinuation<SongClipTiming.ClippedSound?, Never>) in
+                    shot.continuation = continuation
+                    if Task.isCancelled {
+                        shot.finish(with: nil)
+                        return
+                    }
+                    let capture = LyricsSyncCapture(seconds: seconds) { finished in
+                        let result: SongClipTiming.ClippedSound?
+                        if let start = finished.startHostTime, !finished.samples.isEmpty {
+                            let began = Date().addingTimeInterval(start - AudioClock.now())
+                            result = SongClipTiming.ClippedSound(
+                                samples: finished.samples, sampleRate: finished.sampleRate, beganAt: began,
+                                endedAt: began.addingTimeInterval(finished.duration)
+                            )
+                        } else {
+                            result = nil
+                        }
+                        DispatchQueue.main.async { MainActor.assumeIsolated { shot.finish(with: result) } }
+                    }
+                    audio.listen(forClip: capture)
+                    let watchdog = DispatchWorkItem {
+                        MainActor.assumeIsolated {
+                            audio.stopClipListening { shot.finish(with: nil) }
+                        }
+                    }
+                    shot.watchdog = watchdog
+                    DispatchQueue.main.asyncAfter(deadline: .now() + seconds + 6, execute: watchdog)
+                }
+            } onCancel: {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        audio.stopClipListening { shot.finish(with: nil) }
+                    }
+                }
+            }
+        }
+        return SongClipTiming(
+            settings: settings, lyrics: lyrics, bridge: services.browserPlayback as? BridgePlaybackRouter,
+            cache: CatalogCache(directory: CatalogCache.standardDirectory),
+            holdsSongSound: holdsSongSound, songSound: songSound,
+            listenToSystemAudio: listenToSystemAudio,
+            systemAudioPermission: { audio.permission == .authorized },
+            clipCaptionWords: { [router = services.browserPlayback as? BridgePlaybackRouter] videoID in
+                // The words the clip's own captions hear in it, asked of a
+                // YouTube tab (the same the extension would hand over by itself).
+                guard let router else { return nil }
+                return await router.videoWords(inTab: nil, videoID: videoID)
+            },
+            songCaptionWords: { [nowPlaying, siteLyrics = lyrics.siteLyrics] in
+                // The words the video the song plays in handed over.
+                guard let track = nowPlaying.snapshot?.track, let siteLyrics else { return [] }
+                let query = LyricsQuery(title: track.title, artist: track.artist, duration: track.duration)
+                return siteLyrics.heardWords(for: query)?.words ?? []
+            }
+        )
+    }
     /// The desktop widgets: clock, Continue Playing, the player and its
     /// queue (started with the services).
     private(set) lazy var desktopPlayer: DesktopPlayerController = {
@@ -247,4 +350,18 @@ final class AppEnvironment {
         }
         return !pictures.isEmpty || !music.isEmpty
     }
+}
+
+/// Whether one listener holds the sound for a window.
+@MainActor
+final class ListeningFlag {
+    private var isTaken = false
+
+    func take() -> Bool {
+        guard !isTaken else { return false }
+        isTaken = true
+        return true
+    }
+
+    func release() { isTaken = false }
 }

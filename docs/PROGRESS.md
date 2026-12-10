@@ -2809,3 +2809,175 @@ user's Search. `clipLive` on three songs: a clip with a 40 s intro was moved to 
 +45.0 s; sure after 12.8 s; 29 s before); two clips as long as their songs were sure of +0.0 s after 3.6 s and
 5.3 s. Seen once and not explained: the player stopped giving its sound some 30 s in (a held stream whose start
 could not be told); the next run read on. Not seen: any of it on the wallpaper itself.
+
+Then, the same evening, from the user's desktop (a song with a session video showed "no video" over a blur):
+
+- **A session's video is the song's video** (`WallpaperController.findVideos`). A session titles its upload after
+  itself ("Artist x Artist | Some Session"), without the song's name; `VideoRanking.songVideosByLength` knows such
+  a video, but the recording YouTube Music files for the song was taken first, and when that recording was the
+  very thing the tab played nothing was left. The session's video is now looked for before the recording.
+- **A song without a video shows its cover, sharp** (`CoverMotionView`). The fallback was the cover blurred beyond
+  recognition. The cover itself now sits in the middle of its blur (under half the screen's height), breathing
+  and floating a little while the song plays (two percent, a degree, a 21 s round), still when it pauses.
+- **A song that stands still holds its video** (`VideoSync.standstill`, `WallpaperMediaView.hold`). Seen in the
+  log: a song that said it played at 0 s for half a minute had its video sent back to the start every four
+  seconds. The video now waits with the song and is not counted as a landing for the learned lead.
+
+Checks: `./Scripts/test.sh` 616/616, `./Scripts/smoke.sh` passed, installed; the cover wallpaper drawn offscreen.
+Not seen: the session's video picked for a real song, and a held video, on the desktop.
+- **Artists joined by a site's own "and" are told apart** (`VideoRanking.artistNames`): YouTube Music in Turkish
+  credits a song to "A ve B", which was one unknown name, so the session's video (titled "A x B | …") was not
+  taken for theirs. Seen on the desktop after the fix: the session's video chosen for the song that had shown
+  "no video".
+- **A clip is heard through its player as it is now** (`SongClipOffsetFinder.hear(player:)`): the first try on
+  the desktop asked a player its display had already let go, for 24 s. The hearing now waits for the clip's
+  current player, starts anew with another one, and is tried again later in the song when the player went away.
+  `clipLive` after it: sure of +40.4 s in 4.0 s.
+
+Then, the same evening, after a pick in Spotify answered "The song did not start" and stopped what played:
+
+- **Spotify is not sent a track it cannot play** (`SpotifyTrackAvailability`, `PlayableSpotifyFinder`). The pick
+  carried no Spotify ID (it was not one of Spotify's own search rows). Spotify's search page did not list the
+  song; the mapping service then gave the ID of a release Spotify still has a page for and nothing to play (its
+  embed page says `isPlayable: false`; the song is not on Spotify any more). Sent that track, the Spotify app
+  took it, stopped what played and started nothing. An ID from the mapping service is now passed on only when
+  the track's embed page says it plays (asked once per track, kept), so such a pick ends where it should: "This
+  song could not be found on Spotify", with the song that plays left alone.
+- **A track Spotify took and does not play is said so** (`PlaybackRouter.spotifyRefused`,
+  `SpotifyAppScripts.isEmpty`): the remote's answer only says the command arrived. The app is now looked at for
+  the next seconds; stopped with no track at all, the pick fails with "Spotify cannot play this song: it is not
+  available there" instead of the queue's "The song did not start" ten seconds later.
+- The log says whether a pick is the source's own song (by its ID) or one found there by title.
+
+Checks: `./Scripts/test.sh` 620/620, `./Scripts/smoke.sh` passed, `--smoke-only spotifySearch` read Spotify's
+page, installed. The embed pages of the dead track (false) and of a live one (true) were read the same way with
+curl. Not seen: the pick itself again in the running app (it would stop the user's music to try).
+
+Then, the same evening, on the user's word that a pick from search takes too long and that a search with Spotify
+chosen must list Spotify's songs and nothing from elsewhere:
+
+- **A source's search lists that source's songs only** (`SourceSearch`). The catalog's artists and albums beside
+  the source's songs, and the catalog's songs when the source did not answer, are gone: a song from another
+  catalog may not be in the source at all (the pick that stopped Spotify). A source that does not answer says so
+  ("Spotify did not answer the search"). Sources Ahenk cannot ask (Apple Music is the catalog itself; SoundCloud,
+  Amazon Music, TIDAL) list the catalog as before.
+- **Spotify's search answers in about 0.4 s instead of 1.3–1.9 s** (`SpotifySearchWebReader`,
+  `SpotifySearchPage.answerHookScript`, `askScript`). Every search loaded Spotify's search page anew. Now the page
+  stays open while somebody searches (opened when the search field takes the keyboard), a hook keeps what the
+  page itself is answered for a search (`searchTracks`: IDs, artists, album, cover, length, whether each can be
+  played), and a later search asks the page's own question again with other words: the same address, headers
+  and body, in the page. When that is not taken the page's router goes to the search, and when that does not
+  answer the page is loaded as before. Songs Spotify lists and cannot play are left out.
+  Tried and dropped: Spotify's public search API with the web player's sign-in (429), going through the page's
+  router for every search (as slow as a load: the interface asks several things in a row), and holding the web
+  view in a window to keep its timers from being slowed (no difference).
+
+Checks: `./Scripts/test.sh` 621/621, `./Scripts/smoke.sh` passed, installed. `--smoke-only spotifySearch`, four
+runs: three searches in the page opened ahead took 317–580 ms each (1.7 s for a first search without the page
+open). Not seen: the list and a pick in the running app.
+
+Then, the same evening, from the user's desktop (YouTube Music chosen, a search listed songs and no music videos):
+
+- **YouTube Music's search lists its songs and its videos, with its own top result** (`YouTubeMusicMatcher.results`,
+  `YouTubeMusicSongSearch.results`, `CatalogSearchResults.videos`, `CatalogTopResult.video`). The list was the
+  site's "Songs" results only (the four rows on the user's screen were exactly those, in that order), so a clip was
+  never offered. Now three of the site's own searches are asked at once: without a filter for the card it puts on
+  top, and with its "Songs" and "Videos" filters. The top result stays on top when it plays (for "Trap House" the
+  site puts the official video there); an artist, an album or a playlist there falls back to the first song. A
+  whole answer is kept in memory for ten minutes (typing back to earlier words lists them at once). Nothing from
+  another catalog is put beside them, as before.
+- **Videos are their own list** (`PlayerPages`): "Videos" beside "Songs" in the filters, a "Videos" section under
+  the songs in "All", and a video shows its own picture as wide as the video (`CoverArt(video:)`,
+  `ArtworkImageDecoder.decodeWhole`), as does a video on top. YouTube's results are now its videos in that list
+  instead of songs renamed "Videos". Return plays the top result when it is a song or a video
+  (`CatalogSearchResults.firstPlayable`).
+- **A video several channels share names them all** (`YouTubeVideo.collaborators`): YouTube names such a channel
+  "S.O.S and 2 more"; the list in its "Collaborators" dialog is read, and the player shows "S.O.S, UZI, Motive".
+  The wallpaper's ranking reads the channel as before.
+- `--smoke --smoke-only sourceSearch` (with `AHENK_SEARCH_TERM`) asks YouTube Music and YouTube as the player does;
+  the desktop player's drawings include a search with songs, videos and a video on top (`search-videos`).
+
+Checks: `./Scripts/test.sh` 625/625, `./Scripts/smoke.sh` passed, installed. `sourceSearch` for "Trap House": YouTube
+Music in 708–824 ms (top: the official video; 20 songs, the first four as on the user's screen; 20 videos), YouTube
+in 667–747 ms (20 videos, the shared one credited to its three channels). Not seen: the list and a pick of a video
+in the running app.
+
+Then, that night, from the user's desktop (YouTube Music chosen and paused in Search; Play in the player showed the
+song playing for a moment and nothing was heard):
+
+- **Play from Ahenk starts a tab nobody clicked in** (extension 1.7.1; `page/engine.js` "Starting sound",
+  `background.js` "Reaching a tab's page"). WebKit lets a page start sound only from a click, until its player was
+  once started by one: in a tab that just loaded (opened, loaded again, woken) the site's own play was refused
+  (`NotAllowedError`, seen in Search with the site's handler and with `video.play()`), the engine answered the
+  command as done all the same, and the player showed two seconds of playing. Now a command, and a request that
+  asks for sound, is handed to the page by the extension's own script (`scripting.executeScript` in the page's
+  world, `engine.take`), which WebKit counts as the click; what the page starts later by itself (a pick's song
+  after a search, the next song) and is refused (`hooks.state.refusedAt`) gets a start through the same door
+  (`askLeave` → `giveLeave` → `engine.start`), given only for what Ahenk asked of the tab within the last half
+  minute. Play is answered by what the page then does, not by what was pressed.
+- **A tab the browser put to sleep is woken** (`wake`, `quietTab`, `bringForward`). Search lets a tab's page go
+  after a while (a tab asleep): the extension still held its relay's port, sent Play into it and nothing came back
+  (three "could not run togglePlayPause" after 5 s each in the log of that night). A tab that runs no script of the
+  extension has no page: for Play it is loaded again, and the page that comes is asked to play, with patience
+  until it holds its song; a pick goes to the song's address in that tab, also when the extension had let go of
+  the tab (a second tab of the site used to open beside the one asleep). A page that was never on screen loads no
+  sound (the element says it plays and stands at 0 with nothing loaded): the woken tab is put in front of its
+  window, and as soon as its sound runs the tab that was in front is put back.
+- **A pick by its ID is answered when the player holds it** (`showInPage(url, there)`, `holdsTrack`): YouTube Music
+  keeps the address of a search while its player takes the song, so the engine waited three seconds for an address
+  that never came. Such a pick now answers in about 0.1 s instead of 4 s.
+- **The player says so when a site did not start** (`DesktopPlayerModel.start`, `NowPlayingServices.performed`):
+  "The browser did not start the song" instead of a song that plays for a moment. Play and Play/Pause for a tab
+  wait up to 18 s (`BrowserBridgeServer.wakeTimeout`): a woken tab loads its page first.
+- What the extension did to reach a tab is kept (`notes`, in the popup's status): taken by the page, woken, put in
+  front until its sound ran.
+- `Tests/Extension/start.mjs` (run by `bridge-e2e.sh`): a test Chromium that refuses a page its start; the page
+  asks the extension for one and Play is answered once, as not started; after a click it starts. The stand-in for
+  Ahenk and the test browser are now shared (`standin.mjs`). `Tests/Extension/live.mjs` drives the extension of a
+  real browser from the stand-in (quit Ahenk first, or give the extension another port).
+- Two things about reloading the extension in Search: its background is taken up again only when the version is
+  another one, and not while one of the extension's own pages is open (a `bench ext-page` tab keeps the old
+  background alive).
+
+Seen in Search with `live.mjs` (extension 1.7.1): Play in a tab loaded again in the background started in 20 ms
+(was: refused); a pick by title in such a tab in 0.7–0.9 s, by ID in 0.1 s; the next song after it. In a test run of
+Search (`SEARCH_PROBE`, its own world): Play 1.2 s after the tab was put to sleep woke it and its sound ran
+(1.1 s, then 4.3 s into the song), the tab that was in front was back there 1.7 s later; a pick while the tab was
+asleep and forgotten went to that tab (no other opened) and played.
+Not seen: Play pressed in the running Ahenk itself (the stand-in spoke for it), and a site other than YouTube Music.
+
+Checks: `./Scripts/test.sh` 625/625, `./Scripts/bridge-e2e.sh` passed (the live bridge check, `takeover.mjs`,
+`start.mjs`), installed; the running Ahenk heard extension 1.7.1 from Search and follows its YouTube Music tab.
+
+Then, on 2026-12-10, to keep a song's official clip in step universally (including tracks with no YouTube Music
+segment map, tracks with an outro instead of only an intro, and tracks with no lyrics or captions at all):
+
+- **Multi-tier clip alignment** (`SongClipTiming`, `SongClipCaptionMatch`, `AudioClipAligner`, `YouTubeMediaView`,
+  `AppEnvironment`, `BridgePlaybackRouter.videoWords`; extension 1.7.4). After kept maps and YouTube Music's own
+  `/next` pairing:
+  1. *Clip captions against timed lyrics* (`SongClipCaptionMatch`): read via the extension's `captions` request
+     (`engine.js` falls back to `sites.youtubeMusic.player(videoId)` `/player` when the tab plays another video) or
+     directly from the clip's own embedded `YouTubeMediaView.captions()` iframe (so captions work for Spotify, Apple
+     Music and local files too, with no browser extension). Multi-word written caption lines distribute word timestamps
+     along the line span so they do not skew early. When the song tab also holds PCM, captions move the clip at once
+     (`onLikely`) while audio-to-audio refines it to lip-sync precision.
+  2. *Song-tab PCM against clip embed PCM* (`AudioClipAligner`, multi-band log-spectral-flux cross-correlation with
+     split-half verification): works with no lyrics, no captions, no Whisper and no system-audio permission; windows
+     are centered against the clip's real buffered start and grow progressively up to 36 s song × 72 s clip.
+  3. *System process-tap PCM against clip embed PCM* (`AudioTapEngine.listen(forClip:)`, `AudioAnalysisPipeline.clipCapture`):
+     for Spotify, Apple Music and local files when system audio access is authorized, with cancellation-safe one-shot
+     capture hand-off.
+  4. *Whisper against timed lyrics* as final fallback.
+- **Outro holding and buffering discipline** (`SongClipMap.init(offset:sharedSeconds:)`, `sharedEndSong`,
+  `YouTubeEmbed.page`, `YouTubeMediaView.position`, `WallpaperController.syncFollowingVideos`): past the last shared
+  stretch the clip holds its last shared frame instead of playing its own outro or jumping back to 0 when ended;
+  while the embedded player is buffering or unstarted, `position(_:)` yields `nil` so stale pre-seek timestamps do not
+  trigger duplicate seeks or corrupt `learnedLead`.
+
+Checks: `./Scripts/test.sh` 638/638 Swift tests and 45/45 extension tests (including `1.7.4` fingerprint);
+`./Scripts/make-app.sh` signed; `./Scripts/smoke.sh` passed (31 subsystems); `./Scripts/bridge-e2e.sh` passed (`e2e`,
+`takeover`, `start`). Live `clipLive` on "Daha İyi" (Manifest, 199 s song `WjGeH0BBrVs` vs 224 s official video
+`vso1LpaQRbo`): embed captions aligned `+3.2 s` (64/65 lines, 252 words, score 104.4 vs 11.8, sung end 190.5 s);
+muted embed PCM (36 s, rms 0.409) aligned against real song PCM at `+2.928 s` (score 0.67 vs 0.38, 1 ms split
+disagreement, `conf=yes`). Not seen: live desktop playback with the user's running Search tab after reloading
+extension 1.7.4.

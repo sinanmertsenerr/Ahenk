@@ -37,6 +37,9 @@ public enum VideoSync {
     /// (`adjustedLead`).
     public static let mappedTolerance: TimeInterval = 0.6
     public static let leadRange: ClosedRange<TimeInterval> = 0...3
+    /// A playing song that moved less than this between two checks
+    /// (`checkInterval` apart) stands still.
+    public static let standstill: TimeInterval = 0.3
 
     /// The lead for the next jump, from where the last one landed: `error`
     /// is how far the video was ahead of where it should be once it had

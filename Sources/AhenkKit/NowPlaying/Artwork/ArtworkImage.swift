@@ -63,6 +63,24 @@ public enum ArtworkImageDecoder {
         return Decoded(image: square, sourcePixelSize: longest > 0 ? longest : max(thumbnail.width, thumbnail.height))
     }
 
+    /// The whole image, its longer side at most `maxPixelSize` (a video's
+    /// wide picture), or `nil` when the bytes are not an image.
+    public static func decodeWhole(_ data: Data, maxPixelSize: Int) -> Decoded? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              CGImageSourceGetCount(source) > 0
+        else { return nil }
+        let original = pixelDimensions(of: data)
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(16, maxPixelSize),
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        let longest = max(original?.width ?? 0, original?.height ?? 0)
+        return Decoded(image: image, sourcePixelSize: longest > 0 ? longest : max(image.width, image.height))
+    }
+
     /// Crops letterbox bars and the sides, then scales to `maxPixelSize`.
     static func squared(_ image: CGImage, maxPixelSize: Int) -> CGImage? {
         var crop = CGRect(x: 0, y: 0, width: image.width, height: image.height)

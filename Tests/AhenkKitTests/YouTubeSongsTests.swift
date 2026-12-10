@@ -13,27 +13,12 @@ private struct StubVideos: YouTubeVideoSearching {
     }
 }
 
-private struct StubCatalog: MusicCatalog {
-    var results = CatalogSearchResults()
-    var fails = false
-    func search(_ term: String, limit: Int) async throws -> CatalogSearchResults {
-        if fails { throw CatalogError.offline }
-        return results
-    }
-    func artist(for track: Track) async throws -> CatalogArtistMatch? { nil }
-    func albums(of artist: CatalogArtist) async throws -> [CatalogAlbum] { [] }
-    func songs(of album: CatalogAlbum) async throws -> [CatalogSong] { [] }
-    func topSongs(of artist: CatalogArtist, limit: Int) async throws -> [CatalogSong] { [] }
-}
-
 @Suite("YouTube's videos in the player's search")
 struct YouTubeSongsTests {
     let clip = YouTubeVideo(id: "ahenkMock01", title: "Orchid Telemetry - Velvet Harbor Lights (Official Video)", channel: "Tidal Glass Records", duration: 214)
     let topic = YouTubeVideo(id: "ahenkMock02", title: "Quiet Engines", channel: "Nadia Ferro - Topic", duration: 187, isArtTrack: true)
     let live = YouTubeVideo(id: "ahenkMock03", title: "Saffron Static (Live Now)", channel: "Kestrel & Vale", isLive: true)
     let catalogSong = CatalogSong(id: "itunes:1", title: "Velvet Harbor Lights", artistName: "Orchid Telemetry", albumTitle: "Tidal Glass", duration: 214)
-    let artist = CatalogArtist(id: "itunes:artist:9", name: "Orchid Telemetry")
-    let album = CatalogAlbum(id: "itunes:album:4", title: "Tidal Glass", artistName: "Orchid Telemetry")
 
     @Test("A video becomes a song that is opened by its own address")
     func videoAsSong() throws {
@@ -60,35 +45,43 @@ struct YouTubeSongsTests {
         #expect(!YouTubeSongs.isVideo(catalogSong))
     }
 
-    @Test("Videos are the songs; the catalog's artists and albums stay")
-    func merged() {
-        let catalog = CatalogSearchResults(songs: [catalogSong], albums: [album], artists: [artist], top: .song(catalogSong))
-        let results = YouTubeSongs.results(videos: [clip, live, topic], catalog: catalog)
-        #expect(results.songs.map(\.id) == ["youtube:ahenkMock01", "youtube:ahenkMock02"])
-        #expect(results.albums == [album] && results.artists == [artist])
-        #expect(results.top == .song(results.songs[0]), "the catalog's song is not on top of YouTube's videos")
-        // A search for a person keeps the person on top.
-        let person = CatalogSearchResults(songs: [catalogSong], artists: [artist], top: .artist(artist))
-        #expect(YouTubeSongs.results(videos: [clip], catalog: person).top == .artist(artist))
-        #expect(YouTubeSongs.results(videos: [clip, topic], catalog: nil, limit: 1).songs.count == 1)
-        #expect(YouTubeSongs.results(videos: [], catalog: nil).isEmpty)
+    @Test("A video several channels share names them all, not \u{201C}and 2 more\u{201D}")
+    func sharedVideo() throws {
+        let json = #"""
+        {"contents":[{"videoRenderer":{"videoId":"ahenkMock04","title":{"runs":[{"text":"Orchid Telemetry - Velvet Harbor Lights"}]},"lengthText":{"simpleText":"3:51"},
+          "ownerText":{"runs":[{"text":"Tidal Glass Records and 2 more","navigationEndpoint":{"showDialogCommand":{"panelLoadingStrategy":{"inlineContent":{"dialogViewModel":{
+            "header":{"dialogHeaderViewModel":{"headline":{"content":"Collaborators"}}},
+            "customContent":{"listViewModel":{"listItems":[
+              {"listItemViewModel":{"title":{"content":"Tidal Glass Records"},"subtitle":{"content":"@tidalglass"}}},
+              {"listItemViewModel":{"title":{"content":"Orchid Telemetry"},"subtitle":{"content":"@orchid"}}},
+              {"listItemViewModel":{"title":{"content":"Nadia Ferro - Topic"},"subtitle":{"content":"@nadia"}}}]}}}}}}}}]}}},
+         {"videoRenderer":{"videoId":"ahenkMock05","title":{"runs":[{"text":"Quiet Engines"}]},"ownerText":{"runs":[{"text":"Nadia Ferro","navigationEndpoint":{"browseEndpoint":{"browseId":"UC1"}}}]}}}]}
+        """#
+        let videos = try YouTubeSearchDecoder.videos(fromJSON: Data(json.utf8))
+        #expect(videos.map(\.collaborators) == [["Tidal Glass Records", "Orchid Telemetry", "Nadia Ferro - Topic"], nil])
+        #expect(videos[0].channel == "Tidal Glass Records and 2 more", "the wallpaper's ranking reads the channel as before")
+        #expect(try #require(YouTubeSongs.song(from: videos[0])).artistName == "Tidal Glass Records, Orchid Telemetry, Nadia Ferro")
+        #expect(try #require(YouTubeSongs.song(from: videos[1])).artistName == "Nadia Ferro")
     }
 
-    @Test("Without videos the catalog's results stand; an error only when neither answered")
+    @Test("The source's videos are the whole list: nothing from another catalog beside them")
+    func results() {
+        let results = YouTubeSongs.results(videos: [clip, live, topic])
+        #expect(results.videos.map(\.id) == ["youtube:ahenkMock01", "youtube:ahenkMock02"])
+        #expect(results.songs.isEmpty && results.albums.isEmpty && results.artists.isEmpty)
+        #expect(results.top == .video(results.videos[0]) && results.firstPlayable == results.videos[0])
+        #expect(YouTubeSongs.results(videos: [clip, topic], limit: 1).videos.count == 1)
+        #expect(YouTubeSongs.results(videos: []).isEmpty)
+    }
+
+    @Test("A source that does not answer is an error, not another catalog's songs")
     func search() async throws {
-        let catalog = CatalogSearchResults(songs: [catalogSong], artists: [artist], top: .song(catalogSong))
-        let both = try await YouTubeSongs.search("velvet", videos: StubVideos(videos: [clip]), catalog: StubCatalog(results: catalog), limit: 50)
-        #expect(both.songs.map(\.id) == ["youtube:ahenkMock01"] && both.artists == [artist])
-        // A clip the catalog does not have at all is still found.
-        let clipOnly = try await YouTubeSongs.search("velvet", videos: StubVideos(videos: [clip]), catalog: StubCatalog(fails: true), limit: 50)
-        #expect(clipOnly.songs.map(\.id) == ["youtube:ahenkMock01"] && clipOnly.artists.isEmpty)
-        // YouTube asked to slow down, or knows none: as for any other source.
-        let slowed = try await YouTubeSongs.search("velvet", videos: StubVideos(fails: true), catalog: StubCatalog(results: catalog), limit: 50)
-        #expect(slowed == catalog)
-        let none = try await YouTubeSongs.search("velvet", videos: StubVideos(), catalog: StubCatalog(results: catalog), limit: 50)
-        #expect(none == catalog)
-        await #expect(throws: CatalogError.offline) {
-            try await YouTubeSongs.search("velvet", videos: StubVideos(fails: true), catalog: StubCatalog(fails: true), limit: 50)
+        let found = try await SourceSearch.search("velvet", in: YouTubeSongSearch(videos: StubVideos(videos: [clip])), limit: 50)
+        #expect(found.videos.map(\.id) == ["youtube:ahenkMock01"] && found.songs.isEmpty && found.artists.isEmpty && found.albums.isEmpty)
+        // It knows none: an empty list (the search says "nothing found").
+        #expect(try await SourceSearch.search("velvet", in: YouTubeSongSearch(videos: StubVideos()), limit: 50).isEmpty)
+        await #expect(throws: CatalogError.rateLimited) {
+            try await SourceSearch.search("velvet", in: YouTubeSongSearch(videos: StubVideos(fails: true)), limit: 50)
         }
     }
 

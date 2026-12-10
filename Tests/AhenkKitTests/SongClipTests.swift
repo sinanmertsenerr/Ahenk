@@ -76,6 +76,23 @@ struct SongClipTests {
         #expect(SongClip.offset(from: shift(-0.5)) == 0)
     }
 
+    @Test("Past the last shared stretch the clip holds its last frame instead of playing its outro")
+    func holdsTheEnd() {
+        // “Daha İyi”: a 199 s song in a 223 s clip 4 s in; shared for 195 s.
+        let song = SongClipMap(offset: 4, sharedSeconds: 195)
+        #expect(song.sharedEndSong == 195)
+        #expect(song.videoPosition(song: 10) == 14)
+        #expect(song.videoPosition(song: 195) == 199, "the clip's first frames of its outro")
+        #expect(song.videoPosition(song: 210) == 199, "the clip's 20 s outro is not the song: its last shared frame is held")
+        // The song starts inside the clip: the shared stretch ends earlier.
+        let late = SongClipMap(offset: -5, sharedSeconds: 100)
+        #expect(late.segments.last?.song == 5 && late.sharedEndSong == 105)
+        #expect(late.videoPosition(song: 105) == 100 && late.videoPosition(song: 130) == 100)
+        // A map without a known end behaves as before.
+        #expect(SongClipMap(offset: 4).sharedEndSong == nil)
+        #expect(SongClipMap(offset: 4).videoPosition(song: 500) == 504)
+    }
+
     @Test("YouTube Music's pairing is used for the recording that plays, not for another")
     func paired() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()

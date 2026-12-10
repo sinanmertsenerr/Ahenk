@@ -80,6 +80,10 @@ final class SmokeRunner {
         if only?.contains("spotifySearch") == true {
             await report.check("spotifySearch") { try await self.checkSpotifySearch() }
         }
+        // Needs the network, YouTube Music and YouTube: only when asked for by name.
+        if only?.contains("sourceSearch") == true {
+            await report.check("sourceSearch") { try await self.checkSourceSearch() }
+        }
         if let wait = environment.options.bridgeWait, let port = environment.options.bridgePort, selected("bridgeLive") {
             await report.check("bridgeLive") { try await BridgeCheck.runLive(port: port, wait: wait) }
         }
@@ -266,17 +270,55 @@ final class SmokeRunner {
     /// Spotify's search page, read off screen as for a pick in the player:
     /// it lists songs with their artists. Nothing is shown or played.
     private func checkSpotifySearch() async throws -> String {
-        guard let url = SpotifySearchPage.url(for: SongQuery(title: "piano", artist: "", album: "")) else {
-            throw SmokeFailure("no address for the search")
+        // As the player does it: the page is opened when the field is
+        // clicked, the searches are asked in it a moment later.
+        let reader = SpotifySearchWebReader()
+        reader.prepare()
+        try await Task.sleep(for: .seconds(4))
+        var times: [Int] = []
+        var first: [SpotifySearchRow] = []
+        for words in ["piano", "piano blues", "piano jazz night"] {
+            guard let url = SpotifySearchPage.url(forTerm: words) else { throw SmokeFailure("no address for the search") }
+            let asked = Date()
+            guard let rows = await reader.rows(for: url), !rows.isEmpty else { throw SmokeFailure("Spotify's search listed no songs for \u{201C}\(words)\u{201D}") }
+            times.append(Int(Date().timeIntervalSince(asked) * 1000))
+            if first.isEmpty { first = rows }
         }
-        let started = Date()
-        guard let rows = await SpotifySearchWebReader().rows(for: url), !rows.isEmpty else {
-            throw SmokeFailure("Spotify's search page listed no songs")
+        let named = first.filter { !$0.artists.isEmpty }.count
+        guard named > 0 else { throw SmokeFailure("\(first.count) songs read, none with its artists") }
+        let detailed = first.filter { $0.duration != nil && $0.artworkURL != nil }.count
+        return "\(first.count) songs from Spotify's own search, \(named) with their artists, \(detailed) with cover and length; "
+            + "three searches in the page opened ahead took \(times.map(String.init).joined(separator: ", ")) ms; nothing shown, nothing played"
+    }
+
+    /// YouTube Music's and YouTube's own searches, as the player asks them:
+    /// what each lists and how long it takes. `AHENK_SEARCH_TERM` names the
+    /// words (else "piano").
+    private func checkSourceSearch() async throws -> String {
+        let term = ProcessInfo.processInfo.environment["AHENK_SEARCH_TERM"] ?? "piano"
+        // The searches the live app builds (the smoke test runs on the demo's services).
+        let searches = NowPlayingServices.youtubeSearches(fetcher: URLSessionFetcher(), region: { "TR" }, cache: CatalogCache(directory: nil))
+        var lines: [String] = []
+        for source in [MusicSource.youtubeMusic, .youtube] {
+            guard let search = searches[source] else { throw SmokeFailure("\(source.title) has no search of its own") }
+            let asked = Date()
+            let found = try await SourceSearch.search(term, in: search, limit: 50)
+            let time = Int(Date().timeIntervalSince(asked) * 1000)
+            guard !found.videos.isEmpty else { throw SmokeFailure("\(source.title) listed no videos for \u{201C}\(term)\u{201D}") }
+            if source == .youtubeMusic, found.songs.isEmpty { throw SmokeFailure("YouTube Music listed no songs for \u{201C}\(term)\u{201D}") }
+            let top: String
+            switch found.top {
+            case .song(let song)?: top = "song \u{201C}\(song.title)\u{201D} by \(song.artistName)"
+            case .video(let video)?: top = "video \u{201C}\(video.title)\u{201D} by \(video.artistName)"
+            default: top = "none"
+            }
+            func listed(_ songs: [CatalogSong]) -> String {
+                songs.prefix(4).map { "\($0.title) / \($0.artistName) / \(Int($0.duration)) s" }.joined(separator: "; ")
+            }
+            lines.append("\(source.title) in \(time) ms: top \(top); \(found.songs.count) songs [\(listed(found.songs))]; \(found.videos.count) videos [\(listed(found.videos))]")
+            log.info("sourceSearch \(lines.last ?? "")")
         }
-        let named = rows.filter { !$0.artists.isEmpty }.count
-        guard named > 0 else { throw SmokeFailure("\(rows.count) songs read, none with its artists") }
-        let milliseconds = Int(Date().timeIntervalSince(started) * 1000)
-        return "\(rows.count) songs read from Spotify's search page in \(milliseconds) ms, \(named) with their artists; nothing shown, nothing played"
+        return lines.joined(separator: " | ")
     }
 
     private func checkNowPlaying() async throws -> String {
@@ -760,11 +802,20 @@ final class SmokeRunner {
         let directory = snapshotDirectory()
         if let directory { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
         var drawn = 0
+        // A source that lists songs and music videos (YouTube Music), with
+        // a video as its top result: drawn from the album's invented songs.
+        let videos = songs.reversed().map { song in
+            var video = song
+            video.id = "video:" + song.id
+            return video
+        }
+        let withVideos = CatalogSearchResults(songs: songs, videos: videos, top: videos.first.map { .video($0) })
         for language in AppLanguage.allCases {
             settings.general.language = language
             let scenes: [(String, () -> Void)] = [
                 ("large", { model.closePages(); model.setSize(.large) }),
                 ("search", { model.query = "nova" }),
+                ("search-videos", { model.showSearchResults(withVideos, for: "harbor") }),
                 ("album", { model.query = ""; model.closePages(); model.open(.album(album)) }),
                 ("artist", { model.closePages(); model.open(.artist(artist)) }),
                 ("queue", { model.closePages(); model.queueAsPage = true; model.isQueueOpen = true }),

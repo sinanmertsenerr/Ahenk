@@ -139,6 +139,12 @@ final class AudioCaptureController: @unchecked Sendable {
         analysis.async { [pipeline] in pipeline.lyricsCapture = capture }
     }
 
+    /// Where the song falls in its clip listens along (`nil` stops), on its
+    /// own window, beside the lyrics sync.
+    func setClipCapture(_ capture: LyricsSyncCapture?) {
+        analysis.async { [pipeline] in pipeline.clipCapture = capture }
+    }
+
     /// Sound effects for `target`'s sound (`nil` ends them): the tap on that
     /// app is rebuilt muted with its sound handed to `sink`, or rebuilt
     /// unmuted.
@@ -188,6 +194,15 @@ final class AudioCaptureController: @unchecked Sendable {
     func endLyricsCapture(then completion: @escaping @Sendable () -> Void) {
         analysis.async { [pipeline] in
             pipeline.lyricsCapture = nil
+            completion()
+        }
+    }
+
+    /// Takes the clip capture back before it is full and says when the
+    /// analysis has let go of it.
+    func endClipCapture(then completion: @escaping @Sendable () -> Void) {
+        analysis.async { [pipeline] in
+            pipeline.clipCapture = nil
             completion()
         }
     }

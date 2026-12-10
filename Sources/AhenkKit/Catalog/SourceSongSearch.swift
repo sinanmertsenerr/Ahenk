@@ -6,46 +6,50 @@ import Foundation
 public protocol SourceSongSearching: Sendable {
     /// Songs for `term`, in the source's order; empty when it knows none.
     func songs(_ term: String, limit: Int) async throws -> [CatalogSong]
+    /// What the search lists for `term`: the source's songs, and its music
+    /// videos where it has them, with its own best match on top.
+    func results(_ term: String, limit: Int) async throws -> CatalogSearchResults
+    /// Somebody starts to type: what takes a moment to get ready (a page
+    /// to open) can start now.
+    func prepare()
+}
+
+extension SourceSongSearching {
+    public func results(_ term: String, limit: Int) async throws -> CatalogSearchResults {
+        SourceSearch.results(songs: try await songs(term, limit: limit), limit: limit)
+    }
+
+    public func prepare() {}
 }
 
 /// What the desktop player's search lists for the source picks play in:
-/// that source's own songs, with the catalog's artists and albums beside
-/// them for browsing.
+/// that source's own songs and nothing else. A song from another catalog
+/// may not be in the source at all, and then cannot be played there; so
+/// nothing from elsewhere is put beside the source's songs, and when the
+/// source does not answer the search says so instead of listing another
+/// catalog's songs.
 public enum SourceSearch {
-    /// The source's songs as the songs, the catalog's artists and albums as
-    /// they are. On top: the catalog's artist when it names one (the search
-    /// was for a person), else the first song.
-    public static func results(songs: [CatalogSong], catalog: CatalogSearchResults?, limit: Int = 50) -> CatalogSearchResults {
-        let listed = Array(songs.prefix(max(0, limit)))
-        var top: CatalogTopResult?
-        if case .artist(let artist)? = catalog?.top {
-            top = .artist(artist)
-        } else if let first = listed.first {
-            top = .song(first)
-        }
-        return CatalogSearchResults(songs: listed, albums: catalog?.albums ?? [], artists: catalog?.artists ?? [], top: top)
+    /// The source's songs and videos, each list at most `limit` long. On
+    /// top: the source's own best match (`top`), else the first song, else
+    /// the first video.
+    public static func results(
+        songs: [CatalogSong], videos: [CatalogSong] = [], top: CatalogTopResult? = nil, limit: Int = 50
+    ) -> CatalogSearchResults {
+        let songs = Array(songs.prefix(max(0, limit)))
+        let videos = Array(videos.prefix(max(0, limit)))
+        let top = top ?? songs.first.map { .song($0) } ?? videos.first.map { .video($0) }
+        return CatalogSearchResults(songs: songs, videos: videos, top: top)
     }
 
-    /// Asks the source and the catalog at once. Without songs from the
-    /// source (it did not answer, or knows none) the catalog's own results
-    /// stand; an error only when neither answered.
-    public static func search(
-        _ term: String, in source: any SourceSongSearching, catalog: any MusicCatalog, limit: Int
-    ) async throws -> CatalogSearchResults {
-        async let listed: Result<CatalogSearchResults, Error> = {
-            do { return .success(try await catalog.search(term, limit: limit)) } catch { return .failure(error) }
-        }()
-        let found = (try? await source.songs(term, limit: limit)) ?? []
-        let fromCatalog = await listed
-        let merged = results(songs: found, catalog: try? fromCatalog.get(), limit: limit)
-        if !merged.songs.isEmpty { return merged }
-        return try fromCatalog.get()
+    /// Asks the source. Its error is the search's error.
+    public static func search(_ term: String, in source: any SourceSongSearching, limit: Int) async throws -> CatalogSearchResults {
+        try await source.results(term, limit: limit)
     }
 }
 
 // MARK: YouTube
 
-/// YouTube's videos as songs (`YouTubeSongs`).
+/// YouTube's videos, played as songs (`YouTubeSongs`): listed as videos.
 public struct YouTubeSongSearch: SourceSongSearching {
     private let videos: any YouTubeVideoSearching
 
@@ -56,11 +60,16 @@ public struct YouTubeSongSearch: SourceSongSearching {
     public func songs(_ term: String, limit: Int) async throws -> [CatalogSong] {
         try await videos.search(term).compactMap(YouTubeSongs.song(from:))
     }
+
+    public func results(_ term: String, limit: Int) async throws -> CatalogSearchResults {
+        SourceSearch.results(songs: [], videos: try await songs(term, limit: limit), limit: limit)
+    }
 }
 
 // MARK: YouTube Music
 
-/// YouTube Music's own songs for a term (its "Songs" results).
+/// YouTube Music's own search for a term, as the site lists it: its top
+/// result, its songs and its videos (the "Songs" and "Videos" filters).
 public struct YouTubeMusicSongSearch: SourceSongSearching {
     public static let idPrefix = "youtubeMusic:"
     private let matcher: YouTubeMusicMatcher
@@ -72,6 +81,23 @@ public struct YouTubeMusicSongSearch: SourceSongSearching {
     public func songs(_ term: String, limit: Int) async throws -> [CatalogSong] {
         guard let entries = await matcher.songs(matching: term) else { throw CatalogError.offline }
         return entries.compactMap(Self.song(from:))
+    }
+
+    public func results(_ term: String, limit: Int) async throws -> CatalogSearchResults {
+        guard let found = await matcher.results(matching: term) else { throw CatalogError.offline }
+        return Self.results(found, limit: limit)
+    }
+
+    /// The site's lists as the search's. Its top result stays on top when
+    /// it is a song or a video (an artist, an album or a playlist there is
+    /// a page Ahenk does not open; the first song stands in for it).
+    public static func results(_ found: YouTubeMusicResults, limit: Int) -> CatalogSearchResults {
+        let songs = found.songs.compactMap(song(from:))
+        let videos = found.videos.compactMap(song(from:))
+        let top: CatalogTopResult? = found.top.flatMap { entry in
+            song(from: entry).map { entry.kind == .artTrack ? .song($0) : .video($0) }
+        }
+        return SourceSearch.results(songs: songs, videos: videos, top: top, limit: limit)
     }
 
     /// The entry as a song opened by its own address on YouTube Music. Its
@@ -91,8 +117,11 @@ public struct YouTubeMusicSongSearch: SourceSongSearching {
 
 // MARK: Spotify
 
-/// Spotify's own search page as songs, for the Spotify app or its web
-/// player (`source`): each with its track ID, so the pick is that track.
+/// Spotify's own search as songs, for the Spotify app or its web player
+/// (`source`): each with its track ID, so the pick is that track. Read
+/// from Spotify's search page, which Ahenk keeps open off screen while
+/// somebody searches (`SpotifySearchPageReading`); a song Spotify lists
+/// and cannot play is not among them.
 public struct SpotifySongSearch: SourceSongSearching {
     private let reader: any SpotifySearchPageReading
     private let source: MusicSource
@@ -106,6 +135,10 @@ public struct SpotifySongSearch: SourceSongSearching {
         guard let url = SpotifySearchPage.url(forTerm: term) else { return [] }
         guard let rows = await reader.rows(for: url) else { throw CatalogError.offline }
         return rows.map { Self.song(from: $0, source: source) }
+    }
+
+    public func prepare() {
+        reader.prepare()
     }
 
     public static func song(from row: SpotifySearchRow, source: MusicSource) -> CatalogSong {

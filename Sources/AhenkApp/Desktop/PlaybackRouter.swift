@@ -85,7 +85,10 @@ final class PlaybackRouter {
             guard source == .demo else { return .unavailable("In demo mode, songs play in the demo player.".l10n) }
             return playDemo(song, startDelay: demoStartDelay ?? startDelay)
         }
-        log.info("Playing \u{201C}\(song.title)\u{201D} in \(source.rawValue)\(interactive ? "" : " (queue)")")
+        // Whether the pick is the source's own song (opened by its ID) or
+        // one from elsewhere that the source is searched for by its title.
+        let known = song.originID(in: source) != nil ? "by its own ID there" : "from \(song.origin?.source.rawValue ?? "the catalog"), found there by title"
+        log.info("Playing \u{201C}\(song.title)\u{201D} in \(source.rawValue) (\(known))\(interactive ? "" : " (queue)")")
         switch source {
         case .appleMusic: return await playInMusic(song, context: context, interactive: interactive)
         case .spotify: return await playInSpotify(song, interactive: interactive)
@@ -160,7 +163,15 @@ final class PlaybackRouter {
         // Signed in to Spotify: the song starts through Spotify's remote
         // and the app stays where it is.
         if let remote = services.spotifyRemote {
-            if await remote.play(trackID: trackID) { return .started }
+            if await remote.play(trackID: trackID) {
+                // Spotify takes any track it is sent, also one it cannot
+                // play (then it stops and plays nothing): look.
+                if await spotifyRefused(trackID: trackID, scripts: scripts) {
+                    log.notice("Spotify took the song and plays nothing: the track cannot be played there")
+                    return .failed("Spotify cannot play this song: it is not available there.".l10n)
+                }
+                return .started
+            }
             if interactive { remote.offerOnce() }
         }
         guard await scripts.automationPermission(for: KnownApps.spotify, askIfNeeded: interactive) == .granted else {
@@ -185,6 +196,22 @@ final class PlaybackRouter {
             }
             return .started
         }
+    }
+
+    /// After Spotify took a track through its remote: `true` when the app
+    /// stands stopped with no track at all, which is what it does with a
+    /// track it cannot play. Anything else (it plays, it still loads, it
+    /// cannot be asked) is left to the queue's own look at what plays.
+    private func spotifyRefused(trackID: String, scripts: any ScriptRunning) async -> Bool {
+        guard await scripts.automationPermission(for: KnownApps.spotify, askIfNeeded: false) == .granted else { return false }
+        for attempt in 0..<6 {
+            try? await Task.sleep(for: .milliseconds(attempt == 0 ? 600 : 450))
+            guard case .success(let check) = await scripts.run(SpotifyAppScripts.playbackCheckScript) else { return false }
+            if SpotifyAppScripts.isPlaying(trackID: trackID, check: check) == true { return false }
+            // Stopped with no track, and still so a moment later.
+            if SpotifyAppScripts.isEmpty(check: check), attempt >= 3 { return true }
+        }
+        return false
     }
 
     private func playInBrowser(_ song: CatalogSong, site: MusicSource) async -> Outcome {

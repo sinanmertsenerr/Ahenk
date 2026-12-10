@@ -461,8 +461,16 @@ public final class BrowserBridgeServer: BrowserBridge, @unchecked Sendable {
     /// The browsers that said hello, right now.
     public var connectedBrowsers: [BridgeBrowserSummary] { queue.sync { registry.summaries(now: clock()) } }
 
+    /// How long Play may take in a tab the browser had put to sleep: the
+    /// extension loads its page again first, then starts it.
+    public static let wakeTimeout: TimeInterval = 18
+
+    /// True when the tab then does what was asked (the extension looks: a
+    /// start the browser refuses its page is not answered as done).
     public func send(_ command: PlaybackCommand, toTab tabKey: String) async -> Bool {
-        let result = await perform(timeout: configuration.commandTimeout) { id -> (Int, BridgeOutbound)? in
+        let starts = command == .play || command == .togglePlayPause
+        let timeout = starts ? max(configuration.commandTimeout, Self.wakeTimeout) : configuration.commandTimeout
+        let result = await perform(timeout: timeout) { id -> (Int, BridgeOutbound)? in
             guard let (connection, tabID) = self.registry.locate(tabKey: tabKey) else { return nil }
             return (connection, .command(BridgeCommand(id: id, tabID: tabID, playback: command)))
         }

@@ -190,7 +190,12 @@ final class NowPlayingServices {
         let remote = SpotifyRemoteSession()
         let spotifyFinder = SpotifyFinderChain([
             SpotifyPageFinder(reader: SpotifySearchWebReader(), cache: catalogCache),
-            ListenBrainzSpotifyFinder(fetcher: fetcher, cache: catalogCache),
+            // The mapping service knows IDs of releases Spotify no longer
+            // plays: only a track Spotify can play is passed on.
+            PlayableSpotifyFinder(
+                ListenBrainzSpotifyFinder(fetcher: fetcher, cache: catalogCache),
+                availability: SpotifyTrackAvailability(fetcher: fetcher, cache: catalogCache)
+            ),
         ])
         let signedIn: @Sendable () async -> SpotifyRemote.Session? = { await remote.signedInSession() }
         let spotifyExact = SpotifyLyricsProvider(exactOnly: true, fetcher: lyricsFetcher, session: signedIn)
@@ -222,24 +227,32 @@ final class NowPlayingServices {
             ),
             catalogCache: catalogCache,
             // Each source is searched for its own songs where it can be
-            // asked without an account. A typed search asks more often than
-            // the wallpaper's lookups, so YouTube's keeps its own pace.
-            songSearches: [
-                .youtube: YouTubeSongSearch(videos: YouTubeVideoSearch(
-                    fetcher: fetcher, region: { storefront.code }, cache: catalogCache,
-                    throttle: RequestThrottle(limit: 24, per: 60, maximumWait: 2)
-                )),
-                .youtubeMusic: YouTubeMusicSongSearch(matcher: YouTubeMusicMatcher(fetcher: fetcher, region: { storefront.code }, cache: catalogCache)),
+            // asked without an account.
+            songSearches: youtubeSearches(fetcher: fetcher, region: { storefront.code }, cache: catalogCache).merging([
                 .spotify: SpotifySongSearch(reader: SpotifySearchWebReader(), source: .spotify),
                 .spotifyWeb: SpotifySongSearch(reader: SpotifySearchWebReader(), source: .spotifyWeb),
                 .deezer: DeezerSongSearch(fetcher: fetcher),
-            ],
+            ]) { own, _ in own },
             // Spotify's own search first (it knows every song it has); the
             // mapping service when its page cannot be read.
             spotifyFinder: spotifyFinder,
             scripts: runner, presence: presence, fetcher: fetcher,
             bridgeServer: bridgeServer, siteLyrics: siteLyrics, spotifyRemote: remote
         )
+    }
+
+    /// YouTube's and YouTube Music's own searches (also the smoke test's).
+    /// A typed search asks more often than the wallpaper's lookups, so
+    /// YouTube's keeps its own pace.
+    static func youtubeSearches(
+        fetcher: any HTTPFetching, region: @escaping @Sendable () -> String, cache: CatalogCache
+    ) -> [MusicSource: any SourceSongSearching] {
+        [
+            .youtube: YouTubeSongSearch(videos: YouTubeVideoSearch(
+                fetcher: fetcher, region: region, cache: cache, throttle: RequestThrottle(limit: 24, per: 60, maximumWait: 2)
+            )),
+            .youtubeMusic: YouTubeMusicSongSearch(matcher: YouTubeMusicMatcher(fetcher: fetcher, region: region, cache: cache)),
+        ]
     }
 
     /// The bridge server's settings: the port range from Settings, 127.0.0.1
@@ -468,6 +481,12 @@ final class NowPlayingServices {
     func perform(_ command: PlaybackCommand) {
         let hub = self.hub
         Task.detached(priority: .userInitiated) { await hub.perform(command) }
+    }
+
+    /// Runs `command` and says whether the player took it.
+    func performed(_ command: PlaybackCommand) async -> Bool {
+        let hub = self.hub
+        return await Task.detached(priority: .userInitiated) { await hub.perform(command) }.value
     }
 
     /// Pauses every playing player of another source (the desktop player's

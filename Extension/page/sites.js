@@ -200,6 +200,13 @@
       });
       return C.clipSegments(answer, videoId);
     },
+    /** Player data (including caption tracks) for any video `videoId`, asked
+     *  through the site's own network manager without changing what plays. */
+    async player(videoId) {
+      const manager = this.network();
+      if (!manager || C.youtubeVideoId(videoId) !== videoId) return null;
+      return manager.fetch('/player', { videoId });
+    },
     kind() {
       if (ytIsAd()) return 'advertisement';
       const details = (ytResponse() || {}).videoDetails || {};

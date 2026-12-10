@@ -257,6 +257,7 @@
 "The catalog does not know this artist." = "Bu sanatçı katalogda yok.";
 "The catalog cannot be reached. Check your connection." = "Kataloğa ulaşılamıyor. Bağlantınızı kontrol edin.";
 "The catalog did not answer." = "Katalog yanıt vermedi.";
+"%@ did not answer the search." = "%@ aramaya yanıt vermedi.";
 "Too many requests to the catalog. Try again in a minute." = "Kataloğa çok fazla istek gönderildi. Bir dakika sonra yeniden deneyin.";
 "Try Again" = "Yeniden Dene";
 "Search" = "Ara";
@@ -344,6 +345,7 @@
 "This song could not be found on Spotify. Spotify shows its search results instead." = "Bu şarkı Spotify'da bulunamadı. Spotify bunun yerine arama sonuçlarını gösteriyor.";
 "Allow Ahenk to control Spotify in System Settings › Privacy & Security › Automation." = "Sistem Ayarları › Gizlilik ve Güvenlik › Otomasyon bölümünde Ahenk'in Spotify'ı denetlemesine izin verin.";
 "Spotify did not start the song." = "Spotify şarkıyı başlatmadı.";
+"Spotify cannot play this song: it is not available there." = "Spotify bu şarkıyı çalamıyor: şarkı orada mevcut değil.";
 "Connect Spotify" = "Spotify'a Bağlan";
 "Connect Spotify…" = "Spotify'a Bağlan…";
 "Sign Out" = "Çıkış Yap";

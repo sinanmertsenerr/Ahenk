@@ -19,4 +19,6 @@ fi
 npx --no-install playwright install chromium
 node e2e.mjs
 # The extension's scripts taking over a page that plays (no Ahenk needed).
-exec node takeover.mjs
+node takeover.mjs
+# Play in a page the browser refuses a start (no Ahenk needed).
+exec node start.mjs

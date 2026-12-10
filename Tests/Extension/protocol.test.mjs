@@ -75,3 +75,20 @@ test('results carry only known extras', () => {
   const songs = P.result('r3', true, { songs: [{ title: 'Quiet Engines', artist: 'Nadia Ferro', duration: 0, trackId: 'ahenkMock02', extra: 1 }] }).songs;
   assert.deepEqual(songs, [{ title: 'Quiet Engines', artist: 'Nadia Ferro', trackId: 'ahenkMock02' }]);
 });
+
+test("a video's captions are handed over as lines of words", () => {
+  assert.equal(P.captions(undefined), undefined);
+  assert.equal(P.captions([]), undefined);
+  assert.equal(P.captions([{ start: -1, text: 'x' }]), undefined, 'no line before the video started');
+  assert.equal(P.captions([{ start: 1, text: '' }]), undefined, 'an empty line says nothing');
+  const lines = P.captions([
+    { start: 14.8, end: 16.2, text: 'Yalnız kalmadım', words: [{ start: 14.8, text: 'Yalnız' }, { start: 15.3, text: 'kalmadım', end: 16.1 }] },
+    { start: 20, text: 'x'.repeat(3000), words: [{ start: 20, text: '' }, { start: 'no', text: 'y' }] },
+    { start: 900, text: 'late' },
+  ]);
+  assert.equal(lines.length, 3);
+  assert.deepEqual(lines[0], { start: 14.8, end: 16.2, text: 'Yalnız kalmadım', words: [{ start: 14.8, text: 'Yalnız' }, { start: 15.3, end: 16.1, text: 'kalmadım' }] });
+  assert.equal(lines[1].text.length, 2000, 'a long line is cut');
+  assert.deepEqual(lines[1].words, [], 'no word at a time that is not a number, none empty');
+  assert.deepEqual(P.result('r4', true, { captions: [{ start: 1, text: 'a' }] }).captions, [{ start: 1, text: 'a' }]);
+});

@@ -16,10 +16,19 @@ const ext = globalThis.browser || globalThis.chrome;
 const P = globalThis.AhenkProtocol;
 const C = globalThis.AhenkCommon;
 
-/** tabId → { port, state, site, windowId, active, lastActive, goneTimer } */
+/** tabId → { port, ready, state, site, windowId, active, lastActive, goneTimer, soundAskedAt } */
 const tabs = new Map();
 /** request id → { request, tabId, phase, waiting, timer } */
 const jobs = new Map();
+/** tabId → { message, timer }: a command that waits for a tab to wake. */
+const waking = new Map();
+/** tabId → true: a woken tab that stands in front of its window until its
+ *  sound runs (see `bringForward`). */
+const shown = new Map();
+/** The ids of commands Ahenk waits for an answer to. An answer may come
+ *  twice (through the relay and from the extension's own script): the
+ *  first one is passed on. Jobs are kept in `jobs` the same way. */
+const owed = new Set();
 
 const bridge = {
   socket: null,
@@ -36,6 +45,14 @@ const bridge = {
 };
 
 const settings = { basePort: P.DEFAULT_PORT, profile: null, loaded: null };
+
+/** What was done lately to reach a tab, newest last (the popup's status
+ *  carries it, for whoever looks into a tab that did not start). */
+const notes = [];
+function note(text) {
+  notes.push(new Date().toISOString().slice(11, 23) + ' ' + text);
+  if (notes.length > 40) notes.shift();
+}
 
 function loadSettings() {
   if (!settings.loaded) {
@@ -193,6 +210,13 @@ function closed(socket) {
   bridge.socket = null;
   bridge.status = 'idle';
   bridge.port = null;
+  // Nobody waits for an answer any more, and the Ahenk that comes counts
+  // its messages from the start again.
+  owed.clear();
+  for (const job of jobs.values()) clearTimeout(job.timer);
+  jobs.clear();
+  for (const waiting of waking.values()) clearTimeout(waiting.timer);
+  waking.clear();
   // Ahenk went away: a tab it sped up or slowed down (its sound effects)
   // gets the song's own speed back.
   for (const tab of tabs.values()) {
@@ -248,12 +272,261 @@ function fromApp(message) {
 }
 
 function forwardCommand(message) {
-  const tab = tabs.get(message.tabId);
-  if (!tab || !tab.port) {
+  if (!tabs.has(message.tabId)) {
     send(P.result(message.id, false, { error: 'no such tab' }));
     return;
   }
-  tab.port.postMessage({ kind: 'command', id: message.id, command: message.command, position: message.position, on: message.on, mode: message.mode, volume: message.volume, rate: message.rate });
+  owed.add(message.id);
+  handOver(message.tabId, { kind: 'command', id: message.id, command: message.command, position: message.position, on: message.on, mode: message.mode, volume: message.volume, rate: message.rate });
+}
+
+// MARK: Reaching a tab's page
+
+// A message reaches a page through its relay (content/relay.js), or is
+// handed to the page by the extension's own script there
+// (`scripting.executeScript`, page/engine.js `take`). The script goes
+// first where the browser has it, for three reasons:
+//
+// - A browser may let a page start sound only from a click (WebKit, until
+//   the page's player was once started by one), and counts the extension's
+//   own script as that click. Play from Ahenk in a tab nobody clicked in
+//   was refused by the browser and nothing was heard.
+// - It reaches a page whose relay no longer answers, and wakes one the
+//   browser has put aside; waited on (`settled`), the page stays awake
+//   until its work is done.
+// - Where no script of the extension runs in the tab at all, it has no
+//   page (asleep, or its page died): asked for sound, it is woken (`wake`).
+
+/** Whether Ahenk's user asked a tab for sound with this message. */
+function wantsSound(message) {
+  if (message.kind === 'command') return message.command === 'play' || message.command === 'toggle';
+  const request = (message.job || {}).request;
+  return request === 'play' || request === 'playPlaylist' || request === 'playQueueItem';
+}
+
+/** False once the browser showed that it runs the extension's script
+ *  beside a page and not in the page's own world (an older Firefox):
+ *  everything then goes through the relays. */
+let pageWorld = true;
+
+/** Runs `func` in the tab's page as the extension's own script.
+ *  `{ value }`: what it returned; `null`: the page took no script. */
+async function inPage(tabId, func, args) {
+  if (!ext.scripting || !pageWorld) return null;
+  try {
+    const answers = await ext.scripting.executeScript({ target: { tabId }, world: 'MAIN', func, args: args || [] });
+    return { value: answers && answers[0] ? answers[0].result : undefined };
+  } catch (_) {
+    return null;
+  }
+}
+
+/** Whether the tab holds a page that runs a script of the extension at
+ *  all. A tab asleep, or one whose page died, runs none. */
+async function hasPage(tabId) {
+  try {
+    const answers = await ext.scripting.executeScript({ target: { tabId }, func: () => true });
+    return !!(answers && answers[0] && answers[0].result === true);
+  } catch (_) {
+    return false;
+  }
+}
+
+/** What a page says about a message it was given: through its relay, or
+ *  as the outcome of the extension's own script in it. */
+function fromPage(message) {
+  if (!message || message.id === undefined) return;
+  if (message.kind === 'result') {
+    if (jobs.has(message.id)) finishJob(message.id, message);
+    else if (owed.delete(message.id)) send(P.result(message.id, !!message.ok, message.error ? { error: message.error } : undefined));
+  } else if (message.kind === 'navigating') {
+    // The page loads another one for the job: the page that comes goes on.
+    const job = jobs.get(message.id);
+    if (job && !job.waiting && (message.phase === undefined || message.phase === job.phase)) {
+      job.phase += 1;
+      job.waiting = true;
+    }
+  }
+}
+
+function throughRelay(tab, message) {
+  if (!tab.port) return false;
+  try {
+    tab.port.postMessage(message);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function describe(message) {
+  return message.kind === 'command' ? `command ${message.command}` : `request ${(message.job || {}).request}`;
+}
+
+/** Gives a command or a job to the tab's page. `woken`: the tab was just
+ *  woken for it, and is not woken again. */
+async function handOver(tabId, message, woken) {
+  const tab = tabs.get(tabId);
+  if (!tab) return;
+  const sound = wantsSound(message);
+  if (sound || (message.kind === 'command' && (message.command === 'next' || message.command === 'previous'))) tab.soundAskedAt = Date.now();
+  if (ext.scripting && (message.kind === 'command' || sound)) {
+    const took = await inPage(tabId, (given) => {
+      const engine = window.__ahenkEngine;
+      return engine && typeof engine.take === 'function' ? engine.take(given) : null;
+    }, [message]);
+    if (took && took.value === true) {
+      note(`${describe(message)}: taken by the page of tab ${tabId}`);
+      inPage(tabId, (id) => {
+        const engine = window.__ahenkEngine;
+        return engine && typeof engine.settled === 'function' ? engine.settled(id) : null;
+      }, [message.id]).then((settled) => {
+        if (settled && settled.value && typeof settled.value === 'object') fromPage(settled.value);
+      });
+      return;
+    }
+    if (!took && pageWorld) {
+      if (await hasPage(tabId)) {
+        // A page is there and only its own world is closed to the extension.
+        pageWorld = false;
+        note('this browser runs no script of the extension in a page\'s own world: relays only from here on');
+      } else if (sound && !woken) {
+        note(`${describe(message)}: tab ${tabId} holds no page; waking it`);
+        wake(tabId, message);
+        return;
+      }
+    }
+  }
+  // The page that was there may have gone while the script was tried.
+  if (throughRelay(tabs.get(tabId) || tab, message)) {
+    note(`${describe(message)}: through the relay of tab ${tabId}`);
+    return;
+  }
+  note(`${describe(message)}: tab ${tabId} could not be reached`);
+  if (message.kind === 'command') fromPage({ kind: 'result', id: message.id, ok: false, error: 'no such tab' });
+  else {
+    const job = jobs.get(message.id);
+    if (job) job.waiting = true;
+  }
+}
+
+/**
+ * A tab that holds no page (the browser put it to sleep, or its page
+ * died) and was asked for sound: it is loaded again and the page that
+ * comes takes the message. A job's tab goes straight to where the job's
+ * song is, as a new tab would. (It stands in front of its window until its
+ * sound runs, see `bringForward`.)
+ */
+async function wake(tabId, message) {
+  if (message.kind === 'job') {
+    const job = jobs.get(message.id);
+    if (!job) return;
+    const url = jobURL(job.request);
+    job.waiting = true;
+    if (url) job.phase = 2;
+    try {
+      if (url) await ext.tabs.update(tabId, { url });
+      else await ext.tabs.reload(tabId);
+      bringForward(tabId);
+    } catch (error) {
+      finishJob(job.id, { ok: false, outcome: 'failed', error: 'the tab did not wake: ' + String(error && error.message) });
+    }
+    return;
+  }
+  const before = waking.get(tabId);
+  if (before) {
+    clearTimeout(before.timer);
+    fromPage({ kind: 'result', id: before.message.id, ok: false, error: 'asked again' });
+  }
+  const give = () => {
+    waking.delete(tabId);
+    fromPage({ kind: 'result', id: message.id, ok: false, error: 'the tab did not wake' });
+  };
+  // A page that just loaded is still, and takes a moment until it holds
+  // its song: what was asked of it is Play, with patience.
+  waking.set(tabId, { message: Object.assign({}, message, { command: 'play', patient: true }), timer: setTimeout(give, 15000) });
+  try {
+    await ext.tabs.reload(tabId);
+    bringForward(tabId);
+  } catch (_) {
+    const waiting = waking.get(tabId);
+    if (waiting) clearTimeout(waiting.timer);
+    give();
+  }
+}
+
+/**
+ * A page that was never on screen loads no sound: a tab woken in the
+ * background says it plays and stands still at the song's start. So a tab
+ * that is woken is put in front of its window, and as soon as its sound
+ * runs the tab that was there gets its place back, unless somebody chose
+ * another one meanwhile. A tab whose sound never comes stays in front,
+ * where its page can be looked at.
+ */
+async function bringForward(tabId) {
+  if (shown.has(tabId)) return;
+  shown.set(tabId, true);
+  try {
+    const tab = await ext.tabs.get(tabId);
+    if (tab.active) return;
+    const front = await ext.tabs.query({ active: true, windowId: tab.windowId });
+    const before = front && front[0] ? front[0].id : null;
+    await ext.tabs.update(tabId, { active: true });
+    note(`tab ${tabId} put in front of tab ${before} until its sound runs`);
+    const end = Date.now() + 25000;
+    while (Date.now() < end) {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      if (!(await soundRuns(tabId))) continue;
+      const now = await ext.tabs.query({ active: true, windowId: tab.windowId });
+      const back = before !== null && now && now[0] && now[0].id === tabId;
+      if (back) await ext.tabs.update(before, { active: true });
+      note(`tab ${tabId} plays; ${back ? `tab ${before} is in front again` : 'the front was left as it is'}`);
+      return;
+    }
+    note(`tab ${tabId} did not start its sound; it stays in front`);
+  } catch (error) {
+    // The tab, or the one that was in front, is gone: nothing to put back.
+    note(`tab ${tabId} could not be put in front: ${String(error && error.message)}`);
+  } finally {
+    shown.delete(tabId);
+  }
+}
+
+/** Whether sound runs in the tab's page: an element that plays and has
+ *  moved on from where it started; without a look into the page, what the
+ *  page reports. */
+async function soundRuns(tabId) {
+  const look = await inPage(tabId, () => Array.from(document.querySelectorAll('video, audio')).some((media) => !media.paused && media.readyState >= 2 && media.currentTime > 0.25));
+  if (look) return look.value === true;
+  const tab = tabs.get(tabId);
+  return !!(tab && tab.state && tab.state.state === 'playing' && Date.now() - (tab.soundAskedAt || 0) > 3000);
+}
+
+/** The page of a tab is there (again): what waited for it goes on. */
+function pageReady(tabId) {
+  const tab = tabs.get(tabId);
+  if (tab) tab.ready = true;
+  for (const job of jobs.values()) if (job.tabId === tabId && job.waiting) dispatchJob(job);
+  const waiting = waking.get(tabId);
+  if (!waiting) return;
+  clearTimeout(waiting.timer);
+  waking.delete(tabId);
+  handOver(tabId, waiting.message, true);
+}
+
+/** A page asks for a start of its sound (page/engine.js `askLeave`): given
+ *  only for what Ahenk's user asked of the tab a moment ago, so that no
+ *  page gets a start of its own this way. */
+async function giveLeave(tabId, tab, id) {
+  let ok = false;
+  if (Date.now() - (tab.soundAskedAt || 0) < 30000) {
+    const answer = await inPage(tabId, () => {
+      const engine = window.__ahenkEngine;
+      return !!(engine && typeof engine.start === 'function' && engine.start());
+    });
+    ok = !!(answer && answer.value);
+  }
+  throughRelay(tabs.get(tabId) || tab, { kind: 'left', id, ok });
 }
 
 // MARK: Requests that may navigate (search and play, playlists)
@@ -284,28 +557,69 @@ async function startJob(message) {
       finishJob(job.id, { ok: false, outcome: 'noTab', error: 'no tab of the site' });
       return;
     }
-    const song = request.song || {};
-    let url = null;
-    if (request.request === 'playPlaylist') url = request.playlistUrl || C.siteURL(request.site, 'home');
-    else if (request.site === 'spotify' && C.spotifyTrackId(song.trackId || song.url || '')) url = C.siteURL('spotify', 'track', C.spotifyTrackId(song.trackId || song.url));
-    // A video the site knows by ID opens as that video, not as a search for its title.
-    else if ((request.site === 'youtube' || request.site === 'youtubeMusic') && C.youtubeVideoId(song.trackId || '')) url = C.siteURL(request.site, 'track', C.youtubeVideoId(song.trackId));
-    else url = C.siteURL(request.site, 'search', C.searchQuery(song));
+    const url = jobURL(request);
     if (!url) {
       finishJob(job.id, { ok: false, outcome: 'noTab' });
       return;
     }
     try {
-      const created = await ext.tabs.create({ url, active: true });
-      job.tabId = created.id;
       job.phase = 2;
       job.waiting = true;
+      // A tab of the site that is open without a page that answers (asleep,
+      // say) takes the song; else a new tab opens.
+      const quiet = await quietTab(request.site);
+      if (!jobs.has(job.id)) return;
+      if (quiet !== null) {
+        job.tabId = quiet;
+        await ext.tabs.update(quiet, { url });
+        bringForward(quiet);
+        return;
+      }
+      const created = await ext.tabs.create({ url, active: true });
+      if (!jobs.has(job.id)) return;
+      job.tabId = created.id;
+      // Its page may have said it is ready before the job knew its tab.
+      const tab = tabs.get(created.id);
+      if (tab && tab.port && tab.ready && job.waiting) dispatchJob(job);
     } catch (error) {
       finishJob(job.id, { ok: false, outcome: 'noTab', error: String(error && error.message) });
     }
     return;
   }
   dispatchJob(job);
+}
+
+/** Where a tab goes to play a job's song or playlist. */
+function jobURL(request) {
+  const song = request.song || {};
+  if (request.request === 'playPlaylist') return request.playlistUrl || C.siteURL(request.site, 'home');
+  if (request.request !== 'play') return null;
+  if (request.site === 'spotify' && C.spotifyTrackId(song.trackId || song.url || '')) return C.siteURL('spotify', 'track', C.spotifyTrackId(song.trackId || song.url));
+  // A video the site knows by ID opens as that video, not as a search for its title.
+  if ((request.site === 'youtube' || request.site === 'youtubeMusic') && C.youtubeVideoId(song.trackId || '')) return C.siteURL(request.site, 'track', C.youtubeVideoId(song.trackId));
+  return C.siteURL(request.site, 'search', C.searchQuery(song));
+}
+
+/** A tab of `site` the browser holds that no page answers from (`null`:
+ *  none): the one looked at last. */
+async function quietTab(site) {
+  if (!ext.tabs.query) return null;
+  const manifest = ext.runtime.getManifest();
+  const patterns = Array.from(new Set((manifest.content_scripts || []).flatMap((group) => group.matches || [])));
+  let open = [];
+  try {
+    open = await ext.tabs.query({ url: patterns });
+  } catch (_) {
+    return null;
+  }
+  let best = null;
+  for (const tab of open) {
+    if (!Number.isInteger(tab.id) || C.siteForURL(tab.url || '') !== site) continue;
+    const known = tabs.get(tab.id);
+    if (known && known.port) continue;
+    if (!best || (tab.lastAccessed || 0) > (best.lastAccessed || 0)) best = tab;
+  }
+  return best ? best.id : null;
 }
 
 function dispatchJob(job) {
@@ -315,7 +629,7 @@ function dispatchJob(job) {
     return;
   }
   job.waiting = false;
-  tab.port.postMessage({ kind: 'job', id: job.id, job: Object.assign({}, job.request, { phase: job.phase }) });
+  handOver(job.tabId, { kind: 'job', id: job.id, job: Object.assign({}, job.request, { phase: job.phase }) });
 }
 
 function finishJob(id, answer) {
@@ -342,6 +656,12 @@ function removeTab(tabId) {
   for (const job of Array.from(jobs.values())) {
     if (job.tabId === tabId) finishJob(job.id, { ok: false, outcome: 'failed', error: 'the tab closed' });
   }
+  const waiting = waking.get(tabId);
+  if (waiting) {
+    clearTimeout(waiting.timer);
+    waking.delete(tabId);
+    fromPage({ kind: 'result', id: waiting.message.id, ok: false, error: 'the tab closed' });
+  }
   const tab = tabs.get(tabId);
   if (!tab) return;
   clearTimeout(tab.goneTimer);
@@ -362,6 +682,7 @@ ext.runtime.onConnect.addListener((port) => {
   if (existing) clearTimeout(existing.goneTimer);
   const tab = existing || { state: null, lastActive: senderTab.active ? Date.now() : 0 };
   tab.port = port;
+  tab.ready = false;
   tab.site = site;
   tab.windowId = senderTab.windowId;
   tab.active = !!senderTab.active;
@@ -372,7 +693,7 @@ ext.runtime.onConnect.addListener((port) => {
     if (!message || typeof message.kind !== 'string') return;
     switch (message.kind) {
       case 'ready':
-        for (const job of jobs.values()) if (job.tabId === tabId && job.waiting) dispatchJob(job);
+        pageReady(tabId);
         break;
       case 'state': {
         const previous = tab.state;
@@ -389,17 +710,12 @@ ext.runtime.onConnect.addListener((port) => {
         }
         break;
       case 'result':
-        if (jobs.has(message.id)) finishJob(message.id, message);
-        else send(P.result(message.id, !!message.ok, message.error ? { error: message.error } : undefined));
+      case 'navigating':
+        fromPage(message);
         break;
-      case 'navigating': {
-        const job = jobs.get(message.id);
-        if (job) {
-          job.phase += 1;
-          job.waiting = true;
-        }
+      case 'leave':
+        giveLeave(tabId, tab, message.id);
         break;
-      }
       case 'lyrics':
         if (Array.isArray(message.lines)) send(P.lyrics(tabId, site, message.song, message.lines, message.heard === true));
         break;
@@ -412,6 +728,7 @@ ext.runtime.onConnect.addListener((port) => {
     void (ext.runtime && ext.runtime.lastError);
     if (tab.port !== port) return;
     tab.port = null;
+    tab.ready = false;
     // A job the page was still carrying out goes on in the page that comes
     // next (a click on the site that loaded a new page, not announced).
     for (const job of jobs.values()) {
@@ -422,7 +739,15 @@ ext.runtime.onConnect.addListener((port) => {
     }
     // A reload or a navigation brings a new port at once; a closed tab does not.
     tab.goneTimer = setTimeout(() => {
-      if (!tab.port) removeTab(tabId);
+      if (tab.port) return;
+      // A tab that is being woken has no page yet: it is given its time.
+      if (waking.has(tabId) || Array.from(jobs.values()).some((job) => job.tabId === tabId && job.waiting)) {
+        tab.goneTimer = setTimeout(() => {
+          if (!tab.port) removeTab(tabId);
+        }, 16000);
+        return;
+      }
+      removeTab(tabId);
     }, 4000);
   });
 });
@@ -519,6 +844,7 @@ ext.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       newerVersion: bridge.newerVersion,
       lastError: bridge.lastError,
       tabs: reportedTabs().map((tab) => ({ site: tab.site, title: tab.title, artist: tab.artist, state: tab.state })),
+      notes: notes.slice(),
     });
   });
   return true;

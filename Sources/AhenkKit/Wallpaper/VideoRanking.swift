@@ -217,11 +217,13 @@ public enum VideoRanking {
     // MARK: Names
 
     /// The artist as given and its parts ("A & B feat. C" → "a and b feat c",
-    /// "a", "b", "c"), normalized; the first is the whole string.
+    /// "a", "b", "c"), normalized; the first is the whole string. A site
+    /// joins a song's artists with its own language's "and": YouTube Music
+    /// in Turkish says "A ve B".
     public static func artistNames(_ artist: String) -> [String] {
         let full = TrackMatching.normalized(artist)
         guard !full.isEmpty else { return [] }
-        let separators = #"\s*(?:,|&|/|;|\+|\s(?:x|feat\.?|ft\.?|featuring|with|and|vs\.?)\s)\s*"#
+        let separators = #"\s*(?:,|&|/|;|\+|\s(?:x|feat\.?|ft\.?|featuring|with|and|ve|vs\.?)\s)\s*"#
         let parts = artist.replacingOccurrences(of: separators, with: "\u{1F}", options: [.regularExpression, .caseInsensitive])
             .split(separator: "\u{1F}")
             .map { TrackMatching.normalized(String($0)) }

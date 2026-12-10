@@ -17,6 +17,8 @@ enum SongClipOffsetFinder {
     static let waitForMore: Duration = .milliseconds(400)
     static let maximumMisses = 90
     static let maximumFailures = 60
+    /// Seconds without any player for the clip before hearing gives up (for now).
+    static let maximumAbsences = 20
 
     enum Outcome: Equatable {
         case heard(LyricShift)
@@ -25,11 +27,14 @@ enum SongClipOffsetFinder {
     }
 
     /// - Parameters:
+    ///   - player: the clip's player as it is now (a display may let one
+    ///     go and make another while the clip is heard); `nil` while
+    ///     there is none.
     ///   - range: the offsets that are possible at all (`SongClip.possibleOffsets`).
     ///   - onLikely: called with an answer that is likely but not yet
     ///     sure (`LyricShift.isLikely`), so the clip can be moved at once.
     static func hear(
-        _ media: YouTubeMediaView, lines: [LyricLine], runner: WhisperRunner, log: AhenkLogger,
+        _ player: @escaping @MainActor () -> YouTubeMediaView?, length: TimeInterval?, lines: [LyricLine], runner: WhisperRunner, log: AhenkLogger,
         within range: ClosedRange<Double>? = nil, onLikely: (@MainActor (LyricShift) -> Void)? = nil
     ) async -> Outcome {
         var words: [RecognizedWord] = []
@@ -38,9 +43,24 @@ enum SongClipOffsetFinder {
         var misses = 0
         var failures = 0
         var best: LyricShift?
-        let length = media.candidate.duration ?? .infinity
+        let length = length ?? .infinity
+        /// The player whose sound `from` counts in: another one starts anew.
+        weak var heard: YouTubeMediaView?
+        var absent = 0
         while windows < maximumWindows, from + 6 < length {
             if Task.isCancelled { return .cannotTell("stopped") }
+            guard let media = player() else {
+                // No player right now (its display is covered, the song paused).
+                absent += 1
+                if absent >= maximumAbsences { return .cannotTell("the clip's player went away") }
+                try? await Task.sleep(for: .seconds(1))
+                continue
+            }
+            absent = 0
+            if media !== heard {
+                heard = media
+                from = 0
+            }
             switch await media.sound(from: from, seconds: min(windowSeconds, length - from)) {
             case .failed(let reason):
                 // The player starts a new stream now and then (another

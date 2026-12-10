@@ -19,6 +19,9 @@
     metadataAt: 0,
     /** Media elements that played, newest last (at most a few). */
     media: [],
+    /** When the browser last refused the page a start of its sound (ms):
+     *  a page may start sound only from a click where the browser says so. */
+    refusedAt: 0,
     /** JSON responses that may hold lyrics, for the engine. */
     onJSON: null,
   };
@@ -104,7 +107,22 @@
   const play = HTMLMediaElement.prototype.play;
   HTMLMediaElement.prototype.play = function () {
     remember(this);
-    return play.apply(this, arguments);
+    const started = play.apply(this, arguments);
+    // A start the browser refuses because no click led to it: the engine
+    // then asks the extension to start it (see "Starting sound" there).
+    // The site gets its own promise back, untouched.
+    try {
+      if (started && typeof started.then === 'function') {
+        started.then(undefined, (error) => {
+          if (!error || error.name !== 'NotAllowedError') return;
+          state.refusedAt = Date.now();
+          notify();
+        });
+      }
+    } catch (_) {
+      // Never in the site's way.
+    }
+    return started;
   };
   document.addEventListener('play', (event) => remember(event.target), true);
   document.addEventListener('playing', (event) => remember(event.target), true);

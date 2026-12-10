@@ -485,6 +485,11 @@ public struct BridgeRequest: Codable, Equatable, Sendable {
         /// Where a song falls in its music video `videoID`, as the site
         /// itself pairs the two.
         case clip
+        /// The words a video `videoID` hears in its own captions, timed for
+        /// that very video (the same words the extension presses in from its
+        /// player: uploading them into the event stream would be a second
+        /// door to the same room).
+        case captions
     }
 
     public var id: String
@@ -675,12 +680,15 @@ public struct BridgeResult: Codable, Equatable, Sendable {
     public var volume: Double?
     public var sound: BridgeSound?
     public var clip: BridgeClip?
+    /// `captions`: the video's captions as lines of words.
+    public var captions: [BridgeLyricLine]?
 
     public init(
         id: String, ok: Bool, outcome: Outcome? = nil, error: String? = nil, tabID: Int? = nil, playlists: [BridgePlaylist]? = nil,
         songs: [BridgeSong]? = nil, queue: [BridgeQueueItem]? = nil, volume: Double? = nil, sound: BridgeSound? = nil,
-        clip: BridgeClip? = nil
+        clip: BridgeClip? = nil, captions: [BridgeLyricLine]? = nil
     ) {
+        self.captions = captions
         self.clip = clip
         self.id = id
         self.ok = ok
@@ -694,7 +702,7 @@ public struct BridgeResult: Codable, Equatable, Sendable {
         self.sound = sound
     }
 
-    enum CodingKeys: String, CodingKey { case id, ok, outcome, error, tabID = "tabId", playlists, songs, queue, volume, sound, clip }
+    enum CodingKeys: String, CodingKey { case id, ok, outcome, error, tabID = "tabId", playlists, songs, queue, volume, sound, clip, captions }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -709,6 +717,7 @@ public struct BridgeResult: Codable, Equatable, Sendable {
         volume = (c.lenientOptional(.volume) as Double?).flatMap { $0.isFinite ? min(1, max(0, $0)) : nil }
         sound = c.lenientOptional(.sound)
         clip = (c.lenientOptional(.clip) as BridgeClip?).flatMap { $0.segments.isEmpty ? nil : $0 }
+        captions = c.contains(.captions) ? c.lenientArray(.captions, []) : nil
     }
 }
 

@@ -21,11 +21,14 @@ public struct YouTubeVideo: Hashable, Sendable, Codable {
     /// A live stream (now or upcoming).
     public var isLive: Bool
     public var viewCount: Int?
+    /// The channels of a video several share, by name, in YouTube's order
+    /// (`channel` then reads "First and 2 more"); `nil` for one channel.
+    public var collaborators: [String]?
 
     public init(
         id: String, title: String, channel: String, channelID: String? = nil, duration: TimeInterval? = nil,
         isOfficialArtistChannel: Bool = false, isVerifiedChannel: Bool = false, isArtTrack: Bool = false,
-        isLive: Bool = false, viewCount: Int? = nil
+        isLive: Bool = false, viewCount: Int? = nil, collaborators: [String]? = nil
     ) {
         self.id = id
         self.title = title
@@ -37,6 +40,7 @@ public struct YouTubeVideo: Hashable, Sendable, Codable {
         self.isArtTrack = isArtTrack
         self.isLive = isLive
         self.viewCount = viewCount
+        self.collaborators = collaborators
     }
 }
 
@@ -111,7 +115,8 @@ public enum YouTubeSearchDecoder {
             isVerifiedChannel: ownerBadges.contains("BADGE_STYLE_TYPE_VERIFIED") || ownerBadges.contains("BADGE_STYLE_TYPE_VERIFIED_ARTIST"),
             isArtTrack: snippets.contains(where: isGeneratedDescription),
             isLive: overlayLive || videoBadges.contains("BADGE_STYLE_TYPE_LIVE_NOW"),
-            viewCount: text(renderer["viewCountText"]).flatMap(count(from:))
+            viewCount: text(renderer["viewCountText"]).flatMap(count(from:)),
+            collaborators: collaborators(owner)
         )
     }
 
@@ -132,6 +137,29 @@ public enum YouTubeSearchDecoder {
         let joined = runs.compactMap { $0["text"] as? String }.joined()
         let trimmed = joined.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// The names in the "Collaborators" list a shared video's channel
+    /// opens; `nil` without one.
+    static func collaborators(_ owner: Any?) -> [String]? {
+        let runs = (owner as? [String: Any])?["runs"] as? [[String: Any]] ?? []
+        guard let dialog = (runs.first?["navigationEndpoint"] as? [String: Any])?["showDialogCommand"] else { return nil }
+        var names: [String] = []
+        func walk(_ node: Any) {
+            if let dictionary = node as? [String: Any] {
+                if let item = dictionary["listItemViewModel"] as? [String: Any],
+                   let name = ((item["title"] as? [String: Any])?["content"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !name.isEmpty {
+                    names.append(name)
+                    return
+                }
+                dictionary.values.forEach(walk)
+            } else if let array = node as? [Any] {
+                array.forEach(walk)
+            }
+        }
+        walk(dialog)
+        return names.count > 1 ? names : nil
     }
 
     private static func channelID(_ owner: Any?) -> String? {

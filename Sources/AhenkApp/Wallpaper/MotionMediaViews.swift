@@ -38,6 +38,11 @@ enum LayerClock {
 final class CoverMotionView: WallpaperMediaView {
     private let drift = CALayer()
     private let picture = CALayer()
+    /// The cover itself, sharp, in the middle of its own blur: a song
+    /// without a video still shows what it is. It breathes and floats a
+    /// little while the song plays (`plate` moves, `face` is the picture).
+    private let plate = CALayer()
+    private let face = CALayer()
     private var frameRate: Int
     private var coverKey: String?
     private var isPlaying = false
@@ -55,7 +60,23 @@ final class CoverMotionView: WallpaperMediaView {
         picture.actions = ["bounds": NSNull(), "position": NSNull()]
         drift.addSublayer(picture)
         layer?.addSublayer(drift)
+        plate.actions = ["bounds": NSNull(), "position": NSNull(), "transform": NSNull(), "shadowPath": NSNull()]
+        plate.shadowColor = NSColor.black.cgColor
+        plate.shadowOpacity = 0.45
+        plate.shadowOffset = CGSize(width: 0, height: -14)
+        plate.isHidden = true
+        face.contentsGravity = .resizeAspectFill
+        face.masksToBounds = true
+        face.actions = ["bounds": NSNull(), "position": NSNull(), "cornerRadius": NSNull()]
+        plate.addSublayer(face)
+        layer?.addSublayer(plate)
         place()
+    }
+
+    /// The side of the sharp cover: under half the screen's height, so the
+    /// widgets around the middle keep their room.
+    static func plateSide(in size: CGSize) -> CGFloat {
+        (min(size.height * 0.44, size.width * 0.32)).rounded()
     }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -72,8 +93,17 @@ final class CoverMotionView: WallpaperMediaView {
         drift.bounds = CGRect(origin: .zero, size: size)
         drift.position = CGPoint(x: bounds.midX, y: bounds.midY)
         picture.frame = drift.bounds
+        let side = Self.plateSide(in: bounds.size)
+        plate.bounds = CGRect(x: 0, y: 0, width: side, height: side)
+        plate.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        plate.shadowRadius = side * 0.07
+        plate.shadowPath = CGPath(roundedRect: plate.bounds, cornerWidth: side * 0.05, cornerHeight: side * 0.05, transform: nil)
+        face.frame = plate.bounds
+        face.cornerRadius = side * 0.05
+        face.cornerCurve = .continuous
         CATransaction.commit()
         drift.removeAnimation(forKey: "drift")
+        plate.removeAnimation(forKey: "breathe")
         animate()
     }
 
@@ -94,6 +124,11 @@ final class CoverMotionView: WallpaperMediaView {
             fade.duration = self.picture.contents == nil ? 0 : 1.2
             self.picture.add(fade, forKey: "cover")
             self.picture.contents = image
+            // The cover itself over its blur (nothing over the palette of a
+            // song without one).
+            self.plate.add(fade, forKey: "cover")
+            self.face.contents = cover
+            self.plate.isHidden = cover == nil
             self.markReady()
         }
     }
@@ -101,12 +136,14 @@ final class CoverMotionView: WallpaperMediaView {
     override func setPlaying(_ playing: Bool) {
         isPlaying = playing
         if playing { LayerClock.resume(drift) } else { LayerClock.pause(drift) }
+        if playing { LayerClock.resume(plate) } else { LayerClock.pause(plate) }
     }
 
     override func apply(_ plan: WallpaperPowerPlan) {
         guard plan.animationFrameRate != frameRate else { return }
         frameRate = plan.animationFrameRate
         drift.removeAnimation(forKey: "drift")
+        plate.removeAnimation(forKey: "breathe")
         animate()
     }
 
@@ -114,7 +151,9 @@ final class CoverMotionView: WallpaperMediaView {
         super.tearDown()
         blurTask?.cancel()
         drift.removeAllAnimations()
+        plate.removeAllAnimations()
         picture.contents = nil
+        face.contents = nil
     }
 
     private func animate() {
@@ -136,6 +175,31 @@ final class CoverMotionView: WallpaperMediaView {
         path.preferredFrameRateRange = LayerClock.rate(frameRate)
         drift.add(path, forKey: "drift")
         if !isPlaying { LayerClock.pause(drift) }
+        // The cover breathes and floats: small enough to be felt rather
+        // than watched (two percent of its size, a hundredth of the
+        // screen, a degree), on a slow, uneven round.
+        let lift = bounds.height * 0.008
+        let turn = CGFloat.pi / 180 * 0.8
+        func pose(scale: CGFloat, x: CGFloat, y: CGFloat, angle: CGFloat) -> NSValue {
+            var transform = CATransform3DMakeScale(scale, scale, 1)
+            transform = CATransform3DRotate(transform, angle, 0, 0, 1)
+            return NSValue(caTransform3D: CATransform3DConcat(transform, CATransform3DMakeTranslation(x, y, 0)))
+        }
+        let breathe = CAKeyframeAnimation(keyPath: "transform")
+        breathe.values = [
+            pose(scale: 1.0, x: 0, y: 0, angle: 0),
+            pose(scale: 1.018, x: lift * 0.5, y: lift, angle: turn * 0.6),
+            pose(scale: 1.006, x: -lift * 0.4, y: lift * 0.3, angle: -turn * 0.4),
+            pose(scale: 1.022, x: -lift * 0.2, y: -lift * 0.7, angle: -turn),
+            pose(scale: 1.0, x: 0, y: 0, angle: 0),
+        ]
+        breathe.keyTimes = [0, 0.27, 0.5, 0.78, 1]
+        breathe.duration = 21
+        breathe.repeatCount = .infinity
+        breathe.calculationMode = .cubic
+        breathe.preferredFrameRateRange = LayerClock.rate(frameRate)
+        plate.add(breathe, forKey: "breathe")
+        if !isPlaying { LayerClock.pause(plate) }
     }
 
     /// The cover at 480 px, blurred, a little more saturated and darker.

@@ -30,6 +30,8 @@ final class YouTubeMediaView: WallpaperMediaView {
     /// The player's sound is held as it arrives, to be read (`sound`).
     let hearsSound: Bool
     private var soundAnswers: [Int: CheckedContinuation<ClipSoundAnswer, Never>] = [:]
+    private var captionAnswers: [Int: CheckedContinuation<[RecognizedWord]?, Never>] = [:]
+    private var cachedCaptions: [RecognizedWord]??
     private var nextSoundID = 1
     private let canvas = NSView()
     private var webView: WKWebView?
@@ -180,7 +182,9 @@ final class YouTubeMediaView: WallpaperMediaView {
         configuration.userContentController.add(proxy, name: YouTubeEmbed.messageHandler)
         configuration.userContentController.addUserScript(Self.muteScript)
         configuration.userContentController.addUserScript(Self.pictureOnlyScript)
-        if hearsSound { Self.soundScripts.forEach(configuration.userContentController.addUserScript) }
+        if hearsSound {
+            Self.soundScripts.forEach(configuration.userContentController.addUserScript)
+        }
         messages = proxy
         let webView = WKWebView(frame: canvas.bounds, configuration: configuration)
         webView.navigationDelegate = proxy
@@ -232,6 +236,7 @@ final class YouTubeMediaView: WallpaperMediaView {
     /// there (then nothing is heard).
     private static let soundScripts: [WKUserScript] = {
         guard let sound = BrowserExtensionInstaller.script("lib/sound.js"), let hooks = BrowserExtensionInstaller.script("page/hooks.js") else { return [] }
+        let lyrics = BrowserExtensionInstaller.script("lib/lyrics.js")
         let reader = """
         (function () {
           if (window.top === window || !/(^|\\.)youtube(-nocookie)?\\.com$/.test(location.hostname)) return;
@@ -251,7 +256,38 @@ final class YouTubeMediaView: WallpaperMediaView {
             held.decoded = { run: run, bytes: bytes, samples: samples };
             return samples;
           };
+          var readCaptions = async function () {
+            var L = window.AhenkLyrics;
+            if (!L) return null;
+            var player = document.getElementById('movie_player');
+            var response = player && typeof player.getPlayerResponse === 'function' ? player.getPlayerResponse() : null;
+            if (!response || !response.captions) response = window.ytInitialPlayerResponse || null;
+            var list = response && response.captions && response.captions.playerCaptionsTracklistRenderer
+              && response.captions.playerCaptionsTracklistRenderer.captionTracks;
+            if (!Array.isArray(list) || !list.length) return null;
+            var written = L.pickCaptionTrack(list, navigator.language);
+            var track = written || L.pickHeardTrack(list);
+            if (!track || !track.baseUrl) return null;
+            var url = track.baseUrl + (track.baseUrl.indexOf('?') === -1 ? '?' : '&') + 'fmt=json3';
+            var fetched = await fetch(url);
+            if (!fetched.ok) return null;
+            var json = await fetched.json();
+            var lines = json && (written ? L.fromYouTubeCaptions(json) : L.fromYouTubeAutoCaptions(json));
+            return lines && lines.length ? lines : null;
+          };
           window.addEventListener('message', async function (event) {
+            var askCaptions = event.data && event.data.ahenkCaptions;
+            if (askCaptions) {
+              var reply = { type: 'captions', id: askCaptions.id };
+              try {
+                var lines = await readCaptions();
+                if (lines) reply.lines = lines;
+              } catch (error) {
+                reply.error = String(error);
+              }
+              answer(reply);
+              return;
+            }
             var ask = event.data && event.data.ahenkSound;
             if (!ask) return;
             var message = { type: 'sound', id: ask.id };
@@ -283,8 +319,58 @@ final class YouTubeMediaView: WallpaperMediaView {
           });
         })();
         """
-        return [sound, hooks, reader].map { WKUserScript(source: $0, injectionTime: .atDocumentStart, forMainFrameOnly: false) }
+        var scripts = [sound, hooks]
+        if let lyrics { scripts.append(lyrics) }
+        scripts.append(reader)
+        return scripts.map { WKUserScript(source: $0, injectionTime: .atDocumentStart, forMainFrameOnly: false) }
     }()
+
+    /// The clip video's own captions, read directly from the embedded player's
+    /// frame (works for any music source, even with no browser extension).
+    func captions() async -> [RecognizedWord]? {
+        if let cached = cachedCaptions { return cached }
+        guard hearsSound, !Self.soundScripts.isEmpty, let webView else { return nil }
+        let id = nextSoundID
+        nextSoundID += 1
+        let words: [RecognizedWord]? = await withCheckedContinuation { continuation in
+            captionAnswers[id] = continuation
+            let ask = "{ahenkCaptions:{id:\(id)}}"
+            webView.evaluateJavaScript("(function(){var f=document.querySelector('iframe');if(f&&f.contentWindow)f.contentWindow.postMessage(\(ask),'*');})()", completionHandler: nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+                self?.captionAnswers.removeValue(forKey: id)?.resume(returning: nil)
+            }
+        }
+        if let words, !words.isEmpty { cachedCaptions = words }
+        return words
+    }
+
+    private func receivedCaptions(_ message: [String: Any]) {
+        guard let id = (message["id"] as? NSNumber)?.intValue, let continuation = captionAnswers.removeValue(forKey: id) else { return }
+        guard let rawLines = message["lines"] as? [[String: Any]], !rawLines.isEmpty else {
+            continuation.resume(returning: nil)
+            return
+        }
+        var words: [RecognizedWord] = []
+        for line in rawLines {
+            if let rawWords = line["words"] as? [[String: Any]], !rawWords.isEmpty {
+                for word in rawWords {
+                    guard let text = word["text"] as? String, !text.isEmpty,
+                          let start = (word["start"] as? NSNumber)?.doubleValue, start.isFinite, start >= 0
+                    else { continue }
+                    let end = (word["end"] as? NSNumber)?.doubleValue
+                    words.append(RecognizedWord(text: text, start: start, end: (end.flatMap { $0.isFinite && $0 > start ? $0 : nil }) ?? start + 0.3))
+                }
+            } else if let text = (line["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty,
+                      let start = (line["start"] as? NSNumber)?.doubleValue, start.isFinite, start >= 0 {
+                let end = (line["end"] as? NSNumber)?.doubleValue
+                words.append(RecognizedWord(text: text, start: start, end: (end.flatMap { $0.isFinite && $0 > start ? $0 : nil }) ?? start + 3))
+            }
+        }
+        continuation.resume(returning: words.isEmpty ? nil : words)
+    }
+
+    /// The player is there (not let go yet).
+    var isLoaded: Bool { webView != nil }
 
     /// `seconds` of the video's sound from `from` (seconds of the video),
     /// from what the player holds: the samples, `.notYet` while it holds
@@ -339,6 +425,11 @@ final class YouTubeMediaView: WallpaperMediaView {
         }
     }
 
+    override func hold(_ held: Bool) {
+        guard wantsPlaying else { return }
+        run(held ? "window.ahenk && window.ahenk.pause()" : "window.ahenk && window.ahenk.play()")
+    }
+
     override func seek(to seconds: TimeInterval) {
         guard seconds.isFinite else { return }
         start = max(0, seconds)
@@ -365,9 +456,16 @@ final class YouTubeMediaView: WallpaperMediaView {
         webView.evaluateJavaScript("window.ahenk ? window.ahenk.status() : null") { [weak self] result, _ in
             MainActor.assumeIsolated {
                 let status = result as? [String: Any]
-                let time = (status?["time"] as? NSNumber)?.doubleValue
                 let reported = (status?["duration"] as? NSNumber)?.doubleValue
                 let duration = reported.flatMap { $0 > 0 ? $0 : nil } ?? self?.lastDuration
+                let state = (status?["state"] as? NSNumber)?.intValue
+                // While buffering or unstarted, getCurrentTime() still reports
+                // the pre-seek position; skip syncing until playback resumes.
+                if state == YouTubeEmbed.PlayerState.buffering.rawValue || state == YouTubeEmbed.PlayerState.unstarted.rawValue {
+                    answer(nil, duration)
+                    return
+                }
+                let time = (status?["time"] as? NSNumber)?.doubleValue
                 answer(time.flatMap { $0.isFinite ? $0 : nil }, duration)
             }
         }
@@ -381,6 +479,9 @@ final class YouTubeMediaView: WallpaperMediaView {
         timeout?.cancel()
         for continuation in soundAnswers.values { continuation.resume(returning: .failed("the player is gone")) }
         soundAnswers = [:]
+        for continuation in captionAnswers.values { continuation.resume(returning: nil) }
+        captionAnswers = [:]
+        cachedCaptions = nil
         if let webView {
             webView.navigationDelegate = nil
             webView.uiDelegate = nil
@@ -413,6 +514,10 @@ final class YouTubeMediaView: WallpaperMediaView {
         }
         if let message = body as? [String: Any], message["type"] as? String == "sound" {
             receivedSound(message)
+            return
+        }
+        if let message = body as? [String: Any], message["type"] as? String == "captions" {
+            receivedCaptions(message)
             return
         }
         if let message = body as? [String: Any], message["type"] as? String == "stats" {

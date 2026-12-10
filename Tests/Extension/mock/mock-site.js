@@ -64,7 +64,15 @@ function setPlaying(on) {
   player.position = position();
   player.since = Date.now();
   player.playing = on;
-  if (on) audio.play().catch(() => {});
+  if (on) audio.play().catch(() => {
+    // The browser refused the start (no click led to it): the player
+    // stands still again, as a real site's does.
+    if (!player.playing || !audio.paused) return;
+    player.position = position();
+    player.playing = false;
+    navigator.mediaSession.playbackState = 'paused';
+    updatePositionState();
+  });
   else audio.pause();
   navigator.mediaSession.playbackState = on ? 'playing' : 'paused';
   updatePositionState();

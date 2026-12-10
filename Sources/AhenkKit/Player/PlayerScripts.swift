@@ -246,6 +246,14 @@ public enum SpotifyAppScripts {
         return position < 8
     }
 
+    /// The app stands stopped with no track at all (what it does when told
+    /// to play a track it cannot play), from `playbackCheckScript`'s answer.
+    public static func isEmpty(check value: ScriptValue) -> Bool {
+        let items = value.list ?? []
+        guard items.count >= 4, items[0].text == "state", let state = items[1].text else { return false }
+        return state == "stopped" && (items[2].text ?? "").isEmpty
+    }
+
     public static let volumeScript = ScriptFormatting.ifRunning(bundleIdentifier: bundleIdentifier, otherwise: "missing value", body: """
     with timeout of 4 seconds
     \ttell application id "\(bundleIdentifier)" to return sound volume

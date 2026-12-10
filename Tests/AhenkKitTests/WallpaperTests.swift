@@ -188,6 +188,12 @@ struct VideoRankingTests {
     @Test("Featured artists, VEVO channels, decorations and Turkish letters still match")
     func names() {
         #expect(VideoRanking.artistNames("Kestrel & Vale feat. Orchid Telemetry") == ["kestrel and vale feat orchid telemetry", "kestrel", "vale", "orchid telemetry"])
+        // A site's own "and" between the artists (YouTube Music in Turkish).
+        #expect(VideoRanking.artistNames("Kestrel ve Vale!") == ["kestrel ve vale", "kestrel", "vale"])
+        #expect(VideoRanking.artistNames("Veda Hale") == ["veda hale"], "not inside a name")
+        // A session's own upload names the artists and not the song.
+        let session = YouTubeVideo(id: "ahenkMock0S", title: "Kestrel x Vale! | Harbor 64 Bars", channel: "Harbor Sessions", duration: 182, isVerifiedChannel: true, viewCount: 1_500_000)
+        #expect(VideoRanking.songVideosByLength([session], title: "Saffron Static", artist: "Kestrel ve Vale!", duration: 179).map(\.video.id) == ["ahenkMock0S"])
         let results = [
             F.video("ahenkVid021", "KESTREL & VALE - PAPER COMETS (Official Music Video)", channel: "KestrelValeVEVO", duration: 200),
             F.video("ahenkVid022", "Işıklı Sokak - Rıhtımda Dans (Resmi Video)", channel: "Işıklı Sokak", duration: 195),
@@ -664,6 +670,7 @@ struct YouTubeEmbedTests {
             "host: 'https://www.youtube-nocookie.com'", "videoId: 'ahenkVid001'", "mute: 1", "controls: 0", "disablekb: 1", "fs: 0",
             "start: 61", "origin: 'https://com.sinanmertsener.ahenk'", "var loops = false", "https://www.youtube.com/iframe_api",
             "messageHandlers.\(YouTubeEmbed.messageHandler)", "strict-origin-when-cross-origin",
+            "if (loops)", "event.target.pauseVideo()",
         ] {
             #expect(html.contains(fragment), "missing \(fragment)")
         }

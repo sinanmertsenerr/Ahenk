@@ -38,6 +38,9 @@ public final class AudioAnalysisPipeline: @unchecked Sendable {
     /// analysed sample also goes to the capture, until its window is full.
     /// Set and read on the analysis queue only.
     public var lyricsCapture: LyricsSyncCapture?
+    /// Where the song falls in its clip listens along while this is set,
+    /// independently of `lyricsCapture`. Set and read on the analysis queue only.
+    public var clipCapture: LyricsSyncCapture?
 
     private let scratch: UnsafeMutablePointer<Float>
     private let scratchCapacity = 4096
@@ -128,10 +131,14 @@ public final class AudioAnalysisPipeline: @unchecked Sendable {
             peak = max(peak, chunkPeak)
             if isGateOpen {
                 analyzer.process(scratch, count: count)
+                let hostTime = now - backlog + Double(drained) / analyzer.sampleRate
                 if let capture = lyricsCapture {
-                    let hostTime = now - backlog + Double(drained) / analyzer.sampleRate
                     capture.append(scratch, count: count, rate: analyzer.sampleRate, hostTime: hostTime)
                     if capture.isFinished { lyricsCapture = nil }
+                }
+                if let capture = clipCapture {
+                    capture.append(scratch, count: count, rate: analyzer.sampleRate, hostTime: hostTime)
+                    if capture.isFinished { clipCapture = nil }
                 }
             }
             drained += count

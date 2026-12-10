@@ -23,14 +23,16 @@ public enum YouTubeSongs {
     }
 
     /// The video as a song of the player: its uploader as the artist
-    /// (without YouTube's channel decorations), its own picture as the
-    /// cover, and the watch address as the ID a pick is opened by. Live
-    /// streams are not songs (`nil`).
+    /// (without YouTube's channel decorations; every channel of a shared
+    /// video), its own picture as the cover, and the watch address as the
+    /// ID a pick is opened by. Live streams are not songs (`nil`).
     public static func song(from video: YouTubeVideo) -> CatalogSong? {
         guard !video.isLive, BrowserSite.youtubeVideoID(video.id) == video.id,
               let watch = BrowserSite.youtube.watchURL(videoID: video.id)
         else { return nil }
-        let artist = WebSiteInference.cleanedYouTubeArtist(video.channel.trimmingCharacters(in: .whitespacesAndNewlines))
+        let channels = video.collaborators ?? [video.channel]
+        let artist = channels.map { WebSiteInference.cleanedYouTubeArtist($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            .filter { !$0.isEmpty }.joined(separator: ", ")
         let picture = thumbnailURL(videoID: video.id)
         let duration = video.duration ?? 0
         let track = Track(
@@ -65,16 +67,9 @@ public enum YouTubeSongs {
         return widePictureURLs(videoID: id)
     }
 
-    /// The videos as the songs beside the catalog's artists and albums
-    /// (`SourceSearch.results`).
-    public static func results(videos: [YouTubeVideo], catalog: CatalogSearchResults?, limit: Int = 50) -> CatalogSearchResults {
-        SourceSearch.results(songs: videos.compactMap(song(from:)), catalog: catalog, limit: limit)
-    }
-
-    /// YouTube and the catalog asked at once (`SourceSearch.search`).
-    public static func search(
-        _ term: String, videos: any YouTubeVideoSearching, catalog: any MusicCatalog, limit: Int
-    ) async throws -> CatalogSearchResults {
-        try await SourceSearch.search(term, in: YouTubeSongSearch(videos: videos), catalog: catalog, limit: limit)
+    /// The videos as the search's videos (`SourceSearch.results`), the
+    /// first one on top.
+    public static func results(videos: [YouTubeVideo], limit: Int = 50) -> CatalogSearchResults {
+        SourceSearch.results(songs: [], videos: videos.compactMap(song(from:)), limit: limit)
     }
 }

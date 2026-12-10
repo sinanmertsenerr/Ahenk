@@ -82,7 +82,7 @@ struct SearchResultsView: View {
 
     /// What the results show: everything at a glance, or one kind in full.
     enum Filter: Hashable {
-        case all, songs, artists, albums
+        case all, songs, videos, artists, albums
     }
 
     @State private var filter: Filter = .all
@@ -109,6 +109,7 @@ struct SearchResultsView: View {
                         switch shown {
                         case .all: overview(results)
                         case .songs: songGrid(results.songs)
+                        case .videos: songGrid(results.videos, areVideos: true)
                         case .artists: artistGrid(results.artists)
                         case .albums: albumGrid(results.albums)
                         }
@@ -130,20 +131,17 @@ struct SearchResultsView: View {
     private func available(in results: CatalogSearchResults) -> [Filter] {
         var filters: [Filter] = [.all]
         if !results.songs.isEmpty { filters.append(.songs) }
+        if !results.videos.isEmpty { filters.append(.videos) }
         if !results.artists.isEmpty { filters.append(.artists) }
         if !results.albums.isEmpty { filters.append(.albums) }
         return filters
     }
 
-    /// "Videos" while the songs are YouTube's own videos.
-    private func songsTitle(_ results: CatalogSearchResults) -> String {
-        results.songs.first.map(YouTubeSongs.isVideo) == true ? "Videos".l10n : "Songs".l10n
-    }
-
-    private func title(of filter: Filter, in results: CatalogSearchResults) -> String {
+    private func title(of filter: Filter) -> String {
         switch filter {
         case .all: "All".l10n
-        case .songs: songsTitle(results)
+        case .songs: "Songs".l10n
+        case .videos: "Videos".l10n
         case .artists: "Artists".l10n
         case .albums: "Albums".l10n
         }
@@ -156,7 +154,7 @@ struct SearchResultsView: View {
                 Button {
                     withAnimation(.smooth(duration: 0.2)) { filter = item }
                 } label: {
-                    Text(title(of: item, in: results))
+                    Text(title(of: item))
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(isOn ? Color.black.opacity(0.85) : .white.opacity(0.9))
                         .padding(.horizontal, 12)
@@ -177,7 +175,12 @@ struct SearchResultsView: View {
     @ViewBuilder
     private func overview(_ results: CatalogSearchResults) -> some View {
         let isLarge = model.size == .large
-        let leading = Array(results.songs.prefix(4))
+        // Beside the top result: the songs, or the videos when the source
+        // has only videos (YouTube).
+        let besideAreVideos = results.songs.isEmpty
+        let beside = besideAreVideos ? results.videos : results.songs
+        let besideKind: Filter = besideAreVideos ? .videos : .songs
+        let leading = Array(beside.prefix(4))
         VStack(alignment: .leading, spacing: 16) {
             if isLarge, let top = results.top {
                 HStack(alignment: .top, spacing: 14) {
@@ -188,18 +191,30 @@ struct SearchResultsView: View {
                     .frame(width: 236)
                     if !leading.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
-                            songsHeader(results)
+                            sectionHeader(besideKind, total: beside.count, shown: leading.count)
                             VStack(spacing: 2) {
-                                ForEach(leading) { SearchSongRow(model: model, song: $0) }
+                                ForEach(leading) { SearchSongRow(model: model, song: $0, isVideo: besideAreVideos) }
                             }
                         }
                     }
                 }
             } else if !leading.isEmpty {
+                let shown = isLarge ? Array(beside.prefix(8)) : leading
                 VStack(alignment: .leading, spacing: 8) {
-                    songsHeader(results)
+                    sectionHeader(besideKind, total: beside.count, shown: shown.count)
                     LazyVGrid(columns: columns, alignment: .leading, spacing: 2) {
-                        ForEach(isLarge ? Array(results.songs.prefix(8)) : leading) { SearchSongRow(model: model, song: $0) }
+                        ForEach(shown) { SearchSongRow(model: model, song: $0, isVideo: besideAreVideos) }
+                    }
+                }
+            }
+            // A source with songs and videos (YouTube Music): the videos
+            // under the songs, as the site lists them.
+            if !besideAreVideos, !results.videos.isEmpty {
+                let shown = Array(results.videos.prefix(4))
+                VStack(alignment: .leading, spacing: 8) {
+                    sectionHeader(.videos, total: results.videos.count, shown: shown.count)
+                    LazyVGrid(columns: columns, alignment: .leading, spacing: 2) {
+                        ForEach(shown) { SearchSongRow(model: model, song: $0, isVideo: true) }
                     }
                 }
             }
@@ -224,12 +239,13 @@ struct SearchResultsView: View {
         }
     }
 
-    private func songsHeader(_ results: CatalogSearchResults) -> some View {
+    /// A list's title, with "Show All" when it holds more than is shown.
+    private func sectionHeader(_ kind: Filter, total: Int, shown: Int) -> some View {
         HStack {
-            WidgetSectionTitle(title: songsTitle(results))
-            if results.songs.count > 4 {
+            WidgetSectionTitle(title: title(of: kind))
+            if total > shown {
                 Button("Show All".l10n) {
-                    withAnimation(.smooth(duration: 0.2)) { filter = .songs }
+                    withAnimation(.smooth(duration: 0.2)) { filter = kind }
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 11.5, weight: .semibold))
@@ -240,9 +256,9 @@ struct SearchResultsView: View {
 
     // MARK: One kind in full
 
-    private func songGrid(_ songs: [CatalogSong]) -> some View {
+    private func songGrid(_ songs: [CatalogSong], areVideos: Bool = false) -> some View {
         LazyVGrid(columns: columns, alignment: .leading, spacing: 2) {
-            ForEach(songs) { SearchSongRow(model: model, song: $0) }
+            ForEach(songs) { SearchSongRow(model: model, song: $0, isVideo: areVideos) }
         }
     }
 
@@ -305,13 +321,14 @@ private struct TopResultCard: View {
         case .artist(let artist): ArtistPhoto(artist: artist, side: 84, palette: model.theme.palette)
         case .song(let song): CoverArt(song: song, side: 84, cornerRadius: 10)
         case .album(let album): CoverArt(artwork: album.artwork, side: 84, cornerRadius: 10)
+        case .video(let video): CoverArt(video: video, width: 150, cornerRadius: 10)
         }
     }
 
     private var name: String {
         switch top {
         case .artist(let artist): artist.name
-        case .song(let song): song.title
+        case .song(let song), .video(let song): song.title
         case .album(let album): album.title
         }
     }
@@ -319,7 +336,8 @@ private struct TopResultCard: View {
     private var detail: String {
         switch top {
         case .artist: "Artist".l10n
-        case .song(let song): [YouTubeSongs.isVideo(song) ? "Video".l10n : "Song".l10n, song.artistName].filter { !$0.isEmpty }.joined(separator: " \u{00B7} ")
+        case .song(let song): ["Song".l10n, song.artistName].filter { !$0.isEmpty }.joined(separator: " \u{00B7} ")
+        case .video(let video): ["Video".l10n, video.artistName].filter { !$0.isEmpty }.joined(separator: " \u{00B7} ")
         case .album(let album): ["Album".l10n, album.artistName].filter { !$0.isEmpty }.joined(separator: " \u{00B7} ")
         }
     }
@@ -327,7 +345,7 @@ private struct TopResultCard: View {
     private func act() {
         switch top {
         case .artist(let artist): model.open(.artist(artist))
-        case .song(let song): model.playFromSearch(song)
+        case .song(let song), .video(let song): model.playFromSearch(song)
         case .album(let album): model.open(.album(album))
         }
     }
@@ -364,16 +382,22 @@ private struct ArtistTile: View {
 }
 
 /// A song found by search: plays alone when clicked; right-click queues it.
+/// A music video shows its own picture, as wide as the video.
 private struct SearchSongRow: View {
     let model: DesktopPlayerModel
     let song: CatalogSong
+    var isVideo = false
 
     var body: some View {
         Button {
             model.playFromSearch(song)
         } label: {
             HStack(spacing: 10) {
-                CoverArt(song: song, side: 36, cornerRadius: 7)
+                if isVideo {
+                    CoverArt(video: song, width: 64, cornerRadius: 6)
+                } else {
+                    CoverArt(song: song, side: 36, cornerRadius: 7)
+                }
                 VStack(alignment: .leading, spacing: 1) {
                     Text(song.title)
                         .font(.system(size: 12.5, weight: .semibold))

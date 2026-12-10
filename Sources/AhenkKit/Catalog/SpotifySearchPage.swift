@@ -60,6 +60,142 @@ public enum SpotifySearchPage {
         return URL(string: text.replacingCharacters(in: range, with: "/image/ab67616d0000b273")) ?? url
     }
 
+    /// The search page to have open before the first search. It is a
+    /// search itself (for one letter): the page then asks Spotify once,
+    /// and that question is what later searches ask again with their own
+    /// words (`askScript`).
+    public static let warmUpURL = URL(string: "https://open.spotify.com/search/a/tracks")!
+
+    /// The words a search page's address asks for (`/search/<words>/tracks`).
+    public static func term(of url: URL) -> String? {
+        let parts = url.pathComponents
+        guard url.host == host, parts.count >= 3, parts[1] == "search" else { return nil }
+        let words = parts[2].trimmingCharacters(in: .whitespacesAndNewlines)
+        return words.isEmpty ? nil : words
+    }
+
+    /// Added to the search page before its own scripts: keeps what the
+    /// page itself is answered when it asks Spotify for the songs of a
+    /// search (`searchTracks`), by the words searched. That answer is the
+    /// whole of it: IDs, artists, album, cover, length, and whether each
+    /// song can be played. Nothing is changed in the page's requests.
+    public static let answerHookScript = """
+    (function () {
+      if (window.__ahenkSearchHook) return;
+      window.__ahenkSearchHook = true;
+      window.__ahenkSearch = {};
+      var keep = function (term, json) {
+        var items = (((json || {}).data || {}).searchV2 || {}).tracksV2;
+        items = items && items.items;
+        if (!term || !Array.isArray(items)) return;
+        var rows = [];
+        for (var i = 0; i < items.length && rows.length < 30; i++) {
+          var data = items[i] && items[i].item && items[i].item.data;
+          var match = data && /^spotify:track:([A-Za-z0-9]{22})$/.exec(String(data.uri || ''));
+          if (!match || !data.name) continue;
+          // Listed and not playable for this listener: not a song to pick.
+          if (data.playability && data.playability.playable === false) continue;
+          var artists = [];
+          var named = (data.artists && data.artists.items) || [];
+          for (var j = 0; j < named.length; j++) {
+            var name = named[j] && named[j].profile && named[j].profile.name;
+            if (name) artists.push(String(name));
+          }
+          var album = data.albumOfTrack || {};
+          var sources = (album.coverArt && album.coverArt.sources) || [];
+          var cover = null;
+          for (var k = 0; k < sources.length; k++) {
+            if (sources[k] && sources[k].url && (!cover || (sources[k].width || 0) > cover.width)) cover = { url: sources[k].url, width: sources[k].width || 0 };
+          }
+          var length = data.duration && data.duration.totalMilliseconds;
+          rows.push({ id: match[1], title: String(data.name), artists: artists, album: album.name || null, duration: length > 0 ? length / 1000 : null, artwork: cover ? cover.url : null });
+        }
+        var kept = Object.keys(window.__ahenkSearch);
+        if (kept.length > 12) delete window.__ahenkSearch[kept[0]];
+        window.__ahenkSearch[term] = rows;
+      };
+      var original = window.fetch;
+      // The page's own question, asked again with other words: the same
+      // address, headers and body the page sent, only the words changed.
+      // Its interface is left out of it, so the answer comes in the time
+      // the one request takes.
+      window.__ahenkAsk = function (words) {
+        var asked = window.__ahenkAsked;
+        var term = String(words || '').trim().toLowerCase();
+        if (!asked || !term) return false;
+        var body = JSON.parse(asked.body);
+        body.variables.searchTerm = String(words).trim();
+        body.variables.offset = 0;
+        delete window.__ahenkSearch['!' + term];
+        original.call(window, asked.url, { method: 'POST', headers: asked.headers, body: JSON.stringify(body) })
+          .then(function (response) { return response.ok ? response.json() : Promise.reject(response.status); })
+          .then(function (json) {
+            keep(term, json);
+            if (!window.__ahenkSearch[term]) window.__ahenkSearch['!' + term] = 'unreadable';
+          })
+          .catch(function (reason) {
+            // Not taken (a session that ran out): the page asks again itself.
+            window.__ahenkAsked = null;
+            window.__ahenkSearch['!' + term] = String(reason);
+          });
+        return true;
+      };
+      window.fetch = function (input, init) {
+        var answer = original.apply(this, arguments);
+        try {
+          var url = typeof input === 'string' ? input : String((input && input.url) || input || '');
+          if (url.indexOf('/pathfinder/') !== -1) {
+            var asked = null;
+            if (init && typeof init.body === 'string' && init.body.indexOf('searchTracks') !== -1) {
+              asked = JSON.parse(init.body).variables;
+              var headers = {};
+              new Headers(init.headers || {}).forEach(function (value, name) { headers[name] = value; });
+              if (asked && headers.authorization) window.__ahenkAsked = { url: url, headers: headers, body: init.body };
+            }
+            else if (url.indexOf('searchTracks') !== -1) asked = JSON.parse(new URL(url).searchParams.get('variables') || 'null');
+            var term = asked && String(asked.searchTerm || '').trim().toLowerCase();
+            if (term && !asked.offset) {
+              answer.then(function (response) { return response.clone().json(); }).then(function (json) { keep(term, json); }).catch(function () {});
+            }
+          }
+        } catch (e) {}
+        return answer;
+      };
+    })();
+    """
+
+    /// Run in the page: what the hook kept for `term`, as the JSON
+    /// `rows(fromJSON:)` reads, or `null` while the page has no answer.
+    public static func answerScript(term: String) -> String {
+        let key = term.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let quoted = (try? JSONSerialization.data(withJSONObject: [key])).flatMap { String(data: $0, encoding: .utf8) } ?? "[\"\"]"
+        return "(function(){var kept=window.__ahenkSearch&&window.__ahenkSearch[\(quoted)[0]];return kept?JSON.stringify({rows:kept}):null;})()"
+    }
+
+    /// Run in the page: asks Spotify for `term` the way the page itself
+    /// last asked (`__ahenkAsk` in the hook). `true` when it was asked;
+    /// `false` when the page has not asked anything yet.
+    public static func askScript(term: String) -> String {
+        let quoted = (try? JSONSerialization.data(withJSONObject: [term])).flatMap { String(data: $0, encoding: .utf8) } ?? "[\"\"]"
+        return "(function(){try{return !!(window.__ahenkAsk&&window.__ahenkAsk(\(quoted)[0]));}catch(e){return false;}})()"
+    }
+
+    /// Run in the page: `true` when the question `askScript` asked for
+    /// `term` was not answered (the page must ask anew itself).
+    public static func refusedScript(term: String) -> String {
+        let key = "!" + term.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let quoted = (try? JSONSerialization.data(withJSONObject: [key])).flatMap { String(data: $0, encoding: .utf8) } ?? "[\"\"]"
+        return "(function(){return !!(window.__ahenkSearch&&window.__ahenkSearch[\(quoted)[0]]);})()"
+    }
+
+    /// Run in the page: goes to the search for `url` inside the page that
+    /// is open (the page's own router; nothing is loaded anew). `true` when
+    /// the page is Spotify's and took the address.
+    public static func goScript(to url: URL) -> String {
+        let quoted = (try? JSONSerialization.data(withJSONObject: [url.path])).flatMap { String(data: $0, encoding: .utf8) } ?? "[\"/search\"]"
+        return "(function(){if(location.host!=='\(host)'||!window.__ahenkSearchHook)return false;var path=\(quoted)[0];if(encodeURI(decodeURI(location.pathname))===path||location.pathname===path)return true;history.pushState(null,'',path);window.dispatchEvent(new PopStateEvent('popstate',{state:null}));return true;})()"
+    }
+
     /// Only this host is ever loaded in the reading web view.
     public static let host = "open.spotify.com"
 
@@ -162,6 +298,12 @@ public protocol SpotifySearchPageReading: Sendable {
     /// The songs the page lists; `nil` when it could not be read (offline,
     /// no rows in time, a page that changed).
     func rows(for url: URL) async -> [SpotifySearchRow]?
+    /// Opens the search page ahead of the first search, where that helps.
+    func prepare()
+}
+
+extension SpotifySearchPageReading {
+    public func prepare() {}
 }
 
 /// Songs' Spotify track IDs from Spotify's own search page. Answers are

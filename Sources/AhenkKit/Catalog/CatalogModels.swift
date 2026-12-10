@@ -162,24 +162,57 @@ public enum CatalogTopResult: Hashable, Sendable, Codable {
     case artist(CatalogArtist)
     case song(CatalogSong)
     case album(CatalogAlbum)
+    /// A music video (YouTube, YouTube Music): played like a song, shown
+    /// with its own wide picture.
+    case video(CatalogSong)
 }
 
 /// What a search found, in the catalog's order of relevance.
 public struct CatalogSearchResults: Hashable, Sendable, Codable {
     public var songs: [CatalogSong]
+    /// Music videos, where the source has them (YouTube, YouTube Music):
+    /// played like songs, listed apart from them.
+    public var videos: [CatalogSong]
     public var albums: [CatalogAlbum]
     public var artists: [CatalogArtist]
     /// The catalog's best match, when it names one.
     public var top: CatalogTopResult?
 
-    public init(songs: [CatalogSong] = [], albums: [CatalogAlbum] = [], artists: [CatalogArtist] = [], top: CatalogTopResult? = nil) {
+    public init(
+        songs: [CatalogSong] = [], videos: [CatalogSong] = [], albums: [CatalogAlbum] = [], artists: [CatalogArtist] = [],
+        top: CatalogTopResult? = nil
+    ) {
         self.songs = songs
+        self.videos = videos
         self.albums = albums
         self.artists = artists
         self.top = top
     }
 
-    public var isEmpty: Bool { songs.isEmpty && albums.isEmpty && artists.isEmpty }
+    private enum CodingKeys: String, CodingKey {
+        case songs, videos, albums, artists, top
+    }
+
+    /// Results stored before videos were listed read as having none.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        songs = try container.decode([CatalogSong].self, forKey: .songs)
+        videos = try container.decodeIfPresent([CatalogSong].self, forKey: .videos) ?? []
+        albums = try container.decode([CatalogAlbum].self, forKey: .albums)
+        artists = try container.decode([CatalogArtist].self, forKey: .artists)
+        top = try container.decodeIfPresent(CatalogTopResult.self, forKey: .top)
+    }
+
+    public var isEmpty: Bool { songs.isEmpty && videos.isEmpty && albums.isEmpty && artists.isEmpty }
+
+    /// What Return in the search field plays: the best match when it is a
+    /// song or a video, else the first song, else the first video.
+    public var firstPlayable: CatalogSong? {
+        switch top {
+        case .song(let song)?, .video(let song)?: song
+        default: songs.first ?? videos.first
+        }
+    }
 }
 
 /// A playlist a source shares (Apple Music's library playlists, the demo's

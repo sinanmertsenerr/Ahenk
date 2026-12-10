@@ -81,12 +81,18 @@ public enum YouTubeEmbed {
                 onStateChange: function (event) {
                   if (!event.target.isMuted()) event.target.mute();
                   if (event.data === 1) noCaptions(event.target);
-                  // The end never stays on screen (the player would show
-                  // its own "watch next" page): a looping video goes
-                  // round, a following one too, until the next song.
+                  // The end never shows the player's "watch next" page: a
+                  // looping video goes round; a following clip holds its last
+                  // frame instead of jumping back to 0 while the song ends.
                   if (event.data === 0) {
-                    event.target.seekTo(0, true);
-                    event.target.playVideo();
+                    if (loops) {
+                      event.target.seekTo(0, true);
+                      event.target.playVideo();
+                    } else {
+                      var end = event.target.getDuration();
+                      if (end > 0.2) event.target.seekTo(end - 0.15, true);
+                      event.target.pauseVideo();
+                    }
                   }
                   report(event.data);
                 },

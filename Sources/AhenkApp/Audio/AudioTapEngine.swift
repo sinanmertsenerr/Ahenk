@@ -142,6 +142,20 @@ final class AudioTapEngine {
         }
     }
 
+    /// Lends the analysed audio to live wallpaper clip alignment for one
+    /// window (`nil` takes it back), independently of lyrics sync.
+    func listen(forClip capture: LyricsSyncCapture?) {
+        controller.setClipCapture(capture)
+    }
+
+    /// Ends a clip capture early; `completion` runs on the main thread
+    /// once the analysis no longer writes to it.
+    func stopClipListening(_ completion: @escaping @MainActor () -> Void) {
+        controller.endClipCapture {
+            DispatchQueue.main.async { MainActor.assumeIsolated { completion() } }
+        }
+    }
+
     /// Sound effects for another app's sound (`nil` ends them); see
     /// `AudioCaptureController.setEffects`.
     func setEffects(_ sink: EffectsTapSink?, for target: AudioTapTarget?) {

@@ -286,34 +286,68 @@
   // the album's recording, which a video with an intro runs ahead of).
   // Asked once per video, from the player's own data; nothing is clicked.
   let captionsFor = null;
+  /** The video `captions` last asked about, while its answer was pending. */
+  let captionsAsking = null;
 
-  function captions(state) {
-    if (site !== 'youtubeMusic' && site !== 'youtube') return;
-    if (!state || !state.trackId || state.kind !== 'music' || captionsFor === state.trackId) return;
+  /** A video's captions as `{lines, heard}`, read from the player's own
+   *  data, or null when the player does not hold this video (or it has no
+   *  captions). The door the player itself uses: the same data the report
+   *  presses in, asked by Ahenk for one video. */
+  async function readCaptions(videoId) {
+    if (site !== 'youtubeMusic' && site !== 'youtube') return null;
+    if (C.youtubeVideoId(videoId) !== videoId) return null;
     const player = document.getElementById('movie_player');
-    const response = player && typeof player.getPlayerResponse === 'function' ? call(() => player.getPlayerResponse(), null) : null;
-    // The player still shows the video before: the next report asks again.
-    if (!response || !response.videoDetails || response.videoDetails.videoId !== state.trackId) return;
-    captionsFor = state.trackId;
+    let response = player && typeof player.getPlayerResponse === 'function' ? call(() => player.getPlayerResponse(), null) : null;
+    if (!response || !response.videoDetails || response.videoDetails.videoId !== videoId) {
+      response = null;
+      if (profile.player) {
+        try {
+          response = await profile.player(videoId);
+        } catch (_) {
+          response = null;
+        }
+      }
+    }
+    if (!response || !response.videoDetails || response.videoDetails.videoId !== videoId) return null;
     const list = response.captions && response.captions.playerCaptionsTracklistRenderer && response.captions.playerCaptionsTracklistRenderer.captionTracks;
     // Captions somebody wrote are the lyrics; automatic ones only say
     // when each word is sung (Ahenk times the real lyrics with them).
     const written = L.pickCaptionTrack(list, navigator.language);
     const track = written || L.pickHeardTrack(list);
-    if (!track) return;
+    if (!track) return null;
     const heard = !written;
+    try {
+      const answer = await fetch(track.baseUrl + (track.baseUrl.indexOf('?') === -1 ? '?' : '&') + 'fmt=json3', { credentials: 'include' });
+      if (!answer.ok) return null;
+      const json = await answer.json();
+      const lines = json && (heard ? L.fromYouTubeAutoCaptions(json) : L.fromYouTubeCaptions(json));
+      return lines && lines.length ? { lines, heard } : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function captions(state) {
+    if (site !== 'youtubeMusic' && site !== 'youtube') return;
+    if (!state || !state.trackId || state.kind !== 'music' || captionsFor === state.trackId) return;
     const asked = state.trackId;
-    fetch(track.baseUrl + (track.baseUrl.indexOf('?') === -1 ? '?' : '&') + 'fmt=json3', { credentials: 'include' })
-      .then((answer) => (answer.ok ? answer.json() : null))
-      .then((json) => {
-        const lines = json && (heard ? L.fromYouTubeAutoCaptions(json) : L.fromYouTubeCaptions(json));
+    // Asked by Ahenk just now: its answer is the report's.
+    if (captionsAsking === asked) return;
+    const player = document.getElementById('movie_player');
+    const response = player && typeof player.getPlayerResponse === 'function' ? call(() => player.getPlayerResponse(), null) : null;
+    // The player still shows the video before: the next report asks again.
+    if (!response || !response.videoDetails || response.videoDetails.videoId !== asked) return;
+    captionsFor = asked;
+    readCaptions(asked)
+      .then((found) => {
         const current = read() || last;
-        if (!lines || !current || current.trackId !== asked) return;
+        if (!found || !current || current.trackId !== asked) return;
+        const lines = found.lines;
         const lastLine = lines[lines.length - 1];
         if (current.duration && lastLine && lastLine.start > current.duration + 2) return;
         post({
           kind: 'lyrics',
-          heard: heard || undefined,
+          heard: found.heard || undefined,
           song: { title: current.title, artist: current.artist, album: current.album, duration: current.duration, trackId: current.trackId },
           lines,
         });
@@ -385,9 +419,9 @@
     }
   }
 
-  async function setPlaying(on) {
-    const now = read();
-    if (now && (now.state === 'playing') === on) return true;
+  /** Presses play or pause the way the site has it. True when something
+   *  was pressed; whether the page then plays is another matter. */
+  async function press(on) {
     if (invoke(on ? 'play' : 'pause')) return true;
     if (profile.api && (on ? profile.api.play : profile.api.pause) && call(() => (on ? profile.api.play() : profile.api.pause()), false)) return true;
     const specific = control(on ? 'play' : 'pause');
@@ -408,15 +442,142 @@
     }
   }
 
-  function skip(forward) {
-    if (invoke(forward ? 'nexttrack' : 'previoustrack')) return true;
-    const button = control(forward ? 'next' : 'previous');
-    if (button) {
-      button.click();
-      return true;
+  // MARK: Starting sound
+
+  // A browser may let a page start sound only from a click: WebKit does,
+  // until the page's player was once started by one. A start the page asks
+  // for by itself is then refused and what it shows stays still, which is
+  // every pick and every Play from Ahenk in a page nobody clicked in (a tab
+  // that just opened, was loaded again or woke up). The extension's own
+  // script in the page counts as that click (background.js runs `take` and
+  // `start` so), and it is asked for one when the page alone could not.
+
+  function isPlaying() {
+    return (read() || {}).state === 'playing';
+  }
+
+  /** True when the browser refused the page a start since `since` (ms). */
+  function refusedSince(since) {
+    return (hooks.state.refusedAt || 0) >= since;
+  }
+
+  /** Waits until the page plays: false when the browser refused it a start
+   *  since `since`, or after `limit` ms. */
+  async function started(since, limit) {
+    const end = Date.now() + limit;
+    for (;;) {
+      if (isPlaying()) return true;
+      if (refusedSince(since) || Date.now() >= end) return false;
+      await wait(50);
     }
-    const api = profile.api && (forward ? profile.api.next : profile.api.previous);
-    return api ? call(api, false) : false;
+  }
+
+  /** The element that holds what the page would play. */
+  function heldElement() {
+    return activeElement() || mediaElements().find((element) => element.currentSrc || element.src) || null;
+  }
+
+  /**
+   * Starts what the page holds, all in this very call: the extension runs
+   * it as its own script, which the browser counts as the user's click,
+   * and only what happens before the call returns is covered by that. In
+   * ways that cannot stop a song: the site's own play, then the element
+   * itself where that did not reach it, and a button that also pauses only
+   * when there is nothing else.
+   */
+  function start() {
+    if (retired) return false;
+    if (isPlaying()) return true;
+    let asked = invoke('play') || !!(profile.api && profile.api.play && call(() => profile.api.play(), false));
+    if (!asked) {
+      const button = control('play');
+      if (button) {
+        button.click();
+        asked = true;
+      }
+    }
+    const element = heldElement();
+    if (element && element.paused && (element.currentSrc || element.src)) {
+      try {
+        const playing = element.play();
+        if (playing && typeof playing.then === 'function') playing.then(undefined, () => {});
+        asked = true;
+      } catch (_) {
+        // The site's own way is all there is.
+      }
+    }
+    if (!asked) {
+      const toggle = control('playPause');
+      if (toggle) {
+        toggle.click();
+        asked = true;
+      }
+    }
+    return asked;
+  }
+
+  /** Requests for the extension's start that wait for its word, by id. */
+  const leaves = new Map();
+  let leaveCount = 0;
+
+  /** Asks the extension to start the page as a click would (`start`, run
+   *  by background.js). True once it says it did. */
+  function askLeave() {
+    return new Promise((resolve) => {
+      leaveCount += 1;
+      const id = 'leave' + leaveCount;
+      const timer = setTimeout(() => {
+        leaves.delete(id);
+        resolve(false);
+      }, 1500);
+      leaves.set(id, (ok) => {
+        clearTimeout(timer);
+        leaves.delete(id);
+        resolve(!!ok);
+      });
+      post({ kind: 'leave', id });
+    });
+  }
+
+  /** Plays or pauses. True when the page then does what was asked: a
+   *  start is looked at, and one the page may not make itself is made with
+   *  the extension's leave. */
+  async function setPlaying(on) {
+    const now = read();
+    if (now && (now.state === 'playing') === on) return true;
+    if (!on) return press(false);
+    const since = Date.now();
+    const pressed = await press(true);
+    if (await started(since, pressed ? 700 : 0)) return true;
+    if (await askLeave()) return !!(await until(isPlaying, 2500, 50));
+    return isPlaying();
+  }
+
+  /** After the page was asked for sound some other way (a row pressed, the
+   *  next song): true when it plays within `limit` ms, with the
+   *  extension's leave where the browser refused the page. */
+  async function soundFollows(since, limit) {
+    if (await started(since, limit)) return true;
+    return refusedSince(since) ? setPlaying(true) : false;
+  }
+
+  function skip(forward) {
+    const since = Date.now();
+    let done = false;
+    if (invoke(forward ? 'nexttrack' : 'previoustrack')) done = true;
+    else {
+      const button = control(forward ? 'next' : 'previous');
+      if (button) {
+        button.click();
+        done = true;
+      } else {
+        const api = profile.api && (forward ? profile.api.next : profile.api.previous);
+        done = api ? call(api, false) : false;
+      }
+    }
+    // The next song is the page's own start: refused, it gets the leave.
+    if (done) soundFollows(since, 2500).catch(() => {});
+    return done;
   }
 
   function seek(seconds) {
@@ -455,10 +616,28 @@
     return true;
   }
 
+  /** Whether the page holds something it could start. */
+  function holdsSong() {
+    return !!read() && (has('play') || !!(profile.api && profile.api.play) || !!control('play') || !!control('playPause') || !!heldElement());
+  }
+
+  /** Play in a page that has only just loaded (a tab woken for it, see
+   *  background.js `wake`): waits until the page holds its song, and asks
+   *  again while it still settles. */
+  async function playWhenThere() {
+    const end = Date.now() + 9000;
+    await until(holdsSong, 8000, 100);
+    for (;;) {
+      if (await setPlaying(true)) return true;
+      if (Date.now() >= end) return false;
+      await wait(400);
+    }
+  }
+
   async function runCommand(message) {
     switch (message.command) {
       case 'play':
-        return setPlaying(true);
+        return message.patient ? playWhenThere() : setPlaying(true);
       case 'pause':
         return setPlaying(false);
       case 'toggle': {
@@ -501,19 +680,24 @@
    *  before leaving, and the browser lets the next song start by itself (a
    *  newly loaded page may play only after a click in it). True once the
    *  page is at that address. */
-  async function showInPage(url) {
+  async function showInPage(url, there) {
     if (!profile.show || !url || !call(() => profile.show(url), false)) return false;
-    return !!(await until(() => C.sameAddress(location.href, url), 3000, 100));
+    return !!(await until(() => C.sameAddress(location.href, url) || (!!there && there()), 3000, 100));
   }
 
-  async function confirmStarted(song) {
-    const matched = await until(() => playsSong(song), 10000, 250);
+  /** Whether the page's player holds the song with the site's ID `id`. */
+  function holdsTrack(id) {
+    return !!id && !!profile.trackId && String(call(() => profile.trackId(), '') || '') === String(id);
+  }
+
+  /** `since`: when the page was asked for the song (ms). A start the
+   *  browser refused the page from then on is not waited for: it is made
+   *  with the extension's leave at once (see "Starting sound"). */
+  async function confirmStarted(song, since) {
+    const matched = await until(() => playsSong(song), 10000, 100);
     if (!matched) return { ok: false, outcome: 'failed', error: 'another song plays' };
-    let playing = await until(() => (read() || {}).state === 'playing', 2500, 200);
-    if (!playing) {
-      await setPlaying(true);
-      playing = await until(() => (read() || {}).state === 'playing', 2500, 200);
-    }
+    let playing = await started(since || Date.now(), 2500);
+    if (!playing) playing = (await setPlaying(true)) || !!(await until(isPlaying, 1500, 100));
     return playing ? { ok: true, outcome: 'started' } : { ok: true, outcome: 'opened' };
   }
 
@@ -525,13 +709,16 @@
   async function playSong(job) {
     const song = job.song || {};
     if (!song.title) return { ok: false, outcome: 'failed', error: 'no song' };
-    if (playsSong(song) && (read() || {}).state === 'playing') return { ok: true, outcome: 'started' };
+    if (playsSong(song) && isPlaying()) return { ok: true, outcome: 'started' };
     const phase = job.phase || 1;
+    const since = Date.now();
     // The site's own page opens the song it knows by ID, in place.
     let waited = false;
-    if (phase === 1 && song.trackId && profile.show && (await showInPage(C.siteURL(site, 'track', song.trackId)))) {
+    // (A site may keep the address it was at while its player takes the
+    // song, as YouTube Music does over a search: the player says so.)
+    if (phase === 1 && song.trackId && profile.show && (await showInPage(C.siteURL(site, 'track', song.trackId), () => holdsTrack(song.trackId)))) {
       waited = true;
-      const answer = await confirmStarted(song);
+      const answer = await confirmStarted(song, since);
       if (answer.ok) return answer;
       // An advertisement first: the song follows it. Anything else (the
       // video is gone, or not for this listener): the site's search.
@@ -539,8 +726,8 @@
     }
     // The page already shows that very song (a tab opened on it, or a pick
     // repeated while it loads): it only has to start.
-    if (!waited && song.trackId && profile.trackId && String(call(() => profile.trackId(), '') || '') === String(song.trackId)) {
-      const answer = await confirmStarted(song);
+    if (!waited && holdsTrack(song.trackId)) {
+      const answer = await confirmStarted(song, since);
       if (answer.ok || phase > 1) return answer;
     }
     const direct = profile.playByID ? call(() => profile.playByID(song), null) : null;
@@ -552,7 +739,7 @@
       // The song's own page: wait for its play button, then press it.
       if (profile.trackPageButton) await until(() => profile.trackPageButton(), 8000);
       if (profile.trackPagePlay) profile.trackPagePlay();
-      return confirmStarted(song);
+      return confirmStarted(song, since);
     }
     if (!profile.search) return { ok: false, outcome: 'failed', error: 'the site cannot search' };
     const expected = C.siteURL(site, 'search', C.searchQuery(song));
@@ -568,7 +755,7 @@
     }
     if (!best) return { ok: false, outcome: 'notFound' };
     best.play();
-    return confirmStarted(Object.assign({}, song, { trackId: best.trackId || song.trackId }));
+    return confirmStarted(Object.assign({}, song, { trackId: best.trackId || song.trackId }), since);
   }
 
   async function openPlaylist(job) {
@@ -606,18 +793,23 @@
         }
         const rows = profile.playlists.rows();
         const row = Number.isInteger(job.index) ? rows[job.index] : null;
+        const since = Date.now();
         if (row) row.play();
         else if (!profile.playlists.playAll()) return { ok: false, outcome: 'failed', error: 'no play button' };
-        const started = await until(() => (read() || {}).state === 'playing', 8000, 250);
-        return started ? { ok: true, outcome: 'started' } : { ok: true, outcome: 'opened' };
+        return (await soundFollows(since, 8000)) ? { ok: true, outcome: 'started' } : { ok: true, outcome: 'opened' };
       }
       case 'queue': {
         if (!profile.queue) return { ok: false, error: 'no queue here' };
         const items = profile.queue.read().slice(0, 200);
         return { ok: true, queue: items.map((item) => ({ index: item.index, current: !!item.current, song: rowSong(item) })) };
       }
-      case 'playQueueItem':
-        return { ok: !!(profile.queue && Number.isInteger(job.index) && (await profile.queue.play(job.index))) };
+      case 'playQueueItem': {
+        const since = Date.now();
+        const ok = !!(profile.queue && Number.isInteger(job.index) && (await profile.queue.play(job.index)));
+        // The row is the page's own start: refused, it gets the leave.
+        if (ok) soundFollows(since, 2500).catch(() => {});
+        return { ok };
+      }
       case 'removeQueueItem':
         return { ok: !!(profile.queue && profile.queue.remove && Number.isInteger(job.index) && (await profile.queue.remove(job.index))) };
       case 'volume': {
@@ -633,12 +825,85 @@
         const clip = await profile.clip(String(job.videoId || ''));
         return clip ? { ok: true, clip } : { ok: false, outcome: 'notFound' };
       }
+      case 'captions': {
+        const videoId = C.youtubeVideoId(String(job.videoId || ''));
+        if (videoId !== job.videoId) return { ok: false, error: 'no such video' };
+        captionsAsking = videoId;
+        try {
+          const found = await readCaptions(videoId);
+          return found ? { ok: true, captions: found.lines } : { ok: false, error: 'the video has no captions to read' };
+        } finally {
+          captionsAsking = null;
+        }
+      }
       default:
         return { ok: false, error: 'unknown request' };
     }
   }
 
   // MARK: Messages from the extension
+
+  /** Carries out a command or a job. Its answer: a `result`, or
+   *  `navigating` for a job that loads another page (the page that comes
+   *  goes on with it). */
+  function carryOut(message) {
+    if (message.kind === 'command') {
+      return Promise.resolve(runCommand(message))
+        .catch(() => false)
+        .then((ok) => ({ kind: 'result', id: message.id, ok: !!ok }));
+    }
+    return Promise.resolve(runRequest(message.job || {}))
+      .catch((error) => ({ ok: false, outcome: 'failed', error: String((error && error.message) || error) }))
+      .then((answer) => {
+        if (answer && answer.navigate) {
+          setTimeout(() => {
+            // A newer engine took the page over meanwhile: no page is
+            // loaded for an answer that is nobody's.
+            if (retired) return;
+            // Ahenk's user picked this: the site does not ask about it.
+            if (hooks.leaveQuietly) hooks.leaveQuietly();
+            location.assign(answer.navigate);
+          }, 80);
+          return { kind: 'navigating', id: message.id, phase: (message.job || {}).phase };
+        }
+        return Object.assign({ kind: 'result', id: message.id }, answer);
+      });
+  }
+
+  /** What was asked of this page, by the message's id, with the answer to
+   *  come (kept for a while after). */
+  const taken = new Map();
+
+  /**
+   * Takes a command or a job from the extension: through the relay, or
+   * handed over by the extension's own script in this page (`take`), which
+   * also reaches a page whose relay is gone and lets what is done before
+   * the call returns start sound (see "Starting sound"). Carried out once,
+   * however it arrives, and answered through the relay.
+   */
+  function accept(message) {
+    if (retired || !message || (message.kind !== 'command' && message.kind !== 'job') || message.id === undefined) return false;
+    const id = String(message.id);
+    if (taken.has(id)) return true;
+    const answer = carryOut(message).then((result) => {
+      // A newer engine took the page over meanwhile: this answer is nobody's.
+      if (retired) return null;
+      post(result);
+      if (result.kind === 'result') setTimeout(() => report(false), 150);
+      return result;
+    });
+    taken.set(id, answer);
+    setTimeout(() => taken.delete(id), 60000);
+    return true;
+  }
+
+  /** The answer to a message this page took, when it is there (`null`: no
+   *  such message here). The extension waits on it in its own script: a
+   *  page the browser would put aside stays awake until its work is done,
+   *  and the answer arrives even where the relay does not. */
+  function settled(id) {
+    return taken.get(String(id)) || null;
+  }
 
   function onMessage(event) {
     if (retired || event.source !== window || !event.data || event.data.__ahenk !== 'ext') return;
@@ -648,36 +913,12 @@
       report(true);
       return;
     }
-    if (message.kind === 'command') {
-      Promise.resolve(runCommand(message))
-        .catch(() => false)
-        .then((ok) => {
-          if (retired) return;
-          post({ kind: 'result', id: message.id, ok: !!ok });
-          setTimeout(() => report(false), 150);
-        });
+    if (message.kind === 'left') {
+      const waiting = leaves.get(message.id);
+      if (waiting) waiting(message.ok);
       return;
     }
-    if (message.kind === 'job') {
-      Promise.resolve(runRequest(message.job || {}))
-        .catch((error) => ({ ok: false, outcome: 'failed', error: String((error && error.message) || error) }))
-        .then((answer) => {
-          // A newer engine took the page over meanwhile: this answer is
-          // nobody's, and no page is loaded for it.
-          if (retired) return;
-          if (answer && answer.navigate) {
-            post({ kind: 'navigating', id: message.id });
-            setTimeout(() => {
-              // Ahenk's user picked this: the site does not ask about it.
-              if (hooks.leaveQuietly) hooks.leaveQuietly();
-              location.assign(answer.navigate);
-            }, 50);
-            return;
-          }
-          post(Object.assign({ kind: 'result', id: message.id }, answer));
-          setTimeout(() => report(false), 150);
-        });
-    }
+    accept(message);
   }
   window.addEventListener('message', onMessage);
 
@@ -692,7 +933,11 @@
     if (hooks.state.onJSON === onJSON) hooks.state.onJSON = null;
   }
 
-  Object.defineProperty(window, '__ahenkEngine', { value: Object.freeze({ retire }), enumerable: false, configurable: true });
+  Object.defineProperty(window, '__ahenkEngine', {
+    value: Object.freeze({ retire, take: accept, settled, start }),
+    enumerable: false,
+    configurable: true,
+  });
   post({ kind: 'ready', site });
   report(true);
   schedule();

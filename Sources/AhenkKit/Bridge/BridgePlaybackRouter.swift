@@ -118,6 +118,35 @@ public final class BridgePlaybackRouter: BrowserPlaybackRouting, @unchecked Send
         return clip
     }
 
+    /// The words a video's own captions hear in it, timed for that video
+    /// (`nil`: no tab can read them, the video has none, or it was read
+    /// before and had none). Asked of a YouTube tab, whichever is open.
+    public func videoWords(inTab tabID: Int?, videoID: String) async -> [RecognizedWord]? {
+        guard BrowserSite.youtubeVideoID(videoID) == videoID else { return nil }
+        if let words = wordsCache.withLock({ $0[videoID] }) { return words.isEmpty ? nil : words }
+        let tabs = server.currentTabs.filter { $0.site == .youtubeMusic || $0.site == .youtube }
+        let tab = tabID.flatMap { wanted in tabs.first { $0.browserTabID == wanted } }
+            ?? BrowserPlaybackPolicy.tab(for: .youtubeMusic, among: tabs)
+            ?? BrowserPlaybackPolicy.tab(for: .youtube, among: tabs)
+        guard let tab, let connection = tab.connectionID, let id = tab.browserTabID else { return nil }
+        let result = await server.request({ requestID in
+            BridgeRequest(id: requestID, kind: .captions, site: tab.site.rawValue, tabID: id, videoID: videoID)
+        }, on: connection, timeout: Self.readTimeout)
+        guard let result, result.ok else { return nil }
+        let words = (result.captions ?? []).flatMap { line -> [RecognizedWord] in
+            if let words = line.words, !words.isEmpty {
+                return words.map { RecognizedWord(text: $0.text, start: $0.start, end: $0.end ?? $0.start + 0.3) }
+            }
+            let text = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return text.isEmpty ? [] : [RecognizedWord(text: text, start: line.start, end: line.end ?? line.start + 3)]
+        }
+        wordsCache.withLock { $0[videoID] = words }
+        return words.isEmpty ? nil : words
+    }
+
+    /// Videos whose words were asked for, and what they had (empty: none).
+    private let wordsCache = OSAllocatedUnfairLock<[String: [RecognizedWord]]>(initialState: [:])
+
     // MARK: Queue
 
     public func queue(on source: MusicSource) async -> BrowserQueue? {

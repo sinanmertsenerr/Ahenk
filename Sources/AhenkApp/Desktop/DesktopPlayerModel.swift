@@ -318,7 +318,23 @@ final class DesktopPlayerModel {
     var startingSong: CatalogSong? { conductor.startingSong }
 
     func togglePlayPause() {
-        services.perform(.togglePlayPause)
+        if isPlaying { services.perform(.togglePlayPause) } else { start(.togglePlayPause) }
+    }
+
+    /// Play for what is paused. A music site in the browser may not start
+    /// (its tab is gone, or the browser lets its page play only after a
+    /// click in it): the extension says so, and so does the player instead
+    /// of showing a song that plays for a moment and stands still again.
+    private func start(_ command: PlaybackCommand) {
+        guard snapshot?.track.source.isSite == true else {
+            services.perform(command)
+            return
+        }
+        clearStatus()
+        Task { [weak self] in
+            guard let self, await self.services.performed(command) == false, !self.isPlaying else { return }
+            self.show(PlayerStatus(text: "The browser did not start the song.".l10n, kind: .problem))
+        }
     }
 
     func next() {
@@ -650,7 +666,7 @@ final class DesktopPlayerModel {
         }
         // A paused song of this list resumes, wherever it was started.
         if isListSongCurrent, snapshot != nil {
-            services.perform(.play)
+            start(.play)
             return
         }
         if case .folder(let folder) = listSelection, !isListCurrent {
@@ -658,7 +674,7 @@ final class DesktopPlayerModel {
             return
         }
         if isListCurrent, snapshot != nil {
-            services.perform(.play)
+            start(.play)
             return
         }
         let songs = listSongs
@@ -936,9 +952,10 @@ final class DesktopPlayerModel {
         onReleaseKeyboard?()
     }
 
-    /// Return in the field: plays the first song found.
+    /// Return in the field: plays the best match (a song or a video), else
+    /// the first song found, else the first video.
     func submitSearch() {
-        guard let first = search.value?.songs.first else { return }
+        guard let first = search.value?.firstPlayable else { return }
         play([first], at: 0, context: .search)
         onReleaseKeyboard?()
     }
@@ -950,6 +967,12 @@ final class DesktopPlayerModel {
         onReleaseKeyboard?()
     }
 
+    /// Somebody is about to search: what the source's own search needs a
+    /// moment for (Spotify's page to open) starts now.
+    func prepareSearch() {
+        services.songSearch(for: listeningSource)?.prepare()
+    }
+
     private func queryChanged() {
         searchTask?.cancel()
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -958,12 +981,15 @@ final class DesktopPlayerModel {
             return
         }
         let catalog = self.catalog
-        // The source picks play in lists its own songs where Ahenk can ask
-        // it: what it has is found, and a pick is that very song there.
+        // The source picks play in lists its own songs, and only those,
+        // where Ahenk can ask it: a pick is that very song there. The
+        // catalog is searched for the sources that cannot be asked.
         let source = listeningSource
         let own = services.songSearch(for: source)
-        // Spotify is read from its search page, a page per search.
-        let pause: Duration = source == .spotify || source == .spotifyWeb ? .milliseconds(550) : .milliseconds(320)
+        // What the source needs a moment for (a page to open) starts with
+        // the first letter, not after the pause.
+        own?.prepare()
+        let pause: Duration = .milliseconds(320)
         searchTask = Task { [weak self] in
             try? await Task.sleep(for: pause)
             guard !Task.isCancelled, let self else { return }
@@ -971,7 +997,7 @@ final class DesktopPlayerModel {
             do {
                 let results: CatalogSearchResults
                 if let own {
-                    results = try await SourceSearch.search(term, in: own, catalog: catalog, limit: 50)
+                    results = try await SourceSearch.search(term, in: own, limit: 50)
                 } else {
                     results = try await catalog.search(term, limit: 50)
                 }
@@ -979,7 +1005,9 @@ final class DesktopPlayerModel {
                 self.search = .loaded(results)
             } catch {
                 guard !Task.isCancelled else { return }
-                self.search = .failed(Self.message(for: error))
+                // The source's own search did not answer: said so, with
+                // nothing listed from elsewhere in its place.
+                self.search = .failed(own == nil ? Self.message(for: error) : L10n.format("%@ did not answer the search.", source.title))
             }
         }
     }
@@ -987,6 +1015,14 @@ final class DesktopPlayerModel {
     func retrySearch() {
         search = .idle
         queryChanged()
+    }
+
+    /// Shows `results` as what was found for `term`, without asking anyone
+    /// (the smoke test's drawings of a source's lists).
+    func showSearchResults(_ results: CatalogSearchResults, for term: String) {
+        query = term
+        searchTask?.cancel()
+        search = .loaded(results)
     }
 
     var isSearching: Bool {

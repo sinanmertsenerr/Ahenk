@@ -60,8 +60,85 @@ enum SongClipCheck {
         guard media.isReady else { throw SmokeFailure("\(about); the embedded player did not start within 25 s") }
 
         let range = SongClip.possibleOffsets(songDuration: song.duration, videoDuration: video.duration)
+        let allowed = range ?? (-4...60)
+
+        // Check both caption alignment (straight from the embed) and muted PCM
+        // capture so live verification exercises the whole clip stack.
+        let captionWords = await media.captions() ?? []
+        let captionMatch: SongClipCaptionMatch.Match? = captionWords.count >= SongClipTiming.fewestWords
+            ? SongClipCaptionMatch.match(
+                clipWords: captionWords, songWords: [], lines: lyrics.lines,
+                clipDuration: video.duration, songDuration: song.duration, songOutro: nil,
+                allowed: allowed, lengths: SongClip.possibleLengths(songDuration: song.duration, videoDuration: video.duration)
+            )
+            : nil
+
+        // Probe muted embed PCM (up to 36 s when AHENK_SONG_PCM is given to
+        // verify real audio-to-audio alignment end to end, else one 12 s chunk).
+        let songPCMPath = ProcessInfo.processInfo.environment["AHENK_SONG_PCM"]
+        let wantedClipChunks = songPCMPath == nil ? 1 : 3
+        var clipSamples: [Float] = []
+        var clipStart: TimeInterval = 0
+        var clipRate: Double = 16_000
+        var cursor: TimeInterval = 0
+        var chunks = 0
+        var misses = 0
+        while chunks < wantedClipChunks, misses < 20 {
+            switch await media.sound(from: cursor, seconds: 12) {
+            case .sound(let held):
+                misses = 0
+                if clipSamples.isEmpty {
+                    clipStart = held.start
+                    clipRate = held.sampleRate
+                    clipSamples = held.samples
+                } else {
+                    clipSamples.append(contentsOf: held.samples)
+                }
+                cursor = held.start + held.seconds
+                chunks += 1
+            case .notYet, .failed:
+                misses += 1
+                try? await Task.sleep(for: .milliseconds(400))
+            }
+        }
+        var pcmNote = "pcm unavailable"
+        if !clipSamples.isEmpty {
+            let rms = sqrt(clipSamples.reduce(0.0) { $0 + Double($1) * Double($1) } / Double(clipSamples.count))
+            let secs = Double(clipSamples.count) / max(1, clipRate)
+            pcmNote = String(format: "pcm %.1fs@%.0fs (rms %.3f)", secs, clipStart, rms)
+            if let songPCMPath, let data = try? Data(contentsOf: URL(fileURLWithPath: songPCMPath)) {
+                let songAll = data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+                let mid = (allowed.lowerBound + allowed.upperBound) / 2
+                let s0 = max(0, min(clipStart - mid, Double(songAll.count) / clipRate - 36))
+                let lo = Int(s0 * clipRate)
+                let hi = min(songAll.count, Int((s0 + 36) * clipRate))
+                if hi > lo + 16_000 * 8 {
+                    let songSlice = Array(songAll[lo..<hi])
+                    if let m = AudioClipAligner.align(
+                        songSamples: songSlice, songStart: s0, clipSamples: clipSamples, clipStart: clipStart,
+                        sampleRate: clipRate, allowedOffsets: allowed
+                    ) {
+                        pcmNote += String(
+                            format: "; audio %+.3fs (score %.2f vs %.2f, split %.0fms, conf=%@)",
+                            m.offset, m.score, m.rivalScore, m.splitDisagreement * 1000, m.isConfident ? "yes" : "no"
+                        )
+                    } else {
+                        pcmNote += "; audio nil"
+                    }
+                }
+            }
+        }
+
+        if let captionMatch, captionMatch.isConfident {
+            let offset = abs(captionMatch.offset) < SongClip.smallestOffset ? 0 : captionMatch.offset
+            return "\(about); \(lyrics.lines.count) timed lines from \(lookup.response.source); "
+                + "captions (\(captionWords.count) words): the song falls \(String(format: "%+.1f", offset)) s into the clip "
+                + "(\(captionMatch.lines) lines and \(captionMatch.words) words agree, \(String(format: "%.1f", captionMatch.score)) against \(String(format: "%.1f", captionMatch.rivalScore)), "
+                + "sung end \(String(format: "%.1f", captionMatch.sungEnd)) s) in \(String(format: "%.1f", Date().timeIntervalSince(started))) s; \(pcmNote)"
+        }
+
         var likely: (seconds: Double, after: Double)?
-        let outcome = await SongClipOffsetFinder.hear(media, lines: lyrics.lines, runner: WhisperRunner(executable: executable, model: model), log: log, within: range) { shift in
+        let outcome = await SongClipOffsetFinder.hear({ media }, length: video.duration, lines: lyrics.lines, runner: WhisperRunner(executable: executable, model: model), log: log, within: range) { shift in
             if likely == nil { likely = (shift.seconds, Date().timeIntervalSince(started)) }
         }
         switch outcome {
@@ -69,10 +146,10 @@ enum SongClipCheck {
             let offset = SongClip.offset(from: shift)
             return "\(about); \(lyrics.lines.count) timed lines from \(lookup.response.source); the song falls \(String(format: "%+.1f", offset)) s into the clip "
                 + "(\(shift.lines) lines and \(shift.words) words agree, \(String(format: "%.1f", shift.score)) against \(String(format: "%.1f", shift.rivalScore))), "
-                + "heard in \(String(format: "%.1f", Date().timeIntervalSince(started))) s from the clip's start at \(Int(start)) s (guessed \(String(format: "%+.1f", guess?.offset ?? 0)) s)"
+                + "heard in \(String(format: "%.1f", Date().timeIntervalSince(started))) s from the clip's start at \(Int(start)) s (guessed \(String(format: "%+.1f", guess?.offset ?? 0)) s); \(pcmNote)"
                 + (likely.map { "; likely \(String(format: "%+.1f", $0.seconds)) s after \(String(format: "%.1f", $0.after)) s" } ?? "")
         case .cannotTell(let reason):
-            throw SmokeFailure("\(about); \(reason)")
+            throw SmokeFailure("\(about); \(reason); \(pcmNote)")
         }
     }
 }

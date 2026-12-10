@@ -156,7 +156,27 @@
     return compact({ videoId: str(value.videoId, 20), songId: str(value.songId, 20), songSeconds: finite(value.songSeconds, 0), segments });
   }
 
-  /** The answer to a command or request; `extra` adds playlists, songs, queue, volume, sound, clip. */
+  /** A video's captions as lines of words (`{start, end, text, words}`),
+   *  numbers checked; undefined when there are none to hand over. */
+  function captions(value) {
+    if (!Array.isArray(value) || !value.length) return undefined;
+    const lines = value
+      .slice(0, 2000)
+      .map((line) => compact({
+        start: Number.isFinite(Number(line && line.start)) && Number(line.start) >= 0 ? Number(line.start) : undefined,
+        end: finite(line && line.end, 0),
+        text: str(line && line.text, 2000) || '',
+        words: Array.isArray(line && line.words)
+          ? line.words.slice(0, 200)
+            .filter((word) => Number.isFinite(Number(word && word.start)) && Number(word.start) >= 0 && str(word.text, 100))
+            .map((word) => compact({ start: Number(word.start), end: finite(word.end, 0), text: str(word.text, 100) }))
+          : undefined,
+      }))
+      .filter((line) => line.start !== undefined && (line.text || (line.words && line.words.length)));
+    return lines.length ? lines : undefined;
+  }
+
+  /** The answer to a command or request; `extra` adds playlists, songs, queue, volume, sound, clip, captions. */
   function result(id, ok, extra) {
     const base = { type: 'result', id, ok: !!ok };
     if (!extra) return base;
@@ -171,6 +191,7 @@
       volume: finite(extra.volume, 0, 1),
       sound: sound(extra.sound),
       clip: clip(extra.clip),
+      captions: captions(extra.captions),
     });
   }
 
@@ -199,7 +220,7 @@
       && message.protocol >= MIN_VERSION && message.protocol <= VERSION;
   }
 
-  const api = { VERSION, MIN_VERSION, HEARTBEAT, SILENCE_LIMIT, DEFAULT_PORT, PORT_COUNT, CAPABILITIES, ports, hello, tab, tabs, tabUpdate, tabRemoved, lyrics, result, ping, pong, parse, acceptsWelcome, song };
+  const api = { VERSION, MIN_VERSION, HEARTBEAT, SILENCE_LIMIT, DEFAULT_PORT, PORT_COUNT, CAPABILITIES, ports, hello, tab, tabs, tabUpdate, tabRemoved, lyrics, result, captions, ping, pong, parse, acceptsWelcome, song };
   // The newest scripts win: an updated extension puts its own over the
   // ones a page still holds (a page from before 1.5.0 keeps its own
   // until it loads again).

@@ -53,6 +53,13 @@ class WallpaperMediaView: NSView {
     /// whether where that jump landed has been looked at yet.
     var lastJump: Date?
     var awaitsLanding = false
+    /// Where the song's video should have been at the last check, and
+    /// whether it waits for a song that stands still.
+    var lastWanted: TimeInterval?
+    var isHeld = false
+    /// Waits (or goes on) without a word about whether it should play:
+    /// the controller's own play and pause stay as they are.
+    func hold(_ held: Bool) {}
     /// Loops on its own, or holds its last frame at the end.
     func setLoops(_ loops: Bool) {}
     /// The current position and length, when the media knows them.

@@ -65,6 +65,16 @@ public enum SongClip {
         return -4...(max(0, videoDuration - songDuration) + 4)
     }
 
+    /// How much of the two can be the same recording at all, when both
+    /// lengths are known: neither much longer than the other (a 199 s song
+    /// is no 5 min remix), and no longer than either of them.
+    public static func possibleLengths(songDuration: TimeInterval, videoDuration: TimeInterval?) -> ClosedRange<TimeInterval>? {
+        guard songDuration > 0, let videoDuration, videoDuration > 0 else { return nil }
+        let slack = max(15, 0.25 * min(songDuration, videoDuration))
+        let high = min(min(songDuration, videoDuration), songDuration + slack)
+        return max(0.5 * songDuration, songDuration - slack)...high
+    }
+
     /// An offset this small is the song's own start: the words are heard
     /// to about half a second, so less than this is not told apart.
     public static let smallestOffset: TimeInterval = 0.75
@@ -103,9 +113,17 @@ public struct SongClipMap: Codable, Equatable, Sendable {
     public var segments: [Segment]
 
     /// The song runs through the clip from `offset` seconds into it.
-    public init(offset: TimeInterval) {
-        segments = [Segment(video: max(0, offset), song: max(0, -offset), duration: 86_400)]
+    /// `sharedSeconds` is how much of the two actually overlaps (as far as
+    /// the clip's or the song's end, whichever comes first); the clip's
+    /// last frame is held after it instead of playing its own outro. `nil`
+    /// (or no sensible value) is taken as unknown, and the clip runs on.
+    public init(offset: TimeInterval, sharedSeconds: TimeInterval? = nil) {
+        let known = sharedSeconds.flatMap { $0.isFinite && $0 > 0 && $0 < Self.unknownSharedSeconds ? $0 : nil }
+        segments = [Segment(video: max(0, offset), song: max(0, -offset), duration: known ?? Self.unknownSharedSeconds)]
     }
+
+    /// How long a stretch of a map is taken to be when its end is unknown.
+    static let unknownSharedSeconds: TimeInterval = 86_400
 
     /// The stretches a site pairs; `nil` when none is usable.
     public init?(segments: [Segment]) {
@@ -131,7 +149,19 @@ public struct SongClipMap: Codable, Equatable, Sendable {
     public func videoPosition(song: TimeInterval) -> TimeInterval {
         guard let first = segments.first else { return max(0, song) }
         let segment = segments.last { $0.song <= song } ?? first
-        return max(0, segment.video + (song - segment.song))
+        let position = max(0, segment.video + (song - segment.song))
+        // Past the last shared stretch the clip's own outro is not the
+        // song: hold its last shared frame.
+        if let last = segments.last, song >= last.song + last.duration {
+            return min(position, last.video + last.duration)
+        }
+        return position
+    }
+
+    /// Where the last shared stretch ends in the song, when it is known.
+    public var sharedEndSong: TimeInterval? {
+        guard let last = segments.last, last.duration < Self.unknownSharedSeconds else { return nil }
+        return last.song + last.duration
     }
 
     /// The offset of a clip that is one stretch (for the log).

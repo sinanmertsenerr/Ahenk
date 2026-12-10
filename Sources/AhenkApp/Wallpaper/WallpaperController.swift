@@ -608,6 +608,13 @@ final class WallpaperController {
             let results = try await search.search(request.songQuery)
             guard !Task.isCancelled else { return }
             var ranked = VideoRanking.songVideos(results, title: request.title, artist: request.artist, duration: length)
+            if ranked.isEmpty, let session = VideoRanking.songVideosByLength(results, title: request.title, artist: request.artist, duration: length).first {
+                // A session titles its upload after itself, not after the
+                // song ("Artist | Some Session"): a real video of this very
+                // recording, better than the recording over a still.
+                Self.log.info("The song's video goes by another name: \u{201C}\(session.video.title)\u{201D}")
+                ranked = [session]
+            }
             if ranked.isEmpty, let recording {
                 // No video anywhere: the label's own recording of the song.
                 Self.log.info("The song has no video; using its recording \u{201C}\(recording.title)\u{201D}")
@@ -723,13 +730,16 @@ final class WallpaperController {
     private func hearClip(_ candidate: WallpaperCandidate) {
         guard let clipTiming, let id = clipVideoID(candidate), clipMaps[candidate.id] == nil, clipTasks[candidate.id] == nil,
               clipsToHear.contains(candidate.id), !clipsHeard.contains(candidate.id), let track = nowPlaying.snapshot?.track,
-              let media = screens.values.compactMap({ $0.media[candidate.id] as? YouTubeMediaView }).first(where: \.hearsSound)
+              hearingPlayer(of: candidate) != nil
         else { return }
         clipsHeard.insert(candidate.id)
         let asked = request
-        clipTasks[candidate.id] = Task { [weak self, weak media] in
-            guard let media else { return }
-            let map = await clipTiming.hear(track: track, videoID: id, media: media) { [weak self] likely in
+        clipTasks[candidate.id] = Task { [weak self] in
+            let (map, mayRetry) = await clipTiming.hear(
+                track: track, videoID: id, videoDuration: candidate.duration,
+                snapshot: { [weak self] in self?.nowPlaying.snapshot },
+                player: { [weak self] in self?.hearingPlayer(of: candidate) }
+            ) { [weak self] likely in
                 // Likely, not yet sure: the clip runs from there meanwhile.
                 guard let self, self.request == asked, self.clipMaps[candidate.id] == nil, self.clipGuesses[candidate.id] != likely else { return }
                 self.clipGuesses[candidate.id] = likely
@@ -739,8 +749,18 @@ final class WallpaperController {
             }
             guard let self, !Task.isCancelled, self.request == asked else { return }
             self.clipTasks[candidate.id] = nil
-            if let map { self.clipFound(map, for: candidate) }
+            if let map {
+                self.clipFound(map, for: candidate)
+            } else if mayRetry {
+                // Its player went away meanwhile: heard again with the next one.
+                self.clipsHeard.remove(candidate.id)
+            }
         }
+    }
+
+    /// The clip's player that holds its sound, on whichever display has one.
+    private func hearingPlayer(of candidate: WallpaperCandidate) -> YouTubeMediaView? {
+        screens.values.compactMap { $0.media[candidate.id] as? YouTubeMediaView }.first { $0.hearsSound && !$0.hasFailed && $0.isLoaded }
     }
 
     /// The clip follows the song from here on, at the song's place in it.
@@ -1164,6 +1184,40 @@ final class WallpaperController {
                 let now = Date()
                 let isMapped = self.clipMaps[view.candidate.id] != nil
                 let wanted = self.wantedPosition(in: view.candidate, song: snapshot.elapsed(at: now))
+                // A song that says it plays and stands still (it loads, or
+                // its site waits for something): the video waits with it,
+                // instead of being sent back every few seconds.
+                // Past the last stretch the song and the clip share, the
+                // clip's own outro is not the song: its last frame is held.
+                let ended = (self.clipMaps[view.candidate.id] ?? self.clipGuesses[view.candidate.id])?.sharedEndSong
+                    .map { snapshot.elapsed(at: now) >= $0 } ?? false
+                if ended {
+                    if !view.isHeld {
+                        view.isHeld = true
+                        view.awaitsLanding = false
+                        view.hold(true)
+                        if abs(time - wanted) > VideoSync.mappedTolerance { view.seek(to: wanted) }
+                        Self.log.info("The song ends where its clip does at \(String(format: "%.1f", wanted)) s: its video holds there")
+                    }
+                    return
+                }
+                let stands = view.lastWanted.map { abs(wanted - $0) < VideoSync.standstill } ?? false
+                view.lastWanted = wanted
+                if stands {
+                    if !view.isHeld {
+                        view.isHeld = true
+                        view.awaitsLanding = false
+                        view.hold(true)
+                        if abs(time - wanted) > VideoSync.mappedTolerance { view.seek(to: wanted) }
+                        Self.log.info("The song stands still at \(String(format: "%.1f", wanted)) s: its video waits")
+                    }
+                    return
+                }
+                if view.isHeld {
+                    view.isHeld = false
+                    view.hold(false)
+                    view.lastJump = nil
+                }
                 // The player is still settling after the last jump.
                 if let last = view.lastJump, now.timeIntervalSince(last) < VideoSync.settleTime { return }
                 // Where the last jump landed teaches the lead of the next.

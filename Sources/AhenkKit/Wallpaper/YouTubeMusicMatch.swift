@@ -35,6 +35,23 @@ public struct YouTubeMusicEntry: Hashable, Sendable, Codable {
     }
 }
 
+/// What YouTube Music lists for words somebody typed, as its own search
+/// page does: the result it puts on top, its songs and its videos.
+public struct YouTubeMusicResults: Hashable, Sendable, Codable {
+    /// The site's top result when it is something that plays (a song or a
+    /// video); `nil` when it is an artist, an album or a playlist, or the
+    /// site's page could not be read.
+    public var top: YouTubeMusicEntry?
+    public var songs: [YouTubeMusicEntry]
+    public var videos: [YouTubeMusicEntry]
+
+    public init(top: YouTubeMusicEntry? = nil, songs: [YouTubeMusicEntry] = [], videos: [YouTubeMusicEntry] = []) {
+        self.top = top
+        self.songs = songs
+        self.videos = videos
+    }
+}
+
 /// The song's own video, as YouTube files it.
 public struct YouTubeMusicMatch: Hashable, Sendable, Codable {
     public var entry: YouTubeMusicEntry?
@@ -288,13 +305,49 @@ public final class YouTubeMusicMatcher: Sendable {
         return await search(trimmed, filter: Self.songsFilter)
     }
 
+    /// How long a typed search's answer is kept in memory: typing back to
+    /// words searched a moment ago lists them at once.
+    static let typedLifetime: TimeInterval = 10 * 60
+
+    /// What YouTube Music lists for words somebody typed: its top result,
+    /// its songs and its videos, asked at once (three of the site's own
+    /// searches: without a filter for the top result, then with its
+    /// "Songs" and "Videos" filters). `nil` when neither list could be
+    /// had; a top result that could not be read is left out.
+    public func results(matching query: String) async -> YouTubeMusicResults? {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return YouTubeMusicResults() }
+        let key = "ytm-search:v1:\(country)|\(trimmed.lowercased())"
+        if let kept = cache.value(YouTubeMusicResults.self, forKey: key, maxAge: Self.typedLifetime, now: clock()) { return kept }
+        async let everything = ask(trimmed, filter: nil)
+        async let songs = search(trimmed, filter: Self.songsFilter)
+        async let videos = search(trimmed, filter: Self.videosFilter)
+        let (top, songList, videoList) = await (everything.flatMap(Self.topEntry(from:)), songs, videos)
+        guard songList != nil || videoList != nil else { return nil }
+        let found = YouTubeMusicResults(top: top, songs: songList ?? [], videos: videoList ?? [])
+        // Only a whole answer is kept: a list that did not come is asked
+        // again with the next search.
+        if songList != nil, videoList != nil { cache.store(found, forKey: key, onDisk: false, now: clock()) }
+        return found
+    }
+
+    /// The region the site is asked for (two letters; "US" otherwise).
+    private var country: String {
+        let code = region().uppercased()
+        return code.count == 2 && code.allSatisfy({ $0.isASCII && $0.isLetter }) ? code : "US"
+    }
+
     private func search(_ query: String, filter: String) async -> [YouTubeMusicEntry]? {
-        var country = region().uppercased()
-        if country.count != 2 || !country.allSatisfy({ $0.isASCII && $0.isLetter }) { country = "US" }
-        let body: [String: Any] = [
-            "query": query, "params": filter,
+        await ask(query, filter: filter).flatMap(Self.entries(from:))
+    }
+
+    /// The site's answer to a search, with one of its filters or none.
+    private func ask(_ query: String, filter: String?) async -> Data? {
+        var body: [String: Any] = [
+            "query": query,
             "context": ["client": ["clientName": "WEB_REMIX", "clientVersion": "1.20251103.01.00", "hl": "en", "gl": country]],
         ]
+        if let filter { body["params"] = filter }
         guard let payload = try? JSONSerialization.data(withJSONObject: body) else { return nil }
         var request = URLRequest(url: Self.endpoint, timeoutInterval: 10)
         request.httpMethod = "POST"
@@ -302,10 +355,42 @@ public final class YouTubeMusicMatcher: Sendable {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("https://music.youtube.com", forHTTPHeaderField: "Origin")
         guard let (data, status) = try? await fetcher.send(request), status == 200 else {
-            Self.log.info("YouTube Music could not be asked for the song's video")
+            Self.log.info("YouTube Music did not answer a search")
             return nil
         }
-        return Self.entries(from: data)
+        return data
+    }
+
+    /// The result the site puts on top of a search without a filter (its
+    /// card above the list), when it plays: a song or a video. An artist,
+    /// an album or a playlist there, and an answer without the card, are
+    /// `nil`.
+    public static func topEntry(from data: Data) -> YouTubeMusicEntry? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) else { return nil }
+        var cards: [[String: Any]] = []
+        collect("musicCardShelfRenderer", in: root, into: &cards)
+        guard let card = cards.first,
+              let watch = (card["onTap"] as? [String: Any])?["watchEndpoint"] as? [String: Any],
+              let id = watch["videoId"] as? String, BrowserSite.youtubeVideoID(id) == id
+        else { return nil }
+        let kind: YouTubeMusicEntry.Kind
+        switch first("musicVideoType", in: watch) as? String {
+        case "MUSIC_VIDEO_TYPE_OMV": kind = .officialVideo
+        case "MUSIC_VIDEO_TYPE_ATV": kind = .artTrack
+        case "MUSIC_VIDEO_TYPE_UGC": kind = .userUpload
+        // A podcast's episode, or a type the site added since.
+        default: return nil
+        }
+        let title = ((card["title"] as? [String: Any])?["runs"] as? [[String: Any]] ?? [])
+            .compactMap { $0["text"] as? String }.joined().trimmingCharacters(in: .whitespaces)
+        guard !title.isEmpty else { return nil }
+        // "Video • Artist & Artist • 6.7M views • 3:51": what the result
+        // is comes first; the credits follow it as in the lists.
+        let subtitle = (card["subtitle"] as? [String: Any])?["runs"] as? [[String: Any]] ?? []
+        let firstBullet = subtitle.firstIndex { ($0["text"] as? String)?.trimmingCharacters(in: .whitespaces) == "\u{2022}" }
+        let credits = firstBullet.map { Array(subtitle[subtitle.index(after: $0)...]) } ?? subtitle
+        let (artists, duration) = Self.credits(credits)
+        return YouTubeMusicEntry(id: id, title: title, artists: artists, duration: duration, kind: kind)
     }
 
     /// The results in an answer, in its order; `nil` when it is not one.
@@ -356,10 +441,21 @@ public final class YouTubeMusicMatcher: Sendable {
         guard let id = first("videoId", in: item) as? String, id.count == 11 else { return nil }
         let title = runs(ofColumn: 0, in: item).compactMap { $0["text"] as? String }.joined().trimmingCharacters(in: .whitespaces)
         guard !title.isEmpty else { return nil }
-        // "Artist, Artist & Artist • Album or views • 3:28": the artists
-        // are the pieces before the first bullet that link somewhere (a
-        // channel), or the plain text there when none does.
-        let detail = runs(ofColumn: 1, in: item)
+        let (artists, duration) = credits(runs(ofColumn: 1, in: item))
+        let kind: YouTubeMusicEntry.Kind
+        switch first("musicVideoType", in: item) as? String {
+        case "MUSIC_VIDEO_TYPE_OMV": kind = .officialVideo
+        case "MUSIC_VIDEO_TYPE_ATV": kind = .artTrack
+        default: kind = .userUpload
+        }
+        return YouTubeMusicEntry(id: id, title: title, artists: artists, duration: duration, kind: kind)
+    }
+
+    /// "Artist, Artist & Artist • Album or views • 3:28": the artists are
+    /// the pieces before the first bullet that link somewhere (a channel),
+    /// or the plain text there when none does; the length is the piece
+    /// after it that reads as one.
+    static func credits(_ detail: [[String: Any]]) -> (artists: [String], duration: TimeInterval?) {
         var artists: [String] = []
         var plain: [String] = []
         var duration: TimeInterval?
@@ -381,14 +477,7 @@ public final class YouTubeMusicMatcher: Sendable {
                 duration = seconds
             }
         }
-        if artists.isEmpty { artists = plain }
-        let kind: YouTubeMusicEntry.Kind
-        switch first("musicVideoType", in: item) as? String {
-        case "MUSIC_VIDEO_TYPE_OMV": kind = .officialVideo
-        case "MUSIC_VIDEO_TYPE_ATV": kind = .artTrack
-        default: kind = .userUpload
-        }
-        return YouTubeMusicEntry(id: id, title: title, artists: artists, duration: duration, kind: kind)
+        return (artists.isEmpty ? plain : artists, duration)
     }
 
     /// "3:28" or "1:02:03" in seconds.
