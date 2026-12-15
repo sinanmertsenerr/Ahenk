@@ -18,28 +18,90 @@ public enum VideoSync {
     /// song, if larger).
     public static let lengthTolerance: TimeInterval = 10
     public static let lengthShare = 0.06
-    /// Drift that brings a jump. A jump costs a moment of buffering, and
-    /// playing faster or slower to close a small gap showed as a hitch at
-    /// every change of speed, so anything smaller is left alone: the video
-    /// always runs at its own speed.
+    /// Coarse fallback for players without a direct media clock.
     public static let driftTolerance: TimeInterval = 1.5
-    /// How often a following video is compared with the song.
     public static let checkInterval: TimeInterval = 2
-    /// A jump aims this far ahead: the player needs a moment to buffer,
-    /// and the song goes on meanwhile.
     public static let jumpLead: TimeInterval = 0.9
-    /// After a jump the player is left to settle this long before the next.
     public static let settleTime: TimeInterval = 4
-    /// Drift that brings a jump for a clip whose place in the song is
-    /// known (`SongClipMap`): lips are watched there, and half a second
-    /// off shows. Jumps stay rare all the same, because they are aimed
-    /// with a lead learned from where the ones before landed
-    /// (`adjustedLead`).
     public static let mappedTolerance: TimeInterval = 0.6
     public static let leadRange: ClosedRange<TimeInterval> = 0...3
-    /// A playing song that moved less than this between two checks
-    /// (`checkInterval` apart) stands still.
-    public static let standstill: TimeInterval = 0.3
+
+    public static let clockInterval: TimeInterval = 0.25
+    public static let frameTolerance: TimeInterval = 0.04
+    // A single 24/25 fps frame plus clock jitter is cheaper to leave
+    // alone than to stall the renderer for another seek.
+    private static let seekTolerance: TimeInterval = 0.06
+
+    /// Changing WebKit playback rate itself stalls playback. Use the
+    /// song's rate, and seek only on sustained drift or a discontinuity.
+    public struct Tracking: Sendable {
+        private var drift: (positive: Bool, since: Date)?
+        private var lastCorrection: Date?
+        private var attempts = 0
+        // With muted audio running, WebKit typically resumes about 420 ms
+        // after an in-buffer seek. Learn this player's actual delay once
+        // frames are moving again. This is independent of the song offset.
+        private var lead = 0.42
+        private var landing: (target: Double, rate: Double)?
+
+        public init() {}
+
+        public mutating func correction(
+            time: TimeInterval, target: TimeInterval, duration: TimeInterval?, rate: Double, now: Date
+        ) -> TimeInterval? {
+            guard time.isFinite, target.isFinite, rate.isFinite, rate > 0,
+                  duration.map({ target < $0 - 0.1 }) ?? true else { return nil }
+            let error = time - target
+            if let landing, let lastCorrection {
+                let age = now.timeIntervalSince(lastCorrection)
+                guard age >= 0.55 else { return nil }
+                self.landing = nil
+                if age < 1.2, rate == landing.rate,
+                   abs(target - landing.target - age * rate) < 0.08,
+                   abs(error) > seekTolerance {
+                    lead = min(0.75, max(0, lead - error / rate))
+                }
+            }
+            if abs(error) <= seekTolerance {
+                drift = nil
+                attempts = 0
+                return nil
+            }
+            // Timer ticks and immediate refreshes can coincide. Demand
+            // persistence in wall time, not a count of callbacks. Large
+            // seeks and scene changes still move the picture immediately.
+            if drift?.positive != (error > 0) { drift = (error > 0, now) }
+            if abs(error) < 0.25, let drift {
+                let patience = abs(error) < 0.1 ? 0.45 : 0.18
+                guard now.timeIntervalSince(drift.since) >= patience else { return nil }
+            }
+            // Bound retries on a struggling decoder. A new seek or map
+            // resets the tracker, bypassing the cooldown.
+            if let lastCorrection, now.timeIntervalSince(lastCorrection) < (attempts >= 2 ? 3 : 0.55) { return nil }
+            drift = nil
+            lastCorrection = now
+            attempts += 1
+            landing = (target, rate)
+            let position = max(0, target + lead * rate)
+            return duration.map { min(position, max(0, $0 - 0.1)) } ?? position
+        }
+    }
+
+    /// Refreshes can be closer together than a timer tick. Repeated
+    /// observations of the same moment alone are not evidence of a stall.
+    public struct Motion: Sendable {
+        private var anchor: (position: TimeInterval, at: Date)?
+
+        public init() {}
+
+        public mutating func stalled(at position: TimeInterval, now: Date) -> Bool {
+            guard let anchor, abs(position - anchor.position) < 0.01 else {
+                anchor = (position, now)
+                return false
+            }
+            return now.timeIntervalSince(anchor.at) >= 0.45
+        }
+    }
 
     /// The lead for the next jump, from where the last one landed: `error`
     /// is how far the video was ahead of where it should be once it had

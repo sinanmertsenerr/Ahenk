@@ -5,8 +5,8 @@ import AppKit
 /// (`--smoke --smoke-only clipLive --wallpaper-song "Title|Artist|seconds"`):
 /// asks YouTube for the song's official video and the lyric catalogs for
 /// its timed lyrics, plays the clip silent in a window nobody sees, reads
-/// its sound and says where the song falls in it. Needs the network and
-/// whisper on this Mac; nothing is kept.
+/// its sound and says where the song falls in it. AHENK_SONG_VIDEO_ID
+/// selects a second muted player to verify the two real recordings.
 @MainActor
 enum SongClipCheck {
     static func runLive(song: (title: String, artist: String, duration: Double), settings: AppSettings) async throws -> String {
@@ -21,25 +21,23 @@ enum SongClipCheck {
         let video = found.video
         let about = "clip \u{201C}\(video.title)\u{201D} (\(video.id), \(Int(video.duration ?? 0)) s against the song's \(Int(song.duration)) s)"
 
-        let query = LyricsQuery(title: song.title, artist: song.artist, duration: song.duration > 0 ? song.duration : nil)
-        let lookup = await LyricsChain.standard(http: fetcher).fetch(query)
-        guard case .synced(let lyrics) = lookup.response.result, lyrics.lines.count >= LyricShiftEstimator.minimumLines else {
-            throw SmokeFailure("\(about); no timed lyrics for the song")
-        }
-        let tools = WhisperLocator.system.locate(executableOverride: settings.lyrics.whisperExecutablePath, modelOverride: settings.lyrics.whisperModelPath)
-        guard let executable = tools.executable, let model = tools.model else { throw SmokeFailure("\(about); whisper or its model is not on this Mac") }
-
-        let size = CGSize(width: 302, height: 170)
+        let clockTest = ProcessInfo.processInfo.environment["AHENK_CLIP_CLOCK"] == "1"
+        let size = clockTest ? CGSize(width: 960, height: 540) : CGSize(width: 302, height: 170)
+        var full = SongClip.hearingPlan
+        full.maximumVideoSide = 1920
         let window = NSWindow(contentRect: NSRect(origin: NSPoint(x: -30_000, y: -30_000), size: size), styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.alphaValue = 0.01
-        // As the wallpaper does it: the clip starts at the song's likely
-        // place in it (here for a song that is 20 s in).
+        // Exercise a cold start or a later section of the same recording.
+        let songAt = ProcessInfo.processInfo.environment["AHENK_CLIP_START"].flatMap(Double.init) ?? 20
+        guard songAt.isFinite, songAt >= 0, songAt < song.duration || song.duration <= 0 else {
+            throw SmokeFailure("Invalid song start")
+        }
         let guess = SongClip.guess(songDuration: song.duration, videoDuration: video.duration)
-        let start = guess?.videoPosition(song: 20) ?? 20
+        let start = guess?.videoPosition(song: songAt) ?? songAt
         let media = YouTubeMediaView(
-            candidate: .youtube(video, kind: .songVideo), videoID: video.id, start: start, loops: false, plan: SongClip.hearingPlan,
-            frame: NSRect(origin: .zero, size: size), playsWhenCovered: true, hearsSound: true
+            candidate: .youtube(video, kind: .songVideo), videoID: video.id, start: start, loops: false, plan: clockTest ? full : SongClip.hearingPlan,
+            frame: NSRect(origin: .zero, size: size), playsWhenCovered: true, hearsSound: !clockTest
         )
         var failure: String?
         media.onFailure = { (reason: WallpaperMediaFailure) in failure = reason.detail }
@@ -59,9 +57,92 @@ enum SongClipCheck {
         if let failure { throw SmokeFailure("\(about); the embedded player did not play it (\(failure))") }
         guard media.isReady else { throw SmokeFailure("\(about); the embedded player did not start within 25 s") }
 
+        // Reproduce a cached map at desktop resolution. A few in-sync
+        // samples immediately after a seek cannot establish smooth playback.
+        if clockTest {
+            await media.primeClock { (start + Date().timeIntervalSince(started), 1) }
+            let before = media.corrections
+            let visible = Date()
+            var errors: [Double] = []
+            var missing = 0
+            while Date().timeIntervalSince(visible) < 32 {
+                if let time = await sample(media), media.sampledRate != nil {
+                    let now = Date()
+                    let target = start + now.timeIntervalSince(started)
+                    media.follow(time: time, target: target, duration: media.duration, rate: 1, now: now)
+                    if now.timeIntervalSince(visible) >= 2 { errors.append(abs(time - target)) }
+                } else { missing += 1 }
+                try await Task.sleep(for: .seconds(VideoSync.clockInterval))
+            }
+            let note = String(format: "clock: %d visible corrections, %d missing, %d samples, peak %.0f ms after warmup",
+                              media.corrections - before, missing, errors.count, (errors.max() ?? 99) * 1000)
+            guard errors.count >= 100, media.corrections == before, (errors.max() ?? 99) < 0.1 else { throw SmokeFailure(note) }
+            return note
+        }
+
         let range = SongClip.possibleOffsets(songDuration: song.duration, videoDuration: video.duration)
         let allowed = range ?? (-4...60)
 
+        // An explicit song ID exercises the production two-buffer matcher
+        // against a second muted player without needing an open browser tab.
+        if let id = ProcessInfo.processInfo.environment["AHENK_SONG_VIDEO_ID"] {
+            guard BrowserSite.youtubeVideoID(id) == id, id != video.id else { throw SmokeFailure("Invalid song ID") }
+            let audio = YouTubeVideo(id: id, title: song.title, channel: song.artist, duration: song.duration, isArtTrack: true)
+            let source = YouTubeMediaView(
+                candidate: .youtube(audio, kind: .songVideo), videoID: id, start: start, loops: false, plan: SongClip.hearingPlan,
+                frame: media.bounds, playsWhenCovered: true, hearsSound: true
+            )
+            media.addSubview(source)
+            defer { source.tearDown(); source.removeFromSuperview() }
+            source.setPlaying(true)
+            while !source.isReady, !source.hasFailed, Date().timeIntervalSince(started) < 40 {
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            guard source.isReady else { throw SmokeFailure("Song embed unavailable") }
+            let began = Date()
+            let snapshot = NowPlayingSnapshot(
+                track: Track(id: id, source: .youtubeMusic, title: song.title, artist: song.artist, duration: song.duration),
+                elapsedTime: start, playbackRate: 1, timestamp: began
+            )
+            let result = await SongClipTiming.correlate(
+                fetch: { _, from, seconds in await source.sound(from: from, seconds: seconds) },
+                snapshot: snapshot, songAt: start, songDuration: song.duration, videoDuration: video.duration,
+                allowed: allowed, player: { media }, onLikely: { _ in }
+            )
+            guard let match = result.match, match.isConfident else { throw SmokeFailure("No confident audio match: \(about)") }
+            let matched = Date()
+            let map = SongClipMap(audio: match, songDuration: song.duration, videoDuration: video.duration)
+            guard let anchor = await sample(source) else { throw SmokeFailure("No song clock") }
+            let sampled = Date()
+            await media.primeClock { (map.videoPosition(song: anchor + Date().timeIntervalSince(sampled)), 1) }
+            let ready = Date()
+            let before = media.corrections
+            var stable = 0
+            while Date().timeIntervalSince(matched) < 6 {
+                async let position = sample(source)
+                async let picture = sample(media)
+                if let songTime = await position, let time = await picture, media.sampledRate != nil {
+                    let target = map.videoPosition(song: songTime)
+                    media.follow(time: time, target: target, duration: media.duration, rate: 1, now: Date())
+                    stable = abs(time - target) <= VideoSync.frameTolerance ? stable + 1 : 0
+                    if stable >= 3 {
+                        return about + String(
+                            format: "; offset %+.3f s, match %.0f ms from ready, primed in %.0f ms, drift %+.0f ms, %d visible corrections",
+                            match.offset, matched.timeIntervalSince(began) * 1000, ready.timeIntervalSince(matched) * 1000,
+                            (time - target) * 1000, media.corrections - before
+                        )
+                    }
+                }
+                try await Task.sleep(for: .seconds(VideoSync.clockInterval))
+            }
+            throw SmokeFailure("Video did not settle after audio match at \(match.offset)")
+        }
+
+        let query = LyricsQuery(title: song.title, artist: song.artist, duration: song.duration > 0 ? song.duration : nil)
+        let lookup = await LyricsChain.standard(http: fetcher).fetch(query)
+        guard case .synced(let lyrics) = lookup.response.result, lyrics.lines.count >= LyricShiftEstimator.minimumLines else {
+            throw SmokeFailure("\(about); no timed lyrics for the song")
+        }
         // Check both caption alignment (straight from the embed) and muted PCM
         // capture so live verification exercises the whole clip stack.
         let captionWords = await media.captions() ?? []
@@ -129,6 +210,7 @@ enum SongClipCheck {
             }
         }
 
+        pcmNote += try await checkClock(media)
         if let captionMatch, captionMatch.isConfident {
             let offset = abs(captionMatch.offset) < SongClip.smallestOffset ? 0 : captionMatch.offset
             return "\(about); \(lyrics.lines.count) timed lines from \(lookup.response.source); "
@@ -136,6 +218,9 @@ enum SongClipCheck {
                 + "(\(captionMatch.lines) lines and \(captionMatch.words) words agree, \(String(format: "%.1f", captionMatch.score)) against \(String(format: "%.1f", captionMatch.rivalScore)), "
                 + "sung end \(String(format: "%.1f", captionMatch.sungEnd)) s) in \(String(format: "%.1f", Date().timeIntervalSince(started))) s; \(pcmNote)"
         }
+
+        let tools = WhisperLocator.system.locate(executableOverride: settings.lyrics.whisperExecutablePath, modelOverride: settings.lyrics.whisperModelPath)
+        guard let executable = tools.executable, let model = tools.model else { throw SmokeFailure("\(about); whisper or its model is not on this Mac") }
 
         var likely: (seconds: Double, after: Double)?
         let outcome = await SongClipOffsetFinder.hear({ media }, length: video.duration, lines: lyrics.lines, runner: WhisperRunner(executable: executable, model: model), log: log, within: range) { shift in
@@ -151,5 +236,44 @@ enum SongClipCheck {
         case .cannotTell(let reason):
             throw SmokeFailure("\(about); \(reason); \(pcmNote)")
         }
+    }
+
+    private static func sample(_ media: YouTubeMediaView) async -> TimeInterval? {
+        await withCheckedContinuation { continuation in
+            media.position { time, _ in continuation.resume(returning: time) }
+        }
+    }
+
+    /// Test the live muted decoder against a synthetic 1x reference,
+    /// independently of uncertainties in the song's words or audio.
+    private static func checkClock(_ media: YouTubeMediaView) async throws -> String {
+        defer { media.track(rate: 1) }
+        var notes: [String] = []
+        for drift in [0.12, -0.35, 0.075] {
+            guard let start = await sample(media), media.sampledRate != nil else {
+                throw SmokeFailure("No direct video clock")
+            }
+            let began = Date()
+            let reference = start - drift
+            var time = start
+            var stable = 0
+            media.resetSync()
+            while Date().timeIntervalSince(began) < 4 {
+                let now = Date()
+                media.follow(time: time, target: reference + now.timeIntervalSince(began), duration: media.duration, rate: 1, now: now)
+                try await Task.sleep(for: .seconds(VideoSync.clockInterval))
+                guard let next = await sample(media), media.sampledRate != nil else { stable = 0; continue }
+                time = next
+                let elapsed = Date().timeIntervalSince(began)
+                let error = time - (reference + elapsed)
+                stable = abs(error) <= VideoSync.frameTolerance ? stable + 1 : 0
+                if stable >= 3 {
+                    notes.append(String(format: "%+.0f to %+.0f ms in %.0f ms", drift * 1000, error * 1000, elapsed * 1000))
+                    break
+                }
+            }
+            guard stable >= 3 else { throw SmokeFailure("Live clock did not settle for drift \(drift) s") }
+        }
+        return "; synthetic drift on live video: " + notes.joined(separator: ", ")
     }
 }

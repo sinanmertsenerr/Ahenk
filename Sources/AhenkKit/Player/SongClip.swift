@@ -9,13 +9,9 @@ import Foundation
 /// intro) or with a scene in between. Where the song falls in it is its
 /// map (`SongClipMap`), found the fastest way there is and kept
 /// (`SongClipMaps`):
-/// 1. YouTube Music's own pairing of the song and its video, asked of a
-///    signed-in tab through the browser extension: exact, in about a second.
-/// 2. Heard: the clip's words are read from the sound its player holds and
-///    looked up in the song's timed lyrics (`LyricShiftEstimator`); half a
-///    minute, once.
-/// Until the map is known a clip about as long as the song runs from the
-/// song's own position (most are the same recording).
+/// YouTube Music can provide a segment map. While that loads, the
+/// player can compare buffered sound or match words to timed lyrics.
+/// Until a map is available, the clip follows the song's own clock.
 public enum SongClip {
     /// A clip is looked for: music that plays as sound, with a title and an
     /// artist to ask by. A music video in the browser is its own picture
@@ -43,17 +39,12 @@ public enum SongClip {
         return Found(video: entry.video, isAsLongAsTheSong: fits)
     }
 
-    /// Where the song most likely falls in a clip, from their lengths
-    /// alone, for the first moments (the clip starts there at once and is
-    /// put right when its map is known): a clip about as long as the song
-    /// is the same recording from the same start; what a longer one has
-    /// more is nearly always an intro before the song, so the song starts
-    /// that much later in it. `nil` when a length is not known.
+    /// Length alone cannot distinguish an intro from credits or a scene.
+    /// Keep the song clock until we have evidence, so the initial audio
+    /// buffer also covers the start of the recording.
     public static func guess(songDuration: TimeInterval, videoDuration: TimeInterval?) -> SongClipMap? {
         guard songDuration > 0, let videoDuration, videoDuration > 0 else { return nil }
-        let more = videoDuration - songDuration
-        let fits = VideoSync.mode(isSongVideo: true, syncEnabled: true, songDuration: songDuration, videoDuration: videoDuration) == .followsSong
-        return SongClipMap(offset: fits || more < 0 ? 0 : more)
+        return SongClipMap(offset: 0)
     }
 
     /// The offsets that are possible at all: the song lies inside its clip
@@ -65,6 +56,12 @@ public enum SongClip {
         return -4...(max(0, videoDuration - songDuration) + 4)
     }
 
+    /// The same title can identify different masters, even at the same length.
+    public static func recordingID(_ track: Track) -> String? {
+        guard track.source == .youtubeMusic || track.source == .youtube else { return nil }
+        return BrowserSite.youtubeVideoID(track.id)
+    }
+
     /// How much of the two can be the same recording at all, when both
     /// lengths are known: neither much longer than the other (a 199 s song
     /// is no 5 min remix), and no longer than either of them.
@@ -72,7 +69,9 @@ public enum SongClip {
         guard songDuration > 0, let videoDuration, videoDuration > 0 else { return nil }
         let slack = max(15, 0.25 * min(songDuration, videoDuration))
         let high = min(min(songDuration, videoDuration), songDuration + slack)
-        return max(0.5 * songDuration, songDuration - slack)...high
+        let low = max(0.5 * songDuration, songDuration - slack)
+        guard low <= high else { return nil }
+        return low...high
     }
 
     /// An offset this small is the song's own start: the words are heard
@@ -142,6 +141,14 @@ public struct SongClipMap: Codable, Equatable, Sendable {
         self.init(segments: clip.segments.map { Segment(video: $0.video, song: $0.song, duration: $0.duration) })
     }
 
+    /// Audio correlation measures fractions of a second. The noise floor
+    /// for recognized words must never erase those offsets.
+    public init(audio match: AudioClipMatch, songDuration: TimeInterval, videoDuration: TimeInterval?) {
+        let songLeft = songDuration > 0 ? songDuration + min(0, match.offset) : nil
+        let videoLeft = videoDuration.flatMap { $0 > 0 ? $0 - max(0, match.offset) : nil }
+        self.init(offset: match.offset, sharedSeconds: [songLeft, videoLeft].compactMap { $0 }.min())
+    }
+
     /// Where the clip is when the song is at `song`: inside a shared
     /// stretch, the same moment of it; before the first one, as far before
     /// it in the clip (never before the clip's start); between two or
@@ -197,7 +204,9 @@ public struct SongClipMaps: Sendable {
     }
 
     static func key(videoID: String, track: Track) -> String {
-        "clip-map:v1:\(videoID)|\(TrackMatching.normalized(track.artist))|\(TrackMatching.coreTitle(track.title))|\(Int(track.duration.rounded()))"
+        // Earlier entries could be based on a lyric timestamp alone.
+        let recording = SongClip.recordingID(track) ?? ""
+        return "clip-map:v3:\(recording)|\(videoID)|\(TrackMatching.normalized(track.artist))|\(TrackMatching.coreTitle(track.title))|\(Int(track.duration.rounded()))"
     }
 
     public func known(videoID: String, track: Track) -> Known? {

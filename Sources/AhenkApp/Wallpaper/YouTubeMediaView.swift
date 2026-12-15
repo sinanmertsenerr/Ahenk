@@ -37,6 +37,10 @@ final class YouTubeMediaView: WallpaperMediaView {
     private var webView: WKWebView?
     private var messages: MessageProxy?
     private var wantsPlaying = false
+    private var videoFrame: WKFrameInfo?
+    private(set) var sampledRate: Double?
+    private(set) var corrections = 0
+    private var tracking = VideoSync.Tracking()
     private var lastDuration: TimeInterval?
     private var settle: DispatchWorkItem?
     private var timeout: DispatchWorkItem?
@@ -75,15 +79,34 @@ final class YouTubeMediaView: WallpaperMediaView {
           var measured = false;
           document.addEventListener('playing', function (event) {
             var media = event.target;
-            if (measured || !media || media.tagName !== 'VIDEO') return;
+            if (!media || media.tagName !== 'VIDEO') return;
+            if (media !== window.ahenkVideo) {
+              window.ahenkVideo = media;
+              try {
+                window.webkit.messageHandlers.\(YouTubeEmbed.messageHandler).postMessage({ type: 'videoClock' });
+              } catch (e) {}
+            }
+            if (measured) return;
             measured = true;
+            // Playback quality counts decoded batches. Count frames
+            // actually submitted to the compositor during this short probe.
+            var frames = 0, gap = 0, last = 0, began = performance.now();
+            if (media.requestVideoFrameCallback) {
+              var probe = function (now) {
+                if (last) gap = Math.max(gap, now - last);
+                last = now;
+                frames++;
+                if (now - began < 8000) media.requestVideoFrameCallback(probe);
+              };
+              media.requestVideoFrameCallback(probe);
+            }
             var first = media.getVideoPlaybackQuality ? media.getVideoPlaybackQuality().totalVideoFrames : 0;
             setTimeout(function () {
               var q = media.getVideoPlaybackQuality ? media.getVideoPlaybackQuality() : null;
               try {
                 window.webkit.messageHandlers.\(YouTubeEmbed.messageHandler).postMessage({
                   type: 'stats', width: media.videoWidth, height: media.videoHeight,
-                  fps: q ? (q.totalVideoFrames - first) / 8 : 0, dropped: q ? q.droppedVideoFrames : 0,
+                  fps: (frames || (q ? q.totalVideoFrames - first : 0)) * 1000 / (performance.now() - began), gap: gap, dropped: q ? q.droppedVideoFrames : 0,
                   box: Math.round(media.clientWidth) + 'x' + Math.round(media.clientHeight) + '@' + window.devicePixelRatio,
                   nerd: (function () {
                     try {
@@ -413,9 +436,16 @@ final class YouTubeMediaView: WallpaperMediaView {
 
     // MARK: Control
 
+    override func resetSync() {
+        super.resetSync()
+        tracking = VideoSync.Tracking()
+    }
+
     override func setPlaying(_ playing: Bool) {
         guard playing != wantsPlaying else { return }
         wantsPlaying = playing
+        resetSync()
+        if !playing { track(rate: 1) }
         run(playing ? "window.ahenk && window.ahenk.play()" : "window.ahenk && window.ahenk.pause()")
         // Measurement: the video stays on screen, stopped on one frame.
         if playing, Experiment.has("videoPaused") {
@@ -439,6 +469,7 @@ final class YouTubeMediaView: WallpaperMediaView {
     override func setLoops(_ loops: Bool) {
         guard loops != self.loops else { return }
         self.loops = loops
+        if loops { track(rate: 1) }
         run("window.ahenk && window.ahenk.setLoops(\(loops ? "true" : "false"))")
     }
 
@@ -453,6 +484,39 @@ final class YouTubeMediaView: WallpaperMediaView {
             answer(nil, lastDuration)
             return
         }
+        // Read the actual element in its own WebKit frame. The parent
+        // iframe API may still be reporting a previous time after a seek.
+        if let videoFrame {
+            let read = """
+            (() => {
+              const v = window.ahenkVideo;
+              if (!v || !v.isConnected) return null;
+              return { time: v.seeking || v.readyState < 2 ? null : v.currentTime, at: Date.now(), paused: v.paused,
+                       duration: v.duration, rate: v.playbackRate };
+            })()
+            """
+            webView.evaluateJavaScript(read, in: videoFrame, in: .page) { [weak self] result in
+                guard let self else { answer(nil, nil); return }
+                guard case .success(let value) = result, let status = value as? [String: Any] else {
+                    if self.videoFrame === videoFrame { self.videoFrame = nil }
+                    self.sampledRate = nil
+                    answer(nil, self.lastDuration)
+                    return
+                }
+                self.sampledRate = status["rate"] as? Double
+                // Compare clocks at the same instant even when the main
+                // thread was busy between WebKit's sample and its reply.
+                var time = status["time"] as? Double
+                if let stamp = status["at"] as? Double, let rate = self.sampledRate,
+                   let value = time, status["paused"] as? Bool == false {
+                    let age = Date().timeIntervalSince1970 - stamp / 1000
+                    time = age < 0.15 ? value + max(0, age) * rate : nil
+                }
+                answer(time, status["duration"] as? Double ?? self.lastDuration)
+            }
+            return
+        }
+        sampledRate = nil
         webView.evaluateJavaScript("window.ahenk ? window.ahenk.status() : null") { [weak self] result, _ in
             MainActor.assumeIsolated {
                 let status = result as? [String: Any]
@@ -469,6 +533,54 @@ final class YouTubeMediaView: WallpaperMediaView {
                 answer(time.flatMap { $0.isFinite ? $0 : nil }, duration)
             }
         }
+    }
+
+    /// Align the first decoded frames while the previous picture is
+    /// still on screen. A slow network or missing audio never blocks
+    /// presentation indefinitely. Nil means the map is still pending.
+    func primeClock(_ target: () -> (position: Double, rate: Double)?) async {
+        let began = ContinuousClock.now
+        var aligned = 0
+        while isLoaded, wantsPlaying, !loops, !Task.isCancelled, began.duration(to: .now) < .milliseconds(1050) {
+            if target() == nil {
+                if began.duration(to: .now) >= .milliseconds(700) { return }
+                try? await Task.sleep(for: .milliseconds(25))
+                continue
+            }
+            let time: Double? = await withCheckedContinuation { continuation in
+                position { value, _ in continuation.resume(returning: value) }
+            }
+            guard isLoaded, wantsPlaying, !loops, !Task.isCancelled, let current = target() else { return }
+            if let time, sampledRate != nil {
+                follow(time: time, target: current.position, duration: lastDuration, rate: current.rate, now: Date())
+                aligned = abs(time - current.position) <= VideoSync.frameTolerance ? aligned + 1 : 0
+                if aligned >= 2 { return }
+            } else {
+                aligned = 0
+            }
+            try? await Task.sleep(for: .milliseconds(40))
+        }
+    }
+
+    /// Keep the muted audio track enabled as WebKit's playback clock.
+    /// Disabling it stalls some clips at each new media segment.
+    /// The clock is sampled from the decoder, not the parent player API.
+    /// Allow seeked frames to land before correcting again.
+    func follow(time: TimeInterval, target: TimeInterval, duration: TimeInterval?, rate: Double, now: Date) {
+        track(rate: rate)
+        if let position = tracking.correction(time: time, target: target, duration: duration, rate: rate, now: now) {
+            corrections += 1
+            Self.log.info("Video clock correction #\(corrections), drift \(Int((time - target) * 1000)) ms")
+            seek(to: position)
+        }
+    }
+
+    /// Only the muted wallpaper changes speed, never the song tab.
+    func track(rate: Double) {
+        guard let videoFrame, let sampledRate, rate.isFinite, rate > 0, abs(rate - sampledRate) > 0.005 else { return }
+        let script = "if (window.ahenkVideo) window.ahenkVideo.playbackRate = \(rate)"
+        webView?.evaluateJavaScript(script, in: videoFrame, in: .page, completionHandler: nil)
+        self.sampledRate = rate
     }
 
     var duration: TimeInterval? { lastDuration }
@@ -490,6 +602,7 @@ final class YouTubeMediaView: WallpaperMediaView {
             webView.stopLoading()
             webView.removeFromSuperview()
         }
+        videoFrame = nil
         webView = nil
         messages = nil
     }
@@ -500,7 +613,13 @@ final class YouTubeMediaView: WallpaperMediaView {
 
     // MARK: The page's messages
 
-    fileprivate func received(_ body: Any) {
+    fileprivate func received(_ body: Any, from frame: WKFrameInfo) {
+        if let message = body as? [String: Any], message["type"] as? String == "videoClock" {
+            if !frame.isMainFrame, ["www.youtube-nocookie.com", "www.youtube.com"].contains(frame.securityOrigin.host) {
+                videoFrame = frame
+            }
+            return
+        }
         if let message = body as? [String: Any], message["type"] as? String == "media" {
             let muted = message["muted"] as? Bool ?? false
             let volume = (message["volume"] as? NSNumber)?.doubleValue ?? 1
@@ -521,7 +640,7 @@ final class YouTubeMediaView: WallpaperMediaView {
             return
         }
         if let message = body as? [String: Any], message["type"] as? String == "stats" {
-            Self.log.info("Wallpaper video: \(message["width"] ?? 0)x\(message["height"] ?? 0), \(message["fps"] ?? 0) frames a second, \(message["dropped"] ?? 0) dropped, shown at \(message["box"] ?? "?"); \(message["nerd"] ?? "")")
+            Self.log.info("Wallpaper video: \(message["width"] ?? 0)x\(message["height"] ?? 0), \(message["fps"] ?? 0) frames a second, longest gap \(message["gap"] ?? 0) ms, \(message["dropped"] ?? 0) dropped, shown at \(message["box"] ?? "?"); \(message["nerd"] ?? "")")
             return
         }
         guard let event = YouTubeEmbed.event(from: body) else { return }
@@ -536,7 +655,9 @@ final class YouTubeMediaView: WallpaperMediaView {
                 timeout?.cancel()
                 let settle = DispatchWorkItem { [weak self] in self?.markReady() }
                 self.settle = settle
-                DispatchQueue.main.asyncAfter(deadline: .now() + Self.settleDelay, execute: settle)
+                // A following clip aligns while still off stage. Its
+                // buffer is available as soon as the first frame plays.
+                DispatchQueue.main.asyncAfter(deadline: .now() + (loops ? Self.settleDelay : 0), execute: settle)
             }
             if state == .playing, !wantsPlaying {
                 run("window.ahenk && window.ahenk.pause()")
@@ -571,7 +692,7 @@ private final class MessageProxy: NSObject, WKScriptMessageHandler, WKNavigation
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         let body = message.body
-        MainActor.assumeIsolated { owner?.received(body) }
+        MainActor.assumeIsolated { owner?.received(body, from: message.frameInfo) }
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {

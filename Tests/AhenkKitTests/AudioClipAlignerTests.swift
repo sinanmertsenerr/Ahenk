@@ -134,6 +134,33 @@ struct AudioClipAlignerTests {
         return clip
     }
 
+    @Test("Three waveform windows recover a delay between spectral frames")
+    func waveformPrecision() throws {
+        let song = makeMusic(seconds: 12, seed: 723)
+        let offset = 0.137375
+        let clip = makeClip(from: song, offset: offset, clipDuration: 16, distortClip: false)
+        let match = try #require(AudioClipAligner.align(
+            songSamples: song, songStart: 0, clipSamples: clip, clipStart: 0,
+            sampleRate: Self.sampleRate, allowedOffsets: -4...10
+        ))
+        #expect(match.isConfident)
+        #expect(abs(match.offset - offset) < 1 / Self.sampleRate)
+    }
+
+    @Test("Sub-second leads and lags survive audio matching and video mapping", arguments: [-0.352, 0.288, 2.928])
+    func preciseMapping(offset: Double) throws {
+        let song = makeMusic(seconds: 12, seed: 101)
+        let clip = makeClip(from: song, offset: offset, clipDuration: 16)
+        let match = try #require(AudioClipAligner.align(
+            songSamples: song, songStart: 0, clipSamples: clip, clipStart: 0,
+            sampleRate: Self.sampleRate, allowedOffsets: -4...29
+        ))
+        try #require(match.isConfident)
+        let map = SongClipMap(audio: match, songDuration: 199, videoDuration: 224)
+        #expect(abs(map.videoPosition(song: 20) - (20 + offset)) < 0.025)
+        #expect(map.sharedEndSong == 199)
+    }
+
     @Test("Recovers +3.3 s intro offset within 25 ms under gain, EQ tilt, and noise")
     func introThreePointThreeSeconds() throws {
         let song = makeMusic(seconds: 18, seed: 101)

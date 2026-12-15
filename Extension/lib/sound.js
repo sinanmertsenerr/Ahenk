@@ -203,6 +203,12 @@
       // The stream told where it begins; the buffer must have grown after it.
       if (to < held.start) return;
       held.until = to;
+    } else if (from > held.until + GAP && !held.full && pieces > held.counted
+      && before.some(([start, end]) => start <= held.until && end >= from - 0.001)) {
+      // WebKit can publish the previous append's final buffered range
+      // after updateend. A continuous range already bridging the apparent
+      // gap means no seek occurred. Keep the original timestamp and bytes.
+      held.until = Math.max(held.until, to);
     } else if (from > held.until + GAP || from < held.start - GAP) {
       // The pieces not counted yet hold the new stretch. It begins with a
       // whole piece of sound that starts where the buffer grew (what came

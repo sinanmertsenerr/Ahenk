@@ -79,6 +79,18 @@ test('a song played from its start is held from 0 as far as the buffer goes', ()
   assert.notEqual(S.stream(held).at(-1), 0);
 });
 
+test('delayed WebKit range growth does not discard continuous audio', () => {
+  const held = S.capture('audio/webm');
+  const first = joined(webmHeader(), cluster(10001));
+  let count = S.append(held, first, 0);
+  S.settle(held, [], [[10.001, 34.6145]], count, 0);
+  const tail = bytes([9, 8, 7]);
+  count = S.append(held, tail, 0);
+  S.settle(held, [[10.001, 35.8745]], [[10.001, 36.0945]], count, 0);
+  assert.deepEqual([held.start, held.until, held.run, held.lost], [10.001, 36.0945, 1, false]);
+  assert.deepEqual(S.stream(held), joined(first, tail));
+});
+
 test('a seek begins a new stretch with its first whole piece', () => {
   const held = S.capture('audio/webm');
   const header = webmHeader();

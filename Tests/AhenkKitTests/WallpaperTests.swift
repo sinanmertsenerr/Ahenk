@@ -315,6 +315,68 @@ struct MotionArtworkTests {
 
 @Suite("Wallpaper: following the song")
 struct VideoSyncTests {
+    @Test("The decoder follows sustained drift, ignores jitter and limits repeated seeks")
+    func tracking() {
+        var clock = VideoSync.Tracking()
+        let now = Date()
+        func correction(_ error: Double, at elapsed: Double) -> Double? {
+            clock.correction(time: 20 + error, target: 20, duration: 199, rate: 1, now: now.addingTimeInterval(elapsed))
+        }
+        #expect(correction(0.03, at: 0) == nil)
+        #expect(correction(0.075, at: 0.25) == nil)
+        #expect(correction(-0.07, at: 0.5) == nil)
+        #expect(correction(-0.07, at: 0.51) == nil)
+        #expect(correction(-0.07, at: 0.75) == nil)
+        #expect(correction(-0.07, at: 1) == 20.42)
+        #expect(correction(-0.35, at: 1.25) == nil)
+        #expect(correction(0.12, at: 1.5) == nil)
+        #expect(correction(0.12, at: 1.75) == nil)
+        #expect(correction(0.12, at: 2.0) == 20.42)
+        #expect(correction(0.12, at: 2.5) == nil)
+        #expect(correction(0.01, at: 2.75) == nil)
+        #expect(correction(-8.2, at: 3) == 20.42)
+    }
+
+    @Test("A frame of drift after startup does not trigger a visible seek")
+    func frameJitter() {
+        var clock = VideoSync.Tracking()
+        let now = Date()
+        for tick in 0...40 {
+            let elapsed = Double(tick) / 4
+            let correction = clock.correction(
+                time: 20 + elapsed - 0.042, target: 20 + elapsed, duration: 199,
+                rate: 1, now: now.addingTimeInterval(elapsed)
+            )
+            #expect(correction == nil)
+        }
+    }
+
+    @Test("Decoder latency follows a settled seek without changing the song offset")
+    func decoderDelay() throws {
+        let now = Date()
+        var clock = VideoSync.Tracking()
+        func seek(_ time: Double, _ target: Double, _ age: Double) -> Double? {
+            clock.correction(time: time, target: target, duration: 199, rate: 1, now: now.addingTimeInterval(age))
+        }
+        #expect(seek(8, 10, 0) == 10.42)
+        #expect(seek(10.42, 10.25, 0.25) == nil)
+        // The first seek landed 120 ms ahead. Allow 300 ms next time.
+        #expect(seek(10.87, 10.75, 0.75) == nil)
+        let next = try #require(seek(11.12, 11, 1))
+        #expect(abs(next - 11.30) < 0.001)
+        #expect(seek(11.75, 11.75, 1.75) == nil)
+        #expect(seek(12, 198.8, 2) == 198.9)
+    }
+
+    @Test("An immediate map refresh cannot masquerade as a stalled song")
+    func stalledClock() {
+        var motion = VideoSync.Motion()
+        let now = Date()
+        let samples = [(4.0, 0.0), (4, 0.01), (4.1, 0.25), (4.1, 0.75), (4.35, 1)]
+        let results = samples.map { motion.stalled(at: $0.0, now: now.addingTimeInterval($0.1)) }
+        #expect(results == [false, false, false, true, false])
+    }
+
     @Test("Only the song's own video of about the same length follows the song")
     func modes() {
         #expect(VideoSync.mode(isSongVideo: true, syncEnabled: true, songDuration: 223, videoDuration: 230) == .followsSong)

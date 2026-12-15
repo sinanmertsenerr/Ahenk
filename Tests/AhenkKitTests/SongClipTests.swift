@@ -78,7 +78,7 @@ struct SongClipTests {
 
     @Test("Past the last shared stretch the clip holds its last frame instead of playing its outro")
     func holdsTheEnd() {
-        // “Daha İyi”: a 199 s song in a 223 s clip 4 s in; shared for 195 s.
+        // A 199 s song in a longer clip, shared for 195 s.
         let song = SongClipMap(offset: 4, sharedSeconds: 195)
         #expect(song.sharedEndSong == 195)
         #expect(song.videoPosition(song: 10) == 14)
@@ -132,6 +132,19 @@ struct SongClipTests {
         #expect(VideoSync.correction(songPosition: wanted, videoPosition: wanted - 0.8, videoDuration: 231) == nil, "an unknown clip is left alone that close")
     }
 
+    @Test("A different recording cannot inherit a cached intro from a namesake")
+    func recordingCache() {
+        let maps = SongClipMaps(cache: CatalogCache(directory: nil))
+        let song = playing(.youtubeMusic).track
+        let intro = SongClipMap(offset: 2.96, sharedSeconds: song.duration)
+        maps.remember(.map(intro), videoID: "ahenkMock03", track: song)
+        var other = song
+        other.id = "https://music.youtube.com/watch?v=ahenkMock02"
+        #expect(maps.known(videoID: "ahenkMock03", track: other) == nil)
+        other.id = "https://youtu.be/ahenkMock01"
+        #expect(maps.known(videoID: "ahenkMock03", track: other) == .map(intro))
+    }
+
     @Test("A map once known is kept; one that could not be told is tried again after a few days")
     func kept() {
         final class Clock: @unchecked Sendable { var now = Date(timeIntervalSince1970: 1_800_000_000) }
@@ -159,9 +172,10 @@ struct SongClipTests {
     func guess() {
         // About as long as the song: the same recording from the same start.
         #expect(SongClip.guess(songDuration: 186, videoDuration: 188)?.offset == 0)
-        // What a longer clip has more is taken for an intro.
-        #expect(SongClip.guess(songDuration: 186, videoDuration: 231)?.offset == 45)
-        #expect(SongClip.guess(songDuration: 186, videoDuration: 231)?.videoPosition(song: 20) == 65)
+        // Extra time can be credits alone.
+        #expect(SongClip.guess(songDuration: 186, videoDuration: 231)?.offset == 0)
+        #expect(SongClip.guess(songDuration: 186, videoDuration: 231)?.videoPosition(song: 20) == 20)
+        #expect(SongClip.possibleLengths(songDuration: 199, videoDuration: 55) == nil)
         // A shorter clip starts with the song.
         #expect(SongClip.guess(songDuration: 186, videoDuration: 150)?.offset == 0)
         #expect(SongClip.guess(songDuration: 0, videoDuration: 231) == nil)

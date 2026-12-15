@@ -188,16 +188,15 @@ final class WallpaperController {
     @ObservationIgnored private let clipTiming: SongClipTiming?
     /// The song's place in each of its clips (by candidate), once known.
     @ObservationIgnored private var clipMaps: [String: SongClipMap] = [:]
+    @ObservationIgnored private var pairingTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var clipTasks: [String: Task<Void, Never>] = [:]
     /// Where the song most likely falls in a clip (`SongClip.guess`): the
     /// clip runs from there until its map is known.
     @ObservationIgnored private var clipGuesses: [String: SongClipMap] = [:]
-    /// Clips the site paired with no song: only hearing is left for them…
+    /// Clips awaiting a pairing or an audio measurement…
     @ObservationIgnored private var clipsToHear: Set<String> = []
     /// …and the ones that were heard (or are being heard) for this song.
     @ObservationIgnored private var clipsHeard: Set<String> = []
-    /// The lead jumps are aimed with, learned from where they land.
-    @ObservationIgnored private static var learnedLead = VideoSync.jumpLead
     @ObservationIgnored private let songOverride: (title: String, artist: String, duration: Double)?
     @ObservationIgnored private let forcedKind: WallpaperCandidate.Kind?
     @ObservationIgnored private let desktop = DesktopWatcher()
@@ -223,7 +222,7 @@ final class WallpaperController {
 
     // Music.
     @ObservationIgnored private var music: WallpaperMusic = .stopped(since: .distantPast)
-    @ObservationIgnored private var lastPosition: (elapsed: TimeInterval, at: Date)?
+    @ObservationIgnored private var lastPosition: (elapsed: TimeInterval, at: Date, rate: Double)?
 
     // Visibility.
     @ObservationIgnored private var screensAsleep = false
@@ -418,6 +417,7 @@ final class WallpaperController {
         let now = Date()
         let snapshot = nowPlaying.snapshot
         let follows = snapshot.map(WallpaperRequest.follows) ?? false
+        let wasPlaying = music == .playing
         // Music state, with the time of each change (the pause grace).
         if let snapshot, follows, snapshot.isPlaying {
             music = .playing
@@ -449,10 +449,15 @@ final class WallpaperController {
         if let snapshot {
             let position = snapshot.elapsed(at: now)
             if let last = lastPosition {
-                let expected = last.elapsed + (music == .playing ? now.timeIntervalSince(last.at) : 0)
-                if abs(expected - position) > 1.5 { needsSync = true }
+                let expected = last.elapsed + now.timeIntervalSince(last.at) * last.rate
+                if music == .playing && (!wasPlaying || abs(expected - position) > 1.5) {
+                    for screen in screens.values {
+                        if let front = screen.front { screen.media[front]?.resetSync() }
+                    }
+                    needsSync = true
+                }
             }
-            lastPosition = (position, now)
+            lastPosition = (position, now, snapshot.playbackRate)
         }
         refresh()
     }
@@ -505,6 +510,8 @@ final class WallpaperController {
         found = []
         failed = []
         pending = []
+        pairingTasks.values.forEach { $0.cancel() }
+        pairingTasks = [:]
         clipTasks.values.forEach { $0.cancel() }
         clipTasks = [:]
         clipMaps = [:]
@@ -688,7 +695,7 @@ final class WallpaperController {
         guard let clipTiming, let id = clipVideoID(candidate), clipMaps[candidate.id] == nil, clipTasks[candidate.id] == nil,
               !clipsToHear.contains(candidate.id), let track = nowPlaying.snapshot?.track
         else { return }
-        // At once: the likely place, from the two lengths.
+        // Do not count extra scenes as an intro.
         if let guess = SongClip.guess(songDuration: track.duration, videoDuration: candidate.duration) {
             clipGuesses[candidate.id] = guess
         }
@@ -705,16 +712,19 @@ final class WallpaperController {
         case nil:
             break
         }
+        // Load the site pairing in parallel with the player. A slow
+        // browser response must not block a ready audio comparison.
+        clipsToHear.insert(candidate.id)
         let asked = request
-        clipTasks[candidate.id] = Task { [weak self] in
+        pairingTasks[candidate.id] = Task { [weak self] in
             let map = await clipTiming.ask(track: track, videoID: id)
             guard let self, !Task.isCancelled, self.request == asked else { return }
-            self.clipTasks[candidate.id] = nil
+            self.pairingTasks[candidate.id] = nil
             if let map {
+                // The site can describe scene cuts that one audio window
+                // cannot. Prefer it even when the audio answer arrived first.
+                self.clipTasks.removeValue(forKey: candidate.id)?.cancel()
                 self.clipFound(map, for: candidate)
-            } else {
-                self.clipsToHear.insert(candidate.id)
-                self.hearClip(candidate)
             }
         }
     }
@@ -741,9 +751,9 @@ final class WallpaperController {
                 player: { [weak self] in self?.hearingPlayer(of: candidate) }
             ) { [weak self] likely in
                 // Likely, not yet sure: the clip runs from there meanwhile.
-                guard let self, self.request == asked, self.clipMaps[candidate.id] == nil, self.clipGuesses[candidate.id] != likely else { return }
+                guard let self, !Task.isCancelled, self.request == asked, self.clipMaps[candidate.id] == nil, self.clipGuesses[candidate.id] != likely else { return }
                 self.clipGuesses[candidate.id] = likely
-                self.screens.values.forEach { $0.media[candidate.id]?.lastJump = nil }
+                self.screens.values.forEach { $0.media[candidate.id]?.resetSync() }
                 self.needsSync = true
                 self.refresh()
             }
@@ -770,7 +780,7 @@ final class WallpaperController {
             guard let view = screen.media[candidate.id] else { continue }
             view.setLoops(syncMode(of: candidate) != .followsSong)
             // Moved at once, not after the last jump has settled.
-            view.lastJump = nil
+            view.resetSync()
         }
         needsSync = true
         refresh()
@@ -1069,13 +1079,11 @@ final class WallpaperController {
         let view: WallpaperMediaView
         switch candidate.media {
         case .youtube(let id):
-            let start = follows ? startPosition(lead: 1.5, duration: candidate.duration, in: candidate) : 0
+            let start = follows ? startPosition(lead: 0, duration: candidate.duration, in: candidate) : 0
             view = YouTubeMediaView(
                 candidate: candidate, videoID: id, start: start, loops: !follows, plan: power, frame: frame,
                 hearsSound: clipNeedsHearing(candidate)
             )
-            // Once it is on its display: heard, when the site did not pair it.
-            DispatchQueue.main.async { [weak self] in self?.hearClip(candidate) }
         case .stream(let url), .file(let url):
             let shared = players[candidate.id] ?? {
                 let made = SharedVideoPlayer(candidate: candidate, url: url, plan: power)
@@ -1106,7 +1114,28 @@ final class WallpaperController {
     }
 
     private func mediaReady(_ id: String, on screenID: String) {
-        guard let screen = screens[screenID], screen.media[id] != nil else { return }
+        guard let screen = screens[screenID], let view = screen.media[id] else { return }
+        if let youtube = view as? YouTubeMediaView {
+            // Start matching on the first playable frame, without polling
+            // for a player that was previously still loading.
+            hearClip(view.candidate)
+            if music == .playing, syncMode(of: view.candidate) == .followsSong {
+                Task { [weak self, weak screen] in
+                    await youtube.primeClock { [weak self] in
+                        guard let self, self.music == .playing, let snapshot = self.nowPlaying.snapshot,
+                              self.clipTasks[id] == nil else { return nil }
+                        return (self.wantedPosition(in: youtube.candidate, song: snapshot.elapsed(at: Date())), snapshot.playbackRate)
+                    }
+                    guard let screen, screen.media[id] === youtube else { return }
+                    self?.showReadyMedia(id, on: screen)
+                }
+                return
+            }
+        }
+        showReadyMedia(id, on: screen)
+    }
+
+    private func showReadyMedia(_ id: String, on screen: WallpaperScreen) {
         screen.ready.insert(id)
         if syncMode(of: candidate(id)) == .followsSong { needsSync = true }
         refresh()
@@ -1147,24 +1176,27 @@ final class WallpaperController {
     }
 
     /// While a following video shows and the song plays, compare the two
-    /// every few seconds (and at once after a seek or a resume). The video
-    /// always plays at its own speed: only a real gap moves it.
+    /// more frequently for the direct YouTube media clock.
     private func updateSync() {
-        let following = screens.values.contains { screen in
-            guard let front = screen.front else { return false }
-            return syncMode(of: candidate(front)) == .followsSong
+        let followers = screens.values.compactMap { screen -> WallpaperMediaView? in
+            guard isVisible(screen), let front = screen.front, front == wanted?.id, let view = screen.media[front],
+                  syncMode(of: view.candidate) == .followsSong else { return nil }
+            return view
         }
-        let active = following && music == .playing
+        let active = !followers.isEmpty && music == .playing
+        let interval = followers.contains { $0 is YouTubeMediaView } ? VideoSync.clockInterval : VideoSync.checkInterval
+        if !active || syncTimer?.timeInterval != interval {
+            syncTimer?.invalidate()
+            syncTimer = nil
+        }
         if active, syncTimer == nil {
-            let timer = Timer(timeInterval: VideoSync.checkInterval, repeats: true) { [weak self] _ in
+            let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated { self?.syncFollowingVideos() }
             }
-            timer.tolerance = 0.3
+            timer.tolerance = interval * 0.1
             RunLoop.main.add(timer, forMode: .common)
             syncTimer = timer
-        } else if !active, let timer = syncTimer {
-            timer.invalidate()
-            syncTimer = nil
+            needsSync = true
         }
         if active, needsSync {
             needsSync = false
@@ -1173,65 +1205,72 @@ final class WallpaperController {
     }
 
     private func syncFollowingVideos() {
-        guard let snapshot = nowPlaying.snapshot else { return }
+        guard music == .playing else { return }
         for screen in screens.values {
-            // A paused video (nobody sees it) is left alone.
-            guard isVisible(screen) else { continue }
-            guard let front = screen.front, let view = screen.media[front], syncMode(of: view.candidate) == .followsSong else { continue }
-            let duration = view.candidate.duration
-            view.position { time, length in
-                guard let time else { return }
+            guard isVisible(screen), let front = screen.front, front == wanted?.id, let view = screen.media[front],
+                  syncMode(of: view.candidate) == .followsSong else { continue }
+            view.syncGeneration &+= 1
+            let generation = view.syncGeneration
+            view.position { [weak self, weak view, weak screen] time, length in
+                guard let self, let view, let screen, let time, time.isFinite,
+                      view.syncGeneration == generation, screen.front == front, self.wanted?.id == front, screen.media[front] === view,
+                      self.isVisible(screen), self.music == .playing, self.syncMode(of: view.candidate) == .followsSong,
+                      let snapshot = self.nowPlaying.snapshot else { return }
                 let now = Date()
-                let isMapped = self.clipMaps[view.candidate.id] != nil
-                let wanted = self.wantedPosition(in: view.candidate, song: snapshot.elapsed(at: now))
-                // A song that says it plays and stands still (it loads, or
-                // its site waits for something): the video waits with it,
-                // instead of being sent back every few seconds.
-                // Past the last stretch the song and the clip share, the
-                // clip's own outro is not the song: its last frame is held.
-                let ended = (self.clipMaps[view.candidate.id] ?? self.clipGuesses[view.candidate.id])?.sharedEndSong
-                    .map { snapshot.elapsed(at: now) >= $0 } ?? false
-                if ended {
+                let song = snapshot.elapsed(at: now)
+                let map = self.clipMaps[front] ?? self.clipGuesses[front]
+                let wanted = map?.videoPosition(song: song) ?? song
+                let youtube = view as? YouTubeMediaView
+                let precise = youtube?.sampledRate != nil
+                let error = time - wanted
+                let ended = map?.sharedEndSong.map { song >= $0 } ?? false
+                let stalled = view.motion.stalled(at: wanted, now: now)
+                if ended || stalled {
                     if !view.isHeld {
                         view.isHeld = true
                         view.awaitsLanding = false
+                        youtube?.track(rate: 1)
                         view.hold(true)
-                        if abs(time - wanted) > VideoSync.mappedTolerance { view.seek(to: wanted) }
-                        Self.log.info("The song ends where its clip does at \(String(format: "%.1f", wanted)) s: its video holds there")
-                    }
-                    return
-                }
-                let stands = view.lastWanted.map { abs(wanted - $0) < VideoSync.standstill } ?? false
-                view.lastWanted = wanted
-                if stands {
-                    if !view.isHeld {
-                        view.isHeld = true
-                        view.awaitsLanding = false
-                        view.hold(true)
-                        if abs(time - wanted) > VideoSync.mappedTolerance { view.seek(to: wanted) }
-                        Self.log.info("The song stands still at \(String(format: "%.1f", wanted)) s: its video waits")
+                        if abs(error) > (precise ? VideoSync.frameTolerance : VideoSync.mappedTolerance) {
+                            view.seek(to: wanted)
+                        }
                     }
                     return
                 }
                 if view.isHeld {
                     view.isHeld = false
                     view.hold(false)
-                    view.lastJump = nil
+                    view.resetSync()
                 }
-                // The player is still settling after the last jump.
+                let duration = length ?? view.candidate.duration
+                if let youtube, precise {
+                    // Keep the sound buffer intact while measuring the
+                    // first offset. Apply a provisional caption match at
+                    // normal seek precision until the comparison returns.
+                    if youtube.hearsSound, self.clipTasks[front] != nil {
+                        if abs(error) > VideoSync.driftTolerance,
+                           view.lastJump.map({ now.timeIntervalSince($0) > 1 }) ?? true {
+                            view.lastJump = now
+                            view.seek(to: wanted)
+                        }
+                        return
+                    }
+                    youtube.follow(time: time, target: wanted, duration: duration, rate: snapshot.playbackRate, now: now)
+                    return
+                }
                 if let last = view.lastJump, now.timeIntervalSince(last) < VideoSync.settleTime { return }
-                // Where the last jump landed teaches the lead of the next.
                 if view.awaitsLanding {
                     view.awaitsLanding = false
-                    Self.learnedLead = VideoSync.adjustedLead(Self.learnedLead, error: time - wanted)
+                    view.learnedLead = VideoSync.adjustedLead(view.learnedLead, error: error)
                 }
                 guard let target = VideoSync.correction(
-                    songPosition: wanted, videoPosition: time, videoDuration: length ?? duration,
-                    tolerance: isMapped ? VideoSync.mappedTolerance : VideoSync.driftTolerance, lead: Self.learnedLead
+                    songPosition: wanted, videoPosition: time, videoDuration: duration,
+                    tolerance: self.clipMaps[front] != nil ? VideoSync.mappedTolerance : VideoSync.driftTolerance,
+                    lead: view.learnedLead
                 ) else { return }
                 view.lastJump = now
                 view.awaitsLanding = true
-                Self.log.info("The song's video was \(String(format: "%+.1f", time - wanted)) s off; moved to \(String(format: "%.1f", target)) s (lead \(String(format: "%.1f", Self.learnedLead)) s)")
+                Self.log.info("Video drift \(String(format: "%+.3f", error)) s, seeking to \(String(format: "%.3f", target)) s")
                 view.seek(to: target)
             }
         }

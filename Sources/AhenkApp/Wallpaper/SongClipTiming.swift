@@ -109,7 +109,8 @@ final class SongClipTiming {
     func ask(track: Track, videoID: String) async -> SongClipMap? {
         guard let bridge else { return nil }
         let started = Date()
-        guard let clip = await bridge.clip(ofVideo: videoID) else { return nil }
+        guard let clip = await bridge.clip(ofVideo: videoID), !Task.isCancelled else { return nil }
+        if let recording = SongClip.recordingID(track), clip.songID != recording { return nil }
         guard let map = SongClipMap(clip, songDuration: track.duration) else {
             log.info("YouTube Music pairs the clip with a song of another length (\(Int(clip.songSeconds ?? 0)) s against \(Int(track.duration)) s): not used")
             return nil
@@ -120,7 +121,7 @@ final class SongClipTiming {
         return map
     }
 
-    /// The two sounds, then the clip's words. `nil` with `mayRetry` when the
+    /// The two sounds and the clip's words. `nil` with `mayRetry` when the
     /// player went away or the song has no lyrics yet.
     /// `onLikely` gets a map that is likely before it is sure, for the clip
     /// to move at once.
@@ -132,43 +133,37 @@ final class SongClipTiming {
     ) async -> (map: SongClipMap?, mayRetry: Bool) {
         let range = SongClip.possibleOffsets(songDuration: track.duration, videoDuration: videoDuration)
 
-        // Tier 1: the clip tells of itself in its own captions (fast, ~1-2 s).
-        // When the playing song tab can also hand over PCM, captions move the
-        // clip immediately (`onLikely`) while audio-to-audio refines it to
-        // ~15 ms lip-sync precision; if audio cannot lock, the caption map stays.
-        let captionMap = await alignByWords(
-            track: track, videoID: videoID, videoDuration: videoDuration, allowed: range ?? (-4...60),
-            player: player, onLikely: onLikely
-        )
-        guard !Task.isCancelled else { return (nil, true) }
-        let canRefineWithSongTab = songSound != nil && snapshot().map { holdsSongSound?($0) == true } == true
-        if let captionMap, !canRefineWithSongTab {
-            maps.remember(.map(captionMap), videoID: videoID, track: track)
-            log.notice(
-                "The clip's captions say where the song falls in it: \(String(format: "%+.1f", captionMap.offset ?? 0)) s into it, shared to \(String(format: "%.1f", captionMap.sharedEndSong ?? 0)) s; kept for next time"
+        // Captions can take several seconds or never arrive. Start both
+        // reads together and let confident PCM finish without waiting for
+        // a pending WebKit/bridge caption request.
+        let captions = Task { @MainActor in
+            await self.alignByWords(
+                track: track, videoID: videoID, videoDuration: videoDuration, allowed: range ?? (-4...60),
+                player: player
             )
-            return (captionMap, false)
         }
-
-        // Tier 2: the song tab's own sound, then the playing app's.
+        defer { captions.cancel() }
         var audio = AudioAttempt()
         if songSound != nil {
             audio = await alignByAudio(
                 track: track, videoID: videoID, videoDuration: videoDuration,
                 allowed: range ?? (-4...60), snapshot: snapshot, player: player, onLikely: onLikely
             )
-            if let map = audio.map { return (map, false) }
             guard !Task.isCancelled else { return (nil, true) }
-            if let captionMap {
-                maps.remember(.map(captionMap), videoID: videoID, track: track)
-                log.notice(
-                    "The clip's captions say where the song falls in it: \(String(format: "%+.1f", captionMap.offset ?? 0)) s into it, shared to \(String(format: "%.1f", captionMap.sharedEndSong ?? 0)) s; kept for next time"
-                )
-                return (captionMap, false)
-            }
-            if audio.playerGone { return (nil, true) }
+            if let map = audio.map { return (map, false) }
         }
-        if audio.map == nil, listenToSystemAudio != nil {
+        let captionMap = await withTaskCancellationHandler {
+            await captions.value
+        } onCancel: {
+            captions.cancel()
+        }
+        guard !Task.isCancelled else { return (nil, true) }
+        // Lyrics can be over a second off. Never move the visible player
+        // on a caption guess while the tab comparison is still running,
+        // or let that guess prevent a better measurement on a later play.
+        if let captionMap { return (captionMap, false) }
+        if audio.playerGone { return (nil, true) }
+        if listenToSystemAudio != nil {
             let heard = await alignBySystemAudio(
                 track: track, videoID: videoID, videoDuration: videoDuration,
                 allowed: range ?? (-4...60), snapshot: snapshot, player: player, onLikely: onLikely
@@ -198,17 +193,17 @@ final class SongClipTiming {
             }
             onLikely(SongClipMap(offset: SongClip.offset(from: shift)))
         }
+        guard !Task.isCancelled else { return (nil, true) }
         switch outcome {
         case .heard(let shift):
             let offset = SongClip.offset(from: shift)
             let map = offsetMap(offset, songDuration: track.duration, videoDuration: videoDuration)
-            maps.remember(.map(map), videoID: videoID, track: track)
-            log.notice("The song falls \(String(format: "%+.1f", map.offset ?? 0)) s into its clip (\(shift.lines) lines and \(shift.words) words agree); kept for next time")
+            log.notice("The song falls \(String(format: "%+.1f", map.offset ?? 0)) s into its clip (\(shift.lines) lines and \(shift.words) words agree)")
             return (map, false)
         case .cannotTell(let reason):
             // Read and not told: not tried again for a few days.
             let said = reason.contains("did not say")
-            if said { maps.remember(.unknown, videoID: videoID, track: track) }
+            if said && !audio.transientFailure { maps.remember(.unknown, videoID: videoID, track: track) }
             if !Task.isCancelled { log.info("Where the song falls in its clip could not be heard (\(reason))") }
             return (nil, !said)
         }
@@ -228,8 +223,7 @@ final class SongClipTiming {
     /// are timed for this very video.
     private func alignByWords(
         track: Track, videoID: String, videoDuration: TimeInterval?, allowed: ClosedRange<TimeInterval>,
-        player: @escaping @MainActor () -> YouTubeMediaView?,
-        onLikely: @escaping @MainActor (SongClipMap) -> Void
+        player: @escaping @MainActor () -> YouTubeMediaView?
     ) async -> SongClipMap? {
         var clipWords: [RecognizedWord] = []
         // First ask the browser extension when a YouTube tab can answer right
@@ -262,7 +256,7 @@ final class SongClipTiming {
                 allowed: allowed, lengths: lengths
             )
         }.value
-        guard let match, match.isConfident else { return nil }
+        guard !Task.isCancelled, let match, match.isConfident else { return nil }
         let offset = abs(match.offset) < SongClip.smallestOffset ? 0 : match.offset
         let lastLyricEnd = lines.filter { LyricsTimeline.isSung($0.text) }
             .map { $0.end ?? ($0.start + SongClipCaptionMatch.lineTail) }
@@ -282,7 +276,6 @@ final class SongClipTiming {
             // outro play out to the end of the shared recording, then hold.
             map = offsetMap(offset, songDuration: track.duration, videoDuration: videoDuration)
         }
-        onLikely(map)
         return map
     }
 
@@ -345,11 +338,11 @@ final class SongClipTiming {
         }
         let started = Date()
         let songAt = current.elapsed(at: Date())
-        let (match, failed) = await correlate(
+        let (match, failed) = await Self.correlate(
             fetch: fetch, snapshot: current, songAt: songAt, songDuration: track.duration,
             videoDuration: videoDuration, allowed: allowed, player: player, onLikely: onLikely
         )
-        if let match, match.isConfident {
+        if !Task.isCancelled, let match, match.isConfident {
             return AudioAttempt(map: recordAudioMatch(
                 match, via: "the song tab's sound", started: started, videoID: videoID, track: track, videoDuration: videoDuration
             ))
@@ -451,7 +444,7 @@ final class SongClipTiming {
                     sampleRate: rate, allowedOffsets: allowed
                 )
             }.value
-            if let match, match.isConfident {
+            if !Task.isCancelled, let match, match.isConfident {
                 return AudioAttempt(map: recordAudioMatch(
                     match, via: "system audio", started: started, videoID: videoID, track: track, videoDuration: videoDuration
                 ))
@@ -520,7 +513,7 @@ final class SongClipTiming {
     /// Pulls clip audio chunks from the embedded player and song audio chunks
     /// from the song tab, growing the song window up to 36 s and the clip
     /// window up to 72 s until multi-band flux cross-correlation locks.
-    private func correlate(
+    static func correlate(
         fetch: @Sendable (NowPlayingSnapshot, TimeInterval, TimeInterval) async -> ClipSoundAnswer,
         snapshot: NowPlayingSnapshot, songAt: TimeInterval, songDuration: TimeInterval,
         videoDuration: TimeInterval?, allowed: ClosedRange<TimeInterval>,
@@ -554,7 +547,8 @@ final class SongClipTiming {
                   clipCursor + 4 < clipLimit
             else { return nil }
             guard let media = player(), media.isReady else { return nil }
-            let defaultSpan = min(Self.audioChunkSeconds, clipLimit - clipCursor)
+            let remaining = Self.maximumCollectedClipSeconds - Double(clipSamples.count) / max(1, clipRate)
+            let defaultSpan = min(15, clipLimit - clipCursor, remaining)
             let span = min(defaultSpan, clipWantedSpan ?? defaultSpan)
             let at = min(clipCursor, clipWantAt)
             clipWantedSpan = nil
@@ -607,9 +601,10 @@ final class SongClipTiming {
         }
         guard !clipSamples.isEmpty, !Task.isCancelled else { return (nil, true) }
 
-        // Choose the song window so that it overlaps the clip's buffer across
-        // the entire `allowed` offset range.
-        let midpoint = (allowed.lowerBound + allowed.upperBound) / 2
+        // A long outro must not put the requested song window entirely
+        // before the clip. Keep at least half the first chunk in common
+        // for zero offset, then extend the clip to search for longer intros.
+        let midpoint = min(Self.audioChunkSeconds / 2, (allowed.lowerBound + allowed.upperBound) / 2)
         let idealSongStart = min(max(0, clipStart - midpoint), max(0, songLimit - Self.audioChunkSeconds))
         var firstSong = await Self.consume(fetch, snapshot: snapshot, from: idealSongStart, seconds: Self.audioChunkSeconds)
         if firstSong == nil, abs(idealSongStart - max(0, songAt - 2)) > 2 {
@@ -636,13 +631,13 @@ final class SongClipTiming {
                     sampleRate: rate, allowedOffsets: allowed
                 )
             }.value
+            guard !Task.isCancelled else { return (nil, true) }
             if let match {
                 best = match
                 if match.isConfident { return (match, false) }
                 if match.isLikely, !toldLikely {
                     toldLikely = true
-                    let offset = abs(match.offset) < SongClip.smallestOffset ? 0 : match.offset
-                    onLikely(SongClipMap(offset: offset))
+                    onLikely(SongClipMap(audio: match, songDuration: songDuration, videoDuration: videoDuration))
                 }
             }
 
@@ -650,28 +645,30 @@ final class SongClipTiming {
             let clipEnd = clipStart + Double(clipSamples.count) / max(1, clipRate)
             let wantClipUntil = min(clipLimit, songEnd + allowed.upperBound)
 
-            // Grow clip audio while it hasn't yet covered the allowed span;
-            // otherwise grow song audio up to 36 s so repetitive beats / intros
-            // resolve cleanly.
+            // A longer clip can just have credits. When we already
+            // have enough clip to compare more song, use those buffered
+            // samples before waiting for distant parts of the clip.
+            func extendSong() async -> Bool {
+                guard songChunks < Self.maximumSongChunks, let next = songCursor, next + 4 < songLimit else { return false }
+                let span = min(Self.audioChunkSeconds, songLimit - next)
+                guard let more = await Self.consume(fetch, snapshot: snapshot, from: next, seconds: span) else {
+                    songCursor = nil
+                    return false
+                }
+                Self.append(more.samples, from: more.start, rate: more.sampleRate, to: &songSamples, start: &songStart, rate: &songRate)
+                songChunks += 1
+                songCursor = more.start + more.seconds
+                return true
+            }
+            if clipEnd >= songEnd + Self.audioChunkSeconds, await extendSong() { continue }
             var grew = false
-            if clipEnd + 1 < wantClipUntil, clipChunks < Self.maximumAudioChunks,
-               Double(clipSamples.count) / max(1, clipRate) < Self.maximumCollectedClipSeconds {
+            if clipEnd + 1 < wantClipUntil {
                 while !Task.isCancelled {
                     guard let status = await readOneClipChunk() else { break }
                     if status { grew = true; break }
                 }
             }
-            if !grew, songChunks < Self.maximumSongChunks, let nextSongAt = songCursor, nextSongAt + 4 < songLimit {
-                let span = min(Self.audioChunkSeconds, songLimit - nextSongAt)
-                if let more = await Self.consume(fetch, snapshot: snapshot, from: nextSongAt, seconds: span) {
-                    Self.append(more.samples, from: more.start, rate: more.sampleRate, to: &songSamples, start: &songStart, rate: &songRate)
-                    songChunks += 1
-                    songCursor = more.start + more.seconds
-                    grew = true
-                } else {
-                    songCursor = nil
-                }
-            }
+            if !grew { grew = await extendSong() }
             if !grew { break }
         }
         return (best, false)
@@ -681,8 +678,8 @@ final class SongClipTiming {
         _ match: AudioClipMatch, via source: String, started: Date, videoID: String, track: Track,
         videoDuration: TimeInterval?
     ) -> SongClipMap {
-        let offset = abs(match.offset) < SongClip.smallestOffset ? 0 : match.offset
-        let map = offsetMap(offset, songDuration: track.duration, videoDuration: videoDuration)
+        let offset = match.offset
+        let map = SongClipMap(audio: match, songDuration: track.duration, videoDuration: videoDuration)
         maps.remember(.map(map), videoID: videoID, track: track)
         let ms = Int(Date().timeIntervalSince(started) * 1000)
         log.notice(

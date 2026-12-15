@@ -141,6 +141,21 @@ public enum AudioClipAligner {
         let exclusionFrames = Int((rivalExclusionSeconds / hopSeconds).rounded(.up))
         let rivalScore = competingPeak(in: fullScores, excluding: bestIdx, radius: exclusionFrames)
 
+        // A repeated beat can fool a short half-window even when the
+        // recordings are identical. Require a distinct full-window peak,
+        // then try to verify the actual waveform at three separate points.
+        // Different masters still have the phase-independent path below.
+        if bestScore >= confidentScore, bestScore >= max(rivalScore * confidentRatio, rivalScore + confidentMargin),
+           let verified = waveformLag(song: songSamples, clip: clipSamples, center: Int(refinedLag.rounded()) * hopSize, rate: sampleRate) {
+            let exact = baseOffset + Double(verified.lag) / sampleRate
+            if allowedOffsets.contains(exact) {
+                return AudioClipMatch(
+                    offset: exact, score: bestScore, rivalScore: rivalScore,
+                    splitDisagreement: Double(verified.spread) / sampleRate, isConfident: true, isLikely: true
+                )
+            }
+        }
+
         // Split-half verification across the winning lag's overlapping song stretch.
         let bestLag = searchMin + bestIdx
         let overlapStart = max(0, -bestLag)
@@ -195,6 +210,46 @@ public enum AudioClipAligner {
             isConfident: isConfident,
             isLikely: isLikely
         )
+    }
+
+    /// Search only one spectral hop either side of the winning delay.
+    /// Each one-second window must independently agree within 2 ms.
+    private static func waveformLag(
+        song: [Float], clip: [Float], center: Int, rate: Double
+    ) -> (lag: Int, spread: Int)? {
+        let start = max(0, hopSize - center)
+        let end = min(song.count, clip.count - center - hopSize)
+        guard Double(end - start) >= 4 * rate else { return nil }
+        let width = Int(rate)
+        let count = vDSP_Length(width)
+        var peaks: [Int] = []
+        for at in [start, (start + end - width) / 2, end - width] {
+            var best: Float = 0
+            var peak = center
+            song.withUnsafeBufferPointer { a in
+                clip.withUnsafeBufferPointer { b in
+                    guard let x = a.baseAddress?.advanced(by: at), let y = b.baseAddress else { return }
+                    var energy: Float = 0
+                    vDSP_svesq(x, 1, &energy, count)
+                    guard energy > Float(width) * minimumRMS * minimumRMS else { return }
+                    for lag in (center - hopSize)...(center + hopSize) {
+                        let candidate = y.advanced(by: at + lag)
+                        var power: Float = 0
+                        var dot: Float = 0
+                        vDSP_svesq(candidate, 1, &power, count)
+                        guard power > Float(width) * minimumRMS * minimumRMS else { continue }
+                        vDSP_dotpr(x, 1, candidate, 1, &dot, count)
+                        let score = dot / sqrt(energy * power)
+                        if score > best { best = score; peak = lag }
+                    }
+                }
+            }
+            guard best >= 0.65 else { return nil }
+            peaks.append(peak)
+        }
+        peaks.sort()
+        let spread = peaks[2] - peaks[0]
+        return Double(spread) <= rate * 0.002 ? (peaks[1], spread) : nil
     }
 
     // MARK: Feature Extraction
