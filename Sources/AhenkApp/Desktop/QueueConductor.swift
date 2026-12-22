@@ -47,6 +47,7 @@ final class QueueConductor {
     @ObservationIgnored private var lastOwn: NowPlayingSnapshot?
     @ObservationIgnored private var wake: DispatchWorkItem?
     @ObservationIgnored private var loadingStart: DispatchWorkItem?
+    @ObservationIgnored private var pendingDockPick: Task<Void, Never>?
     @ObservationIgnored private var loadingShownAt: Date?
     /// The source shows the song and waits for the user to press Play.
     @ObservationIgnored private var waitsForUser = false
@@ -78,6 +79,8 @@ final class QueueConductor {
     }
 
     func stop() {
+        pendingDockPick?.cancel()
+        pendingDockPick = nil
         observer = nil
         wake?.cancel()
         loadingStart?.cancel()
@@ -169,10 +172,21 @@ final class QueueConductor {
 
     private func playCurrent(userAsked: Bool) {
         guard let entry = queue.current else { return }
+        pendingDockPick?.cancel()
+        pendingDockPick = nil
+        if source == .youtubeMusic, userAsked { services.refreshYouTubeMusic(force: true) }
+        // The app can be removed with a queue in progress. Never move an
+        // unattended Dock queue into a browser because its owner went away.
+        if !userAsked, attempt?.youtubeMusic.installed == true, !services.youtubeMusic.installed {
+            handle(.unavailable("The YT Music app is no longer available.".l10n))
+            return
+        }
         if userAsked { skipped = 0 }
         requestCount += 1
         let request = requestCount
-        attempt = PlaybackAttempt(entryID: entry.id, song: entry.song, source: source, requestedAt: Date())
+        attempt = PlaybackAttempt(
+            entryID: entry.id, song: entry.song, source: source, requestedAt: Date(), youtubeMusic: services.youtubeMusic
+        )
         isActive = true
         waitsForUser = false
         lastOwn = nil
@@ -181,19 +195,22 @@ final class QueueConductor {
         let router = self.router
         let source = self.source
         let context = queue.context
-        Task { [weak self] in
+        let task = Task { [weak self] in
+            guard !Task.isCancelled else { return }
             // The demo takes a moment to "start" a song, as real sources do.
             let outcome = await router.play(
                 entry.song, in: source, context: context, startDelay: userAsked ? 0.9 : 0.3, interactive: userAsked
             )
-            guard let self, self.requestCount == request else { return }
+            guard !Task.isCancelled, let self, self.requestCount == request else { return }
+            self.pendingDockPick = nil
             self.handle(outcome)
         }
+        if attempt?.youtubeMusic.installed == true { pendingDockPick = task }
     }
 
     private func handle(_ outcome: PlaybackRouter.Outcome) {
         switch outcome {
-        case .started:
+        case .started, .requested:
             evaluate()
         case .shown(let message):
             // The user starts it in the source's app; give them time.
@@ -221,7 +238,8 @@ final class QueueConductor {
     private func evaluate() {
         let now = Date()
         let snapshot = nowPlaying.snapshot
-        if let attempt, attempt.isConfirmed, let snapshot, SongMatching.matches(attempt.song, snapshot.track) {
+        if let attempt, attempt.isConfirmed, let snapshot, attempt.accepts(snapshot),
+           SongMatching.matches(attempt.song, snapshot.track) {
             lastOwn = snapshot
         }
         switch QueueConductorPolicy.decide(attempt: attempt, queue: queue, snapshot: snapshot, lastOwn: lastOwn, now: now) {
@@ -236,7 +254,10 @@ final class QueueConductor {
         case .followed(let id):
             queue.jump(to: id)
             if let entry = queue.current {
-                attempt = PlaybackAttempt(entryID: entry.id, song: entry.song, source: source, requestedAt: now, confirmedAt: now)
+                attempt = PlaybackAttempt(
+                    entryID: entry.id, song: entry.song, source: source, requestedAt: now, confirmedAt: now,
+                    youtubeMusic: attempt?.youtubeMusic ?? .init()
+                )
             }
             lastOwn = snapshot
         case .advance:
@@ -247,7 +268,10 @@ final class QueueConductor {
             standDown()
         case .startFailed:
             if !waitsForUser {
-                onStatus?(PlayerStatus(text: "The song did not start.".l10n, kind: .problem))
+                let message = attempt?.youtubeMusic.installed == true
+                    ? "Playback was not confirmed. Check YT Music and press Play if needed.".l10n
+                    : "The song did not start.".l10n
+                onStatus?(PlayerStatus(text: message, kind: .problem))
             }
             standDown()
         case .takenOver:
@@ -258,6 +282,8 @@ final class QueueConductor {
     }
 
     private func standDown() {
+        pendingDockPick?.cancel()
+        pendingDockPick = nil
         attempt = nil
         isActive = false
         waitsForUser = false

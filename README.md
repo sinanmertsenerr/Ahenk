@@ -103,6 +103,23 @@ Started…**) and Settings › General, where opening at login can be switched
 too. Ahenk lives in the menu bar (quick switches, Clear Desk, Settings) and
 in the Dock, whose icon becomes the cover.
 
+### YouTube Music in the Dock
+
+Choose **YouTube Music** as the playback source. If Safari's YouTube Music
+web app is installed, Ahenk opens picks there in the background, including
+Continue Playing, albums and Ahenk's queue. Ahenk recognizes the site's
+manifest even if you renamed the app. It does not open a Search tab or send
+the pick to an existing tab. Without the web app, the browser extension
+remains available.
+
+Paste a YouTube Music song or playlist link into Ahenk's search and press
+Return. A playlist opens in YT Music, where you can press Play. For a song
+with no known link Ahenk uses the title, artist and duration. If a manual
+pick cannot be matched, choose it from the results in YT Music. While
+advancing automatically, Ahenk skips unmatched entries. The Dock app shares
+system playback controls, but its private playlists, site queue and volume
+stay in YT Music. Automatic mode can still follow a browser tab you play.
+
 ### Browser extension
 
 Music sites in the browser (YouTube Music, YouTube, Spotify, SoundCloud,
@@ -319,6 +336,23 @@ sorar. `./Scripts/make-app.sh` yalnızca `dist/Ahenk.app` paketini derler.
 oturum açılışında başlatma da orada açılıp kapatılır. Ahenk menü çubuğunda
 (hızlı anahtarlar, Masayı Temizle, Ayarlar) ve simgesi albüm kapağına dönüşen
 Dock'ta yaşar.
+
+### Dock’taki YouTube Music
+
+Çalma kaynağı olarak **YouTube Music** seçin. Safari ile Dock’a eklediğiniz
+YT Music yüklüyse Ahenk arama sonuçlarını, son dinlediklerinizi, albümleri
+ve kendi sırasındaki şarkıları bu uygulamada arka planda açar. Uygulamayı
+yeniden adlandırsanız da sitenin kimliğinden tanır. Search’te sekme açmaz
+ve açık bir sekmeye çalma isteği göndermez. YT Music yüklü değilse mevcut
+tarayıcı eklentisini kullanabilirsiniz.
+
+Şarkı veya çalma listesi bağlantısını Ahenk’in arama alanına yapıştırıp
+Return’e basın. Listeyi başlatmak için YT Music’te Çal’a basın. Bağlantısı
+bilinmeyen şarkıları Ahenk ad, sanatçı ve süreyle eşleştirir. Eşleşme
+bulamazsa seçtiğiniz şarkıyı YT Music’te arar. Otomatik geçişte ise bu
+şarkıyı atlar. Sistem oynatma denetimlerini Ahenk’ten kullanabilirsiniz.
+Kişisel listeleri, sitenin sırasını ve uygulama sesini YT Music’ten yönetin.
+Otomatik mod, elle başlattığınız bir tarayıcı sekmesini de izleyebilir.
 
 ### Tarayıcı eklentisi
 

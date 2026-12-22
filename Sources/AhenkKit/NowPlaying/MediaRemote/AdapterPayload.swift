@@ -216,7 +216,10 @@ extension AdapterPayload {
     /// video thumbnails from album covers.
     public func snapshot(resolver: SourceResolver, artworkAspectRatio: Double?, now: Date) -> NowPlayingSnapshot? {
         guard !isEmpty else { return nil }
-        let owner = ownerBundleIdentifier
+        // Safari normally reports WebKit.GPU with the web app as its
+        // parent. Other releases can report the web app itself.
+        let owner = resolver.youtubeMusic.owns(bundleIdentifier) ? bundleIdentifier : ownerBundleIdentifier
+        let isYouTubeMusicApp = resolver.youtubeMusic.owns(owner)
         var title = self.title ?? ""
         var artist = self.artist ?? ""
         let album = self.album ?? ""
@@ -227,6 +230,13 @@ extension AdapterPayload {
         case .musicApp(let app):
             source = app
             kind = .music
+            if isYouTubeMusicApp {
+                let metadata = WebSiteInference.guess(
+                    title: title, artist: artist, album: album, artworkAspectRatio: artworkAspectRatio
+                )
+                title = metadata.title
+                artist = metadata.artist
+            }
         case .browser:
             let guess = WebSiteInference.guess(title: title, artist: artist, album: album, artworkAspectRatio: artworkAspectRatio)
             source = guess.source
@@ -257,8 +267,19 @@ extension AdapterPayload {
 
         let isPlaying = self.isPlaying
         let rate: Double = isPlaying ? ((playbackRate ?? 0) > 0 ? playbackRate! : 1) : 0
-        let identifier = trackIdentifier.map { "mr:\($0)" }
-            ?? TrackMatching.metadataKey(title: title, artist: artist, album: album)
+        let identifier: String
+        if isYouTubeMusicApp {
+            // WebKit's numeric content identifiers belong to a session.
+            // A watch link, if supplied, is stable. Otherwise use metadata.
+            if let trackIdentifier, case .track(let url) = YouTubeMusicPlayback.link(trackIdentifier) {
+                identifier = url.absoluteString
+            } else {
+                identifier = TrackMatching.metadataKey(title: title, artist: artist, album: album)
+            }
+        } else {
+            identifier = trackIdentifier.map { "mr:\($0)" }
+                ?? TrackMatching.metadataKey(title: title, artist: artist, album: album)
+        }
 
         var capabilities: PlaybackCapabilities = [.playPause, .seek]
         if prohibitsSkip != true { capabilities.insert(.skip) }

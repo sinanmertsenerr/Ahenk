@@ -762,3 +762,20 @@
 "Top Result" = "En İyi Sonuç";
 "Lock Widgets" = "Araçları Kilitle";
 "Unlock Widgets" = "Araçların Kilidini Aç";
+
+/* YouTube Music Dock web app */
+"Choose the song in YT Music to start playback." = "Çalmak istediğin şarkıyı YT Music’te seç.";
+"No matching song was found in YT Music." = "YT Music’te eşleşen şarkı bulunamadı.";
+"The YT Music app could not open this link." = "YT Music bu bağlantıyı açamadı.";
+"Press Play in YT Music to start this playlist." = "Listeyi başlatmak için YT Music’te Çal’a bas.";
+"Paste a playlist link into Ahenk’s search field to open it in YT Music." = "Listeyi YT Music’te açmak için bağlantısını Ahenk’in arama alanına yapıştır.";
+"The YT Music app is no longer available." = "YT Music uygulamasına artık ulaşılamıyor.";
+"Playback was not confirmed. Check YT Music and press Play if needed." = "Çalma doğrulanamadı. YT Music’i kontrol et, gerekirse Çal’a bas.";
+"YT Music did not resume playback." = "YT Music çalmaya devam etmedi.";
+"Sent to YT Music." = "YT Music’e gönderildi.";
+"YouTube Music link" = "YouTube Music bağlantısı";
+"Open in YT Music" = "YT Music’te aç";
+"Open YT Music" = "YT Music’i aç";
+"Could not open YT Music." = "YT Music açılamadı.";
+"Songs open in the Dock app." = "Şarkılar Dock’taki uygulamada açılır.";
+"YouTube Music opens in the Dock app. Other music sites can use the browser extension." = "YouTube Music Dock’taki uygulamada açılır. Diğer müzik siteleri tarayıcı eklentisini kullanabilir.";

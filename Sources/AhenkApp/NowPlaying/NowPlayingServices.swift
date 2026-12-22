@@ -120,6 +120,7 @@ final class NowPlayingServices {
         spotifyRemote: SpotifyRemoteSession? = nil
     ) {
         self.hub = hub
+        self.youtubeMusic = hub.configuration.youtubeMusic
         self.artwork = artwork
         self.lyricsFinder = lyricsFinder
         self.makeLyricsChain = makeLyricsChain
@@ -142,7 +143,15 @@ final class NowPlayingServices {
         self.fetcher = fetcher
         self.bridgeServer = bridgeServer
         self.siteLyrics = siteLyrics
-        self.browserPlayback = bridgeServer.map { BridgePlaybackRouter(server: $0) }
+        self.browserPlayback = bridgeServer.map { server in
+            BridgePlaybackRouter(server: server) { source, intent in
+                guard source == .youtubeMusic || intent == .captions else { return true }
+                let configuration = hub.configuration
+                return configuration.youtubeMusic.allowsBridge(
+                    for: source, intent: intent, active: hub.currentState.activeID, pinned: configuration.pinsYouTubeMusicApp
+                )
+            }
+        }
         if let appleMusic, let spotify {
             bridge = MusicNotificationBridge(appleMusic: appleMusic, spotify: spotify)
         }
@@ -152,6 +161,8 @@ final class NowPlayingServices {
     /// Every real source. `features` is the audio engine's store.
     static func live(settings: AppSettings, features: any AudioFeatureSource, local: (any LocalPlaybackEngine)? = nil) -> NowPlayingServices {
         let resolver = ResolverBox()
+        let youtubeMusic = YouTubeMusicPlayback(bundleIdentifiers: DockYouTubeMusic.bundleIdentifiers)
+        resolver.update(SourceResolver(youtubeMusic: youtubeMusic))
         let mediaRemote = AdapterLocator.invocation().map { invocation in
             MediaRemoteProvider(adapter: MediaRemoteAdapter(invocation: invocation), resolver: { resolver.resolver })
         }
@@ -171,7 +182,7 @@ final class NowPlayingServices {
             browser.hubInput,
             .provider(localFiles, priority: HubInput.dedicatedPriority),
         ]
-        if let mediaRemote { inputs.append(.provider(mediaRemote, priority: HubInput.systemPriority)) }
+        if let mediaRemote { inputs.append(mediaRemote.hubInput) }
 
         let disk = ArtworkDiskCache()
         let fetcher = URLSessionFetcher()
@@ -214,7 +225,7 @@ final class NowPlayingServices {
         )
 
         return NowPlayingServices(
-            hub: NowPlayingHub(inputs: inputs, configuration: configuration(settings)),
+            hub: NowPlayingHub(inputs: inputs, configuration: configuration(settings, youtubeMusic: youtubeMusic)),
             artwork: pipeline, lyricsFinder: lyricsFinder, makeLyricsChain: makeChain, features: features,
             recentlyPlayed: RecentlyPlayedStore(fileURL: RecentlyPlayedStore.standardURL),
             isDemo: false, mediaRemote: mediaRemote, appleMusic: appleMusic, spotify: spotify,
@@ -319,10 +330,29 @@ final class NowPlayingServices {
     /// A demo run has only the demo's own players, so the source chosen in
     /// the player's picker for real use (which pins the hub) is left out:
     /// it would leave the demo with nothing to follow.
-    static func configuration(_ settings: AppSettings, isDemo: Bool = false) -> HubConfiguration {
+    static func configuration(
+        _ settings: AppSettings, isDemo: Bool = false, youtubeMusic: YouTubeMusicPlayback = .init()
+    ) -> HubConfiguration {
         var player = settings.player
         if isDemo { player.listeningSource = nil }
-        return HubConfiguration(sources: settings.sources, player: player)
+        return HubConfiguration(sources: settings.sources, player: player, youtubeMusic: youtubeMusic)
+    }
+
+    private(set) var youtubeMusic: YouTubeMusicPlayback
+
+    /// No polling. Re-check the cached, manifest-verified installation when
+    /// Ahenk becomes active or the user asks to play in YouTube Music.
+    func refreshYouTubeMusic(force: Bool = false) {
+        guard !isDemo else { return }
+        if force { _ = DockYouTubeMusic.refreshInstallation() }
+        let target = YouTubeMusicPlayback(bundleIdentifiers: DockYouTubeMusic.bundleIdentifiers)
+        guard target != youtubeMusic else { return }
+        var next = hub.configuration
+        next.youtubeMusic = target
+        youtubeMusic = target
+        resolver.update(SourceResolver(additionalBrowsers: installedBrowsers, youtubeMusic: target))
+        hub.setConfiguration(next)
+        mediaRemote?.refreshMapping()
     }
 
     // MARK: Lifecycle
@@ -332,7 +362,10 @@ final class NowPlayingServices {
         isStarted = true
         let isDemo = self.isDemo
         observers.append(ChangeObserver({ Self.configuration(settings, isDemo: isDemo) }) { [weak self] configuration in
-            self?.hub.setConfiguration(configuration)
+            guard let self else { return }
+            var next = configuration
+            next.youtubeMusic = self.youtubeMusic
+            self.hub.setConfiguration(next)
         })
         let storefront = self.storefront
         storefront.update(settings.general.storefront)
@@ -378,16 +411,14 @@ final class NowPlayingServices {
         bridge?.start()
 
         if !isDemo {
-            let resolver = self.resolver
-            let mediaRemote = self.mediaRemote
             Task { [weak self] in
                 let found = await Task.detached(priority: .utility) {
-                    let found = BrowserRegistry.installedBrowsers()
-                    resolver.update(SourceResolver(additionalBrowsers: found))
-                    mediaRemote?.refreshMapping()
-                    return found
+                    BrowserRegistry.installedBrowsers()
                 }.value
-                self?.installedBrowsers = KnownApps.browsers.union(found)
+                guard let self else { return }
+                self.installedBrowsers = KnownApps.browsers.union(found)
+                self.resolver.update(SourceResolver(additionalBrowsers: found, youtubeMusic: self.youtubeMusic))
+                self.mediaRemote?.refreshMapping()
             }
             diskCache?.prune()
             catalogCache?.prune()
@@ -395,7 +426,10 @@ final class NowPlayingServices {
             activation = NotificationCenter.default.addObserver(
                 forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
             ) { [weak self] _ in
-                MainActor.assumeIsolated { self?.refreshPermissions() }
+                MainActor.assumeIsolated {
+                    self?.refreshYouTubeMusic()
+                    self?.refreshPermissions()
+                }
             }
         }
         log.info(isDemo ? "Now playing: demo" : "Now playing: \(mediaRemote == nil ? "no system reader" : "system reader"), Apple Music, Spotify")

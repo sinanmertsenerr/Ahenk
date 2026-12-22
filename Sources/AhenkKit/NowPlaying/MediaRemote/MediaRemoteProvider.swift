@@ -158,6 +158,15 @@ public final class MediaRemoteProvider: NowPlayingProvider, Sendable {
 
     // MARK: NowPlayingProvider
 
+    /// Unlike a scripted app, the system provider can change owners while
+    /// a command is in transit. Never send a command for a stale selection.
+    public var hubInput: HubInput {
+        let base = HubInput.provider(self, priority: HubInput.systemPriority)
+        return HubInput(id: base.id, priority: base.priority, reports: base.reports) { [self] command, player in
+            await perform(command, on: player)
+        }
+    }
+
     public func snapshots() -> AsyncStream<NowPlayingSnapshot?> {
         let key = UUID()
         let (stream, continuation) = AsyncStream<NowPlayingSnapshot?>.makeStream(bufferingPolicy: .bufferingNewest(8))
@@ -189,10 +198,49 @@ public final class MediaRemoteProvider: NowPlayingProvider, Sendable {
 
     @discardableResult
     public func perform(_ command: PlaybackCommand) async -> Bool {
+        await perform(command, on: nil)
+    }
+
+    private func perform(_ command: PlaybackCommand, on intended: PlayerID?) async -> Bool {
         guard let request = MediaRemoteRequest(command),
               let current = state.withLock({ $0.current }),
+              intended == nil || intended == PlayerID(snapshot: current),
               current.capabilities.supports(command)
         else { return false }
+        if current.track.source == .youtubeMusic, resolver().youtubeMusic.owns(PlayerID(snapshot: current)) {
+            // A WebKit helper can yield the global MediaRemote session before
+            // the next stream notification. Inspect it again without artwork.
+            // Never publish this one-off read: it would erase the cached cover.
+            guard !Task.isCancelled,
+                  let payload = await adapter.current(includeArtwork: false, timeout: 1),
+                  payload.playing != nil || payload.playbackRate != nil else { return false }
+            let mapping = resolver()
+            guard mapping.youtubeMusic.owns(PlayerID(snapshot: current)),
+                  let fresh = payload.snapshot(resolver: mapping, artworkAspectRatio: nil, now: clock()),
+                  Self.sameDockSession(current, fresh, for: command),
+                  // An update could also have arrived while get was running.
+                  let latest = state.withLock({ $0.current }),
+                  Self.sameDockSession(current, latest, for: command),
+                  !Task.isCancelled else { return false }
+        }
         return await adapter.run(request)
+    }
+
+    /// Ignore ordinary elapsed-time drift and WebKit's opaque numeric IDs.
+    /// The verified owner, process, recording and command state must agree.
+    private static func sameDockSession(
+        _ expected: NowPlayingSnapshot, _ actual: NowPlayingSnapshot, for command: PlaybackCommand
+    ) -> Bool {
+        guard PlayerID(snapshot: expected) == PlayerID(snapshot: actual),
+              expected.processIdentifier == actual.processIdentifier,
+              expected.track.id == actual.track.id, TrackMatching.sameSong(expected.track, actual.track),
+              expected.contentKind == actual.contentKind, expected.isPlaying == actual.isPlaying,
+              actual.capabilities.supports(command) else { return false }
+        switch command {
+        case .setShuffle: return expected.isShuffled == actual.isShuffled
+        case .setRepeat: return expected.repeatMode == actual.repeatMode
+        case .setLiked: return expected.isLiked == actual.isLiked
+        default: return true
+        }
     }
 }

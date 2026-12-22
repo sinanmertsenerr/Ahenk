@@ -4,6 +4,12 @@ import Foundation
 /// takes a request, where a new tab opens, what an answer means, and how
 /// the site's songs and playlists look in the desktop player.
 public enum BrowserPlaybackPolicy {
+    /// A browser may report its own session in Automatic even when new
+    /// YouTube Music picks belong exclusively to the Dock app.
+    public enum Intent: Sendable {
+        case pick, controls, captions
+    }
+
     /// Where a request goes.
     public enum Route: Equatable, Sendable {
         /// No browser extension is connected.

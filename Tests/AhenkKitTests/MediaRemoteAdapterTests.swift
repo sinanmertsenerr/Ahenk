@@ -123,4 +123,118 @@ struct MediaRemoteAdapterTests {
         #expect(commands == ["send 1", "seek 30000000"])
         provider.stop()
     }
+
+    private static let dockOwner = "com.apple.Safari.WebApp.3F1B997A-1A7F-48CE-8B68-BD4113CB44FD"
+    private static let dockSong = #"{"processIdentifier":321,"bundleIdentifier":"com.apple.WebKit.GPU","parentApplicationBundleIdentifier":"\#(dockOwner)","title":"Glass Harbor","artist":"Nova Atlas","album":"Low Tide Lights","uniqueIdentifier":725181,"durationMicros":92000000,"elapsedTimeMicros":5000000,"playing":true}"#
+    private static let dockLine = #"{"type":"data","diff":false,"payload":\#(dockSong)}"#
+
+    private func dockProvider(_ script: String) -> MediaRemoteProvider {
+        let mapping = SourceResolver(youtubeMusic: YouTubeMusicPlayback(bundleIdentifiers: [Self.dockOwner]))
+        return MediaRemoteProvider(adapter: adapter(script), resolver: { mapping })
+    }
+
+    @Test("A fresh Dock owner and song are required immediately before sending a system command")
+    func verifiedDockCommands() async throws {
+        let scratch = ScratchDirectory()
+        let commands = scratch.url.appendingPathComponent("commands")
+        let reply = scratch.url.appendingPathComponent("now")
+        let provider = dockProvider("""
+        if [ "$1" = stream ]; then printf '%s\\n' '\(Self.dockLine)'; exec sleep 30; fi
+        echo "$*" >> '\(commands.path)'
+        if [ "$1" = get ]; then cat '\(reply.path)'; fi
+        """)
+        let snapshots = provider.snapshots()
+        provider.start()
+        defer { provider.stop() }
+        let received = await collect(snapshots, count: 2)
+        let initial = try #require(received.last ?? nil)
+        let owner = PlayerID(snapshot: initial)
+        #expect(owner.bundleIdentifier == Self.dockOwner && owner.source == .youtubeMusic)
+        let input = provider.hubInput
+        let other = PlayerID(source: .youtubeMusic, bundleIdentifier: KnownApps.search)
+        #expect(await input.perform(.pause, other) == false)
+        #expect(!FileManager.default.fileExists(atPath: commands.path))
+        // Missing reply, no session, switch to Search/another Safari app,
+        // WebKit restart, new song, new artist, or a pause before a toggle.
+        #expect(await input.perform(.pause, owner) == false)
+        let invalid = [
+            "null", "{}",
+            Self.dockSong.replacingOccurrences(of: Self.dockOwner, with: KnownApps.search),
+            Self.dockSong.replacingOccurrences(of: Self.dockOwner, with: "com.apple.Safari.WebApp.elsewhere"),
+            Self.dockSong.replacingOccurrences(of: "321", with: "864"),
+            Self.dockSong.replacingOccurrences(of: "Glass Harbor", with: "Silver Branch"),
+            Self.dockSong.replacingOccurrences(of: "Nova Atlas", with: "Quiet Lake"),
+            Self.dockSong.replacingOccurrences(of: "92000000", with: "123000000"),
+            Self.dockSong.replacingOccurrences(of: #""playing":true"#, with: #""playing":false"#),
+            Self.dockSong.replacingOccurrences(of: #","playing":true"#, with: "")
+        ]
+        for value in invalid {
+            try value.write(to: reply, atomically: true, encoding: .utf8)
+            #expect(await input.perform(.togglePlayPause, owner) == false)
+        }
+        let blocked = Self.dockSong.replacingOccurrences(of: #""playing":true"#, with: #""playing":true,"prohibitsSkip":true"#)
+        try blocked.write(to: reply, atomically: true, encoding: .utf8)
+        #expect(await input.perform(.next, owner) == false)
+        // Natural progress or a different opaque session number is harmless.
+        let same = Self.dockSong.replacingOccurrences(of: "5000000", with: "6700000")
+            .replacingOccurrences(of: "725181", with: "871930")
+        try same.write(to: reply, atomically: true, encoding: .utf8)
+        #expect(await input.perform(.pause, owner))
+        let calls = try String(contentsOf: commands, encoding: .utf8).split(separator: "\n").map(String.init)
+        #expect(calls == Array(repeating: "get --micros --no-artwork", count: invalid.count + 3) + ["send 1"])
+    }
+
+    @Test("A newer stream update vetoes a stale one-off reply")
+    func changedDuringDockCheck() async throws {
+        let scratch = ScratchDirectory()
+        let start = scratch.url.appendingPathComponent("reading")
+        let finish = scratch.url.appendingPathComponent("reply")
+        let sent = scratch.url.appendingPathComponent("sent")
+        let provider = dockProvider("""
+        case "$1" in
+          stream)
+            printf '%s\\n' '\(Self.dockLine)'
+            while [ ! -f '\(start.path)' ]; do sleep 0.01; done
+            printf '%s\\n' '\(Self.pauseLine)'
+            exec sleep 30 ;;
+          get)
+            touch '\(start.path)'
+            while [ ! -f '\(finish.path)' ]; do sleep 0.01; done
+            printf '%s\\n' '\(Self.dockSong)' ;;
+          *) echo "$*" > '\(sent.path)' ;;
+        esac
+        """)
+        let initial = provider.snapshots()
+        provider.start()
+        defer { provider.stop() }
+        let started = await collect(initial, count: 2)
+        #expect((started.last ?? nil)?.isPlaying == true)
+        let updates = provider.snapshots()
+        async let checked = provider.perform(.togglePlayPause)
+        let changed = await collect(updates, count: 2)
+        #expect((changed.last ?? nil)?.isPlaying == false)
+        try Data().write(to: finish)
+        #expect(await checked == false)
+        #expect(!FileManager.default.fileExists(atPath: sent.path))
+    }
+
+    @Test("A verified Dock installation leaves ordinary applications on the existing one-command path")
+    func otherSourcesKeepTheirFastPath() async throws {
+        for bundle in [KnownApps.appleMusic, KnownApps.spotify, KnownApps.search] {
+            let scratch = ScratchDirectory()
+            let commands = scratch.url.appendingPathComponent("commands")
+            let line = Self.musicLine.replacingOccurrences(of: KnownApps.appleMusic, with: bundle)
+            let provider = dockProvider("""
+            if [ "$1" = stream ]; then printf '%s\\n' '\(line)'; exec sleep 30; fi
+            echo "$*" >> '\(commands.path)'
+            """)
+            let snapshots = provider.snapshots()
+            provider.start()
+            defer { provider.stop() }
+            _ = await collect(snapshots, count: 2)
+            #expect(await provider.perform(.pause))
+            let log = try String(contentsOf: commands, encoding: .utf8)
+            #expect(log == "send 1\n")
+        }
+    }
 }

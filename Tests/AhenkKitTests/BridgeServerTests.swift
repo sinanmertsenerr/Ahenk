@@ -36,6 +36,55 @@ private func base() -> Int { 46_000 + Int.random(in: 0..<900) * 4 }
 
 @Suite("Bridge server", .serialized)
 struct BridgeServerTests {
+    @Test("The installed Dock app keeps YouTube Music requests out of the connected browser")
+    func dockAppIsolation() async throws {
+        let server = makeServer(base: base(), identify: { _, _, _ in
+            BridgeBrowserProcess(processIdentifier: 351, bundleIdentifier: KnownApps.search)
+        })
+        server.start()
+        defer { server.stop() }
+        let port = try await port(of: server)
+        let client = BridgeLoopbackClient(port: port, origin: BridgeLoopbackClient.extensionOrigin)
+        defer { client.close() }
+        _ = try await client.greet(profile: "isolation")
+        let appID = "com.apple.Safari.WebApp.C4E44AB1-42AB-4B67-99E0-4582AB6C2259"
+        let dock = YouTubeMusicPlayback(bundleIdentifiers: [appID])
+        let active = PlayerID(source: .youtubeMusic, bundleIdentifier: appID)
+        let router = BridgePlaybackRouter(server: server) { site, intent in
+            dock.allowsBridge(for: site, intent: intent, active: active, pinned: true)
+        }
+        let song = CatalogSong(id: "youtubeMusic:YTmusic_Id1", title: "Lake Aurora", artistName: "North Garden")
+        let request = BrowserPlayRequest(site: .youtubeMusic, song: song)
+        // With no site tab, the normal path would ask the connected browser
+        // to create one. With a live tab it would replace the user's song.
+        #expect(await router.play(request) == .noExtension)
+        #expect(await router.playPlaylist("site:youtubeMusic:PL123", from: nil, on: .youtubeMusic) == .noExtension)
+        try await client.send(.tabs([BridgeTab(
+            tabID: 9, site: "youtubeMusic", title: "Other Song", artist: "Quiet Skies",
+            sampledAt: Date().timeIntervalSince1970 * 1000, state: .playing,
+            capabilities: [.playlists, .queue, .queueEdit, .volume, .clip]
+        )]))
+        try await waitFor { server.currentTabs.count == 1 }
+        #expect(await router.play(request) == .noExtension)
+        #expect(await router.playlists(on: .youtubeMusic) == nil)
+        #expect(await router.queue(on: .youtubeMusic) == nil)
+        #expect(await router.playQueueItem(1, on: .youtubeMusic) == false)
+        #expect(await router.removeQueueItem(1, on: .youtubeMusic) == false)
+        #expect(await router.volume(on: .youtubeMusic) == nil)
+        #expect(!router.hasVolume(on: .youtubeMusic))
+        await router.setVolume(0.3, on: .youtubeMusic)
+        #expect(await router.clip(ofVideo: "YTmusic_Id1") == nil)
+
+        // The first message on this socket must be the fallback from an
+        // installation with no Dock app. No real browser participates.
+        let fallback = BridgePlaybackRouter(server: server)
+        async let played = fallback.play(request)
+        guard case .request(let message) = try await client.receive() else { Issue.record("no request"); return }
+        #expect(message.kind == .play && message.tabID == 9 && message.site == "youtubeMusic")
+        try await client.send(.result(BridgeResult(id: message.id, ok: true, outcome: .started)))
+        #expect(await played == .started)
+    }
+
     @Test("The extension connects, reports a tab and takes a command")
     func roundTrip() async throws {
         let server = makeServer(base: base())

@@ -35,6 +35,18 @@ public struct HubConfiguration: Sendable, Equatable {
     /// takes over: a video opened in a browser does not replace Spotify.
     /// `nil` (Automatic): the most recent one wins.
     public var preferredSource: MusicSource?
+    public var youtubeMusic: YouTubeMusicPlayback
+
+    /// A selected web app may be idle, even when another browser is playing
+    /// the same service. That tab must never become the selected app.
+    public var pinsYouTubeMusicApp: Bool {
+        youtubeMusic.installed && (selection == .pinned(.youtubeMusic) || preferredSource == .youtubeMusic)
+    }
+
+    func accepts(_ player: PlayerID) -> Bool {
+        !pinsYouTubeMusicApp || player.source != .youtubeMusic || youtubeMusic.owns(player)
+    }
+
     public var startAtFifteenSeconds: Bool
     /// How long two sources must play together before Ahenk asks.
     public var conflictDelay: TimeInterval
@@ -45,6 +57,7 @@ public struct HubConfiguration: Sendable, Equatable {
         pauseOthersOnSwitch: Bool = true,
         ignoredSources: Set<MusicSource> = [],
         preferredSource: MusicSource? = nil,
+        youtubeMusic: YouTubeMusicPlayback = .init(),
         startAtFifteenSeconds: Bool = false,
         conflictDelay: TimeInterval = 3
     ) {
@@ -53,11 +66,12 @@ public struct HubConfiguration: Sendable, Equatable {
         self.pauseOthersOnSwitch = pauseOthersOnSwitch
         self.ignoredSources = ignoredSources
         self.preferredSource = preferredSource
+        self.youtubeMusic = youtubeMusic
         self.startAtFifteenSeconds = startAtFifteenSeconds
         self.conflictDelay = conflictDelay
     }
 
-    public init(sources: SourceSettings, player: PlayerSettings) {
+    public init(sources: SourceSettings, player: PlayerSettings, youtubeMusic: YouTubeMusicPlayback = .init()) {
         // A source chosen in the player's picker is the only one Ahenk
         // follows: a video in a browser never replaces it, playing or not.
         var selection = sources.selection
@@ -68,6 +82,7 @@ public struct HubConfiguration: Sendable, Equatable {
             pauseOthersOnSwitch: sources.pauseOthersOnSwitch,
             ignoredSources: sources.ignoredSources,
             preferredSource: player.listeningSource,
+            youtubeMusic: youtubeMusic,
             startAtFifteenSeconds: player.startAtFifteenSeconds
         )
     }

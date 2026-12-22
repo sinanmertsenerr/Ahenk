@@ -13,7 +13,9 @@ import AppKit
 ///   song's own ID (Continue Playing) or from `SpotifyTrackFinding`
 ///   (Spotify's own search page, read off screen, then a mapping service);
 ///   an unmatched song opens Spotify's search instead.
-/// - Music sites: through `BrowserPlaybackRouting` (the browser extension):
+/// - YouTube Music: the verified Safari Dock app when installed. The system
+///   player confirms audio. No tab is requested if the app declines a link.
+/// - Other music sites: through `BrowserPlaybackRouting` (the browser extension):
 ///   the site's tab searches for the pick and plays it (a tab of the site
 ///   opens when none is), its playlists play in the site's own order, its
 ///   queue and volume are read there. Without the extension the player says
@@ -32,6 +34,9 @@ import AppKit
 final class PlaybackRouter {
     enum Outcome: Equatable {
         case started
+        /// The web app accepted a watch URL. Only the matching Now Playing
+        /// session can tell the conductor that playback really started.
+        case requested
         /// The source's app shows the song; the user starts it there.
         case shown(String)
         /// Only the user can start this song (it would need a click in the
@@ -61,6 +66,19 @@ final class PlaybackRouter {
 
     var isDemo: Bool { demo != nil }
 
+    /// New picks always go to the installed Dock app. Auxiliary controls
+    /// on a manually playing browser tab remain available in Automatic.
+    func usesDockApp(for source: MusicSource) -> Bool {
+        !isDemo && source == .youtubeMusic && services.youtubeMusic.installed
+    }
+
+    func hasSiteControls(for source: MusicSource) -> Bool {
+        let configuration = services.hub.configuration
+        return configuration.youtubeMusic.allowsBridge(
+            for: source, active: services.hub.currentState.activeID, pinned: configuration.pinsYouTubeMusicApp
+        )
+    }
+
     /// How long the demo takes to start a song, when set (`--demo-scene
     /// loading` holds the loading state on screen with it).
     var demoStartDelay: TimeInterval?
@@ -89,6 +107,9 @@ final class PlaybackRouter {
         // one from elsewhere that the source is searched for by its title.
         let known = song.originID(in: source) != nil ? "by its own ID there" : "from \(song.origin?.source.rawValue ?? "the catalog"), found there by title"
         log.info("Playing \u{201C}\(song.title)\u{201D} in \(source.rawValue) (\(known))\(interactive ? "" : " (queue)")")
+        if usesDockApp(for: source) {
+            return await playInYouTubeMusic(song, interactive: interactive)
+        }
         switch source {
         case .appleMusic: return await playInMusic(song, context: context, interactive: interactive)
         case .spotify: return await playInSpotify(song, interactive: interactive)
@@ -96,6 +117,38 @@ final class PlaybackRouter {
         case .otherApp, .local: return .unavailable("This source cannot play songs from the catalog.".l10n)
         case .youtubeMusic, .soundCloud, .amazonMusic, .deezer, .tidal, .spotifyWeb, .youtube:
             return await playInBrowser(song, site: source)
+        }
+    }
+
+    private func playInYouTubeMusic(_ song: CatalogSong, interactive: Bool) async -> Outcome {
+        let destination = await YouTubeMusicPlayback.destination(
+            for: song, search: services.songSearch(for: .youtubeMusic), interactive: interactive
+        )
+        guard !Task.isCancelled else { return .needsUser }
+        switch destination {
+        case .watch(let url):
+            return await openYouTubeMusic(.track(url))
+        case .search(let url):
+            guard await DockYouTubeMusic.open(url) else { return dockFailure }
+            return .shown("Choose the song in YT Music to start playback.".l10n)
+        case nil:
+            return interactive ? .failed("No matching song was found in YT Music.".l10n) : .needsUser
+        }
+    }
+
+    private var dockFailure: Outcome {
+        .failed("The YT Music app could not open this link.".l10n)
+    }
+
+    func openYouTubeMusic(_ link: YouTubeMusicPlayback.Link) async -> Outcome {
+        guard usesDockApp(for: .youtubeMusic), !Task.isCancelled else { return dockFailure }
+        switch link {
+        case .track(let url):
+            guard await DockYouTubeMusic.open(url, activate: false) else { return dockFailure }
+            return .requested
+        case .playlist(let url):
+            guard await DockYouTubeMusic.open(url) else { return dockFailure }
+            return .shown("Press Play in YT Music to start this playlist.".l10n)
         }
     }
 
@@ -236,7 +289,7 @@ final class PlaybackRouter {
             return .shown(outdated
                 ? "Press Play on the site. The browser's Ahenk extension is out of date: reload it on the extensions page.".l10n
                 : "The site shows it now: press Play there.".l10n)
-        case .notFound, .failed where outdated:
+        case .notFound where outdated, .failed where outdated:
             if case .failed(let reason) = answer { log.notice("Browser playback failed: \(reason)") }
             return .failed("The browser's Ahenk extension is out of date: reload it on the extensions page.".l10n)
         case .notFound: return .failed(song ? "The site did not find this song.".l10n : "The site did not find this playlist.".l10n)
@@ -251,6 +304,11 @@ final class PlaybackRouter {
     /// A site's playlist plays in the site itself, from `index` on, in its
     /// own order (the site's queue carries on from there).
     func playSitePlaylist(_ playlist: CatalogPlaylist, from index: Int?, in source: MusicSource) async -> Outcome {
+        if usesDockApp(for: source) {
+            guard let (site, id) = BrowserPlaybackPolicy.parsePlaylistID(playlist.id), site == .youtubeMusic,
+                  let url = YouTubeMusicPlayback.playlistURL(id: id) else { return dockFailure }
+            return await openYouTubeMusic(.playlist(url))
+        }
         guard let bridge = services.browserPlayback else {
             return .unavailable("Playing on music sites needs the Ahenk browser extension.".l10n)
         }
@@ -267,16 +325,18 @@ final class PlaybackRouter {
 
     /// The queue of the site that plays (`nil`: not a site, or it shows none).
     func siteQueue(of source: MusicSource) async -> BrowserQueue? {
-        guard source.isSite, let bridge = services.browserPlayback else { return nil }
+        guard hasSiteControls(for: source), let bridge = services.browserPlayback else { return nil }
         return await bridge.queue(on: source)
     }
 
     func playSiteQueueItem(_ index: Int, in source: MusicSource) async -> Bool {
-        await services.browserPlayback?.playQueueItem(index, on: source) ?? false
+        guard hasSiteControls(for: source) else { return false }
+        return await services.browserPlayback?.playQueueItem(index, on: source) ?? false
     }
 
     func removeSiteQueueItem(_ index: Int, in source: MusicSource) async -> Bool {
-        await services.browserPlayback?.removeQueueItem(index, on: source) ?? false
+        guard hasSiteControls(for: source) else { return false }
+        return await services.browserPlayback?.removeQueueItem(index, on: source) ?? false
     }
 
     /// Launches the app in the background when it is not running and waits
@@ -321,6 +381,9 @@ final class PlaybackRouter {
         case .spotify:
             return .unavailable("The Spotify app does not share its playlists with other apps.".l10n)
         case .youtubeMusic, .soundCloud, .amazonMusic, .deezer, .tidal, .spotifyWeb, .youtube:
+            guard hasSiteControls(for: source) else {
+                return .unavailable("Paste a playlist link into Ahenk’s search field to open it in YT Music.".l10n)
+            }
             guard let bridge = services.browserPlayback, bridge.isConnected else {
                 return .unavailable("Playlists from music sites need the Ahenk browser extension.".l10n)
             }
@@ -344,6 +407,7 @@ final class PlaybackRouter {
             else { return [] }
             return MusicAppScripts.parsePlaylistSongs(value)
         default:
+            guard hasSiteControls(for: source) else { return [] }
             return await services.browserPlayback?.songs(ofPlaylist: playlist.id, on: source) ?? []
         }
     }
@@ -360,6 +424,7 @@ final class PlaybackRouter {
             guard case .success(let value) = await scripts.run(script) else { return nil }
             return MusicAppScripts.parseVolume(value)
         case .youtubeMusic, .soundCloud, .amazonMusic, .deezer, .tidal, .spotifyWeb, .youtube:
+            guard hasSiteControls(for: source) else { return nil }
             return await services.browserPlayback?.volume(on: source)
         case .otherApp, .local:
             return nil
@@ -375,6 +440,7 @@ final class PlaybackRouter {
             let script = source == .appleMusic ? MusicAppScripts.setVolumeScript(volume) : SpotifyAppScripts.setVolumeScript(volume)
             _ = await scripts.run(script)
         case .youtubeMusic, .soundCloud, .amazonMusic, .deezer, .tidal, .spotifyWeb, .youtube:
+            guard hasSiteControls(for: source) else { return }
             await services.browserPlayback?.setVolume(volume, on: source)
         case .otherApp, .local:
             break
@@ -387,7 +453,7 @@ final class PlaybackRouter {
         case .demo: demo != nil
         case .appleMusic, .spotify: services.statuses[source]?.hasFullAccess == true
         case .youtubeMusic, .soundCloud, .amazonMusic, .deezer, .tidal, .spotifyWeb, .youtube:
-            services.browserPlayback?.hasVolume(on: source) ?? false
+            hasSiteControls(for: source) && services.browserPlayback?.hasVolume(on: source) == true
         case .otherApp, .local: false
         }
     }

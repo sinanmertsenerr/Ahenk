@@ -37,6 +37,9 @@ struct SourcesPane: View {
                     ForEach([MusicSource.appleMusic, .spotify]) { source in
                         MusicAppRow(source: source, services: services)
                     }
+                    if let identifier = services.youtubeMusic.bundleIdentifiers.sorted().first {
+                        DockMusicRow(services: services, identifier: identifier)
+                    }
                     if let remote = services.spotifyRemote {
                         SpotifyRemoteRow(remote: remote)
                     }
@@ -127,10 +130,17 @@ struct SourcesPane: View {
             } header: {
                 Text("Browser Extension".l10n)
             } footer: {
-                Text("The extension reports YouTube Music, YouTube, Spotify, SoundCloud, Amazon Music, Deezer and TIDAL, and plays your picks, playlists and queue there.".l10n)
+                if services.youtubeMusic.installed {
+                    Text("YouTube Music opens in the Dock app. Other music sites can use the browser extension.".l10n)
+                } else {
+                    Text("The extension reports YouTube Music, YouTube, Spotify, SoundCloud, Amazon Music, Deezer and TIDAL, and plays your picks, playlists and queue there.".l10n)
+                }
             }
         }
-        .onAppear { services.refreshPermissions() }
+        .onAppear {
+            services.refreshYouTubeMusic(force: true)
+            services.refreshPermissions()
+        }
     }
 
     private var bridgeStatus: String {
@@ -170,6 +180,44 @@ struct SourcesPane: View {
                 settings.sources.ignoredSources.insert(source)
             }
         }
+    }
+}
+
+/// A Safari web app exposes its playback through macOS, without Automation.
+private struct DockMusicRow: View {
+    let services: NowPlayingServices
+    let identifier: String
+    @State private var opening = false
+    @State private var failed = false
+
+    var body: some View {
+        LabeledContent {
+            Button("Open YT Music".l10n) {
+                opening = true
+                Task {
+                    failed = !(await DockYouTubeMusic.open())
+                    opening = false
+                    if failed { services.refreshYouTubeMusic(force: true) }
+                }
+            }
+            .disabled(opening)
+        } label: {
+            HStack(spacing: 10) {
+                AppIcon(image: services.apps.icon(for: identifier))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(MusicSource.youtubeMusic.title)
+                    Text(status).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private var status: String {
+        if failed { return "Could not open YT Music.".l10n }
+        if let active = services.state.players.first(where: { services.youtubeMusic.owns($0.id) }) {
+            return active.isPlaying ? "Playing".l10n : "Paused".l10n
+        }
+        return "Songs open in the Dock app.".l10n
     }
 }
 

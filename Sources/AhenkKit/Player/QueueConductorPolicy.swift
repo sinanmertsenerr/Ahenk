@@ -5,6 +5,8 @@ public struct PlaybackAttempt: Hashable, Sendable {
     public var entryID: UUID
     public var song: CatalogSong
     public var source: MusicSource
+    /// A tab playing the identical song cannot confirm a Dock app request.
+    public let youtubeMusic: YouTubeMusicPlayback
     public var requestedAt: Date
     /// When the source was first seen playing it.
     public var confirmedAt: Date?
@@ -14,17 +16,22 @@ public struct PlaybackAttempt: Hashable, Sendable {
 
     public init(
         entryID: UUID, song: CatalogSong, source: MusicSource, requestedAt: Date, confirmedAt: Date? = nil,
-        startTimeout: TimeInterval = QueueConductorPolicy.startTimeout
+        startTimeout: TimeInterval = QueueConductorPolicy.startTimeout, youtubeMusic: YouTubeMusicPlayback = .init()
     ) {
         self.entryID = entryID
         self.song = song
         self.source = source
+        self.youtubeMusic = source == .youtubeMusic ? youtubeMusic : .init()
         self.requestedAt = requestedAt
         self.confirmedAt = confirmedAt
         self.startTimeout = max(0, startTimeout)
     }
 
     public var isConfirmed: Bool { confirmedAt != nil }
+
+    public func accepts(_ snapshot: NowPlayingSnapshot) -> Bool {
+        !youtubeMusic.installed || youtubeMusic.owns(PlayerID(snapshot: snapshot))
+    }
 }
 
 /// What the queue conductor should do after a change of what plays.
@@ -71,10 +78,12 @@ public enum QueueConductorPolicy {
     ) -> ConductorDecision {
         guard let attempt else { return .none }
         guard attempt.isConfirmed else {
-            if let snapshot, snapshot.isPlaying, SongMatching.matches(attempt.song, snapshot.track) { return .confirmed }
+            if let snapshot, snapshot.isPlaying, attempt.accepts(snapshot),
+               SongMatching.matches(attempt.song, snapshot.track) { return .confirmed }
             return now.timeIntervalSince(attempt.requestedAt) > attempt.startTimeout ? .startFailed : .none
         }
         guard let snapshot else { return .none }
+        guard attempt.accepts(snapshot) else { return .takenOver }
         if SongMatching.matches(attempt.song, snapshot.track) {
             let duration = snapshot.track.duration > 0 ? snapshot.track.duration : attempt.song.duration
             guard duration > 0, snapshot.isPositionKnown else { return .none }
@@ -99,7 +108,7 @@ public enum QueueConductorPolicy {
         guard attempt.isConfirmed else {
             return attempt.requestedAt.addingTimeInterval(attempt.startTimeout + 0.05)
         }
-        guard let snapshot, snapshot.isPlaying, snapshot.isPositionKnown,
+        guard let snapshot, snapshot.isPlaying, snapshot.isPositionKnown, attempt.accepts(snapshot),
               SongMatching.matches(attempt.song, snapshot.track)
         else { return nil }
         let duration = snapshot.track.duration > 0 ? snapshot.track.duration : attempt.song.duration

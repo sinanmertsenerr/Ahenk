@@ -89,6 +89,9 @@ struct SearchResultsView: View {
 
     var body: some View {
         switch model.search {
+        case .idle where model.youtubeMusicLink != nil:
+            WidgetMessage(symbol: "music.note.list", text: "YouTube Music link".l10n,
+                          actionTitle: "Open in YT Music".l10n) { model.submitSearch() }
         case .idle, .loading:
             WidgetMessage(text: "Searching…".l10n, isLoading: true)
         case .failed(let message):

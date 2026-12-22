@@ -15,15 +15,18 @@ public enum AppKind: Sendable, Equatable {
 /// Mac on top of the built-in list.
 public struct SourceResolver: Sendable, Equatable {
     public private(set) var browserBundleIdentifiers: Set<String>
+    public let youtubeMusic: YouTubeMusicPlayback
 
-    public init(additionalBrowsers: Set<String> = []) {
+    public init(additionalBrowsers: Set<String> = [], youtubeMusic: YouTubeMusicPlayback = .init()) {
         browserBundleIdentifiers = KnownApps.browsers.union(additionalBrowsers)
+        self.youtubeMusic = youtubeMusic
     }
 
     public static let standard = SourceResolver()
 
     public func kind(of bundleIdentifier: String?) -> AppKind {
         guard let id = bundleIdentifier, !id.isEmpty else { return .other }
+        if youtubeMusic.owns(id) { return .musicApp(.youtubeMusic) }
         if let source = KnownApps.musicApps[id] { return .musicApp(source) }
         if isBrowser(id) { return .browser }
         if KnownApps.videoPlayers.contains(id) { return .videoPlayer }
@@ -34,6 +37,7 @@ public struct SourceResolver: Sendable, Equatable {
     /// Browsers, their installed web apps (`com.google.Chrome.app.…`) and
     /// Safari's web apps (`com.apple.Safari.WebApp.…`).
     public func isBrowser(_ bundleIdentifier: String) -> Bool {
+        if youtubeMusic.owns(bundleIdentifier) { return false }
         if browserBundleIdentifiers.contains(bundleIdentifier) { return true }
         if bundleIdentifier.hasPrefix("com.apple.Safari.WebApp.") { return true }
         if let range = bundleIdentifier.range(of: ".app.") {

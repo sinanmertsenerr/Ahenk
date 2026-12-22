@@ -131,7 +131,8 @@ public struct HubCore: Sendable {
     /// The provider that should carry out `command` on `player`: the most
     /// authoritative one whose report supports it.
     public func provider(for command: PlaybackCommand, on player: PlayerID) -> String? {
-        candidates(for: player).first { $0.snapshot.capabilities.supports(command) }?.provider
+        guard configuration.accepts(player) else { return nil }
+        return candidates(for: player).first { $0.snapshot.capabilities.supports(command) }?.provider
     }
 
     /// Providers that currently describe `player`, most authoritative first.
@@ -167,7 +168,7 @@ public struct HubCore: Sendable {
 
         var players: [HubPlayer] = []
         var present = Set<PlayerID>()
-        for (id, entries) in grouped where !configuration.ignoredSources.contains(id.source) {
+        for (id, entries) in grouped where !configuration.ignoredSources.contains(id.source) && configuration.accepts(id) {
             let sorted = entries.sorted { ordered($0.provider, $1.provider) }
             var merged = Self.merge(sorted.map(\.snapshot))
             if let expectation = expectations[id] {

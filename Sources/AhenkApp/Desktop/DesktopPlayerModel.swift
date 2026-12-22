@@ -221,7 +221,8 @@ final class DesktopPlayerModel {
         tasks.append(Task { [weak self] in
             for await items in store.changes() {
                 guard let self else { return }
-                let songs = items.map { CatalogSong(playing: $0.track) }
+                let target = self.services.youtubeMusic
+                let songs = items.map(target.recentSong)
                 if songs != self.recent {
                     self.recent = songs
                     if self.artist == nil, nowPlaying.snapshot == nil { self.trackChanged(nil) }
@@ -281,6 +282,7 @@ final class DesktopPlayerModel {
     /// previous source" on, the other sources pause.
     func choose(_ source: MusicSource?) {
         let previous = listeningSource
+        if source == .youtubeMusic { services.refreshYouTubeMusic(force: true) }
         settings.player.listeningSource = source
         let current = listeningSource
         if current != previous, settings.sources.pauseOthersOnSwitch, !router.isDemo {
@@ -292,7 +294,11 @@ final class DesktopPlayerModel {
     }
 
     private func sourceChanged() {
+        if conductor.attempt?.youtubeMusic.installed == true, listeningSource != .youtubeMusic {
+            conductor.release()
+        }
         if case .playlist = listSelection { listSelection = .continuePlaying }
+        refreshSiteQueue()
         refreshPlaylists()
         if isSearching { queryChanged() }
     }
@@ -311,7 +317,7 @@ final class DesktopPlayerModel {
     /// playing site's. A music app such as Spotify keeps its queue to
     /// itself, so the queue button is hidden while one plays by itself.
     var hasQueueToShow: Bool {
-        conductor.isActive || isLocalCurrent || snapshot?.track.source.isSite == true
+        conductor.isActive || isLocalCurrent || snapshot.map { router.hasSiteControls(for: $0.track.source) } == true
     }
 
     /// The song that is starting (the bar shows it while it loads).
@@ -333,7 +339,9 @@ final class DesktopPlayerModel {
         clearStatus()
         Task { [weak self] in
             guard let self, await self.services.performed(command) == false, !self.isPlaying else { return }
-            self.show(PlayerStatus(text: "The browser did not start the song.".l10n, kind: .problem))
+            let isDockApp = self.snapshot.map { self.services.youtubeMusic.owns(PlayerID(snapshot: $0)) } == true
+            let message = isDockApp ? "YT Music did not resume playback.".l10n : "The browser did not start the song.".l10n
+            self.show(PlayerStatus(text: message, kind: .problem))
         }
     }
 
@@ -454,7 +462,8 @@ final class DesktopPlayerModel {
         }
         if settings.sources.pauseOthersOnSwitch { local?.pause() }
         // A music site's playlist plays in the site, in its own order.
-        if case .playlist(let id, let name) = context, PlaybackRouter.isSitePlaylist(CatalogPlaylist(id: id, name: name)) {
+        if case .playlist(let id, let name) = context, !router.usesDockApp(for: listeningSource),
+           PlaybackRouter.isSitePlaylist(CatalogPlaylist(id: id, name: name)) {
             let source = listeningSource
             Task { [weak self] in
                 guard let self else { return }
@@ -470,6 +479,7 @@ final class DesktopPlayerModel {
     private func report(_ outcome: PlaybackRouter.Outcome) {
         switch outcome {
         case .started, .needsUser: break
+        case .requested: show(PlayerStatus(text: "Sent to YT Music.".l10n, kind: .info))
         case .shown(let message): show(PlayerStatus(text: message, kind: .info))
         case .unavailable(let message), .failed(let message): show(PlayerStatus(text: message, kind: .problem))
         }
@@ -481,7 +491,8 @@ final class DesktopPlayerModel {
     /// Ahenk's own queue is not playing.
     func refreshSiteQueue() {
         siteQueueTask?.cancel()
-        guard isQueueOpen, !conductor.isActive, let source = nowPlaying.snapshot?.track.source, source.isSite else {
+        guard isQueueOpen, !conductor.isActive, let source = nowPlaying.snapshot?.track.source,
+              router.hasSiteControls(for: source) else {
             if siteQueue != nil { siteQueue = nil }
             return
         }
@@ -952,9 +963,26 @@ final class DesktopPlayerModel {
         onReleaseKeyboard?()
     }
 
+    /// Link searches are local. Typing or pasting alone never launches an app.
+    var youtubeMusicLink: YouTubeMusicPlayback.Link? {
+        guard router.usesDockApp(for: listeningSource) else { return nil }
+        return YouTubeMusicPlayback.link(query)
+    }
+
     /// Return in the field: plays the best match (a song or a video), else
     /// the first song found, else the first video.
     func submitSearch() {
+        if let link = youtubeMusicLink {
+            conductor.release()
+            if settings.sources.pauseOthersOnSwitch { local?.pause() }
+            clearSearch()
+            Task { [weak self] in
+                guard let self else { return }
+                let result = await self.router.openYouTubeMusic(link)
+                self.report(result)
+            }
+            return
+        }
         guard let first = search.value?.firstPlayable else { return }
         play([first], at: 0, context: .search)
         onReleaseKeyboard?()
@@ -976,7 +1004,7 @@ final class DesktopPlayerModel {
     private func queryChanged() {
         searchTask?.cancel()
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !term.isEmpty else {
+        guard !term.isEmpty, youtubeMusicLink == nil else {
             search = .idle
             return
         }

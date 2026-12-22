@@ -7,6 +7,7 @@ import os
 public final class BridgePlaybackRouter: BrowserPlaybackRouting, @unchecked Sendable {
     // Safety: `server` is Sendable; `playlistURLs` is behind its lock.
     private let server: BrowserBridgeServer
+    private let canUseSite: @Sendable (MusicSource, BrowserPlaybackPolicy.Intent) -> Bool
     private let playlistURLs = OSAllocatedUnfairLock<[String: String]>(initialState: [:])
     private static let log = AhenkLogger(category: "bridge")
 
@@ -14,8 +15,12 @@ public final class BridgePlaybackRouter: BrowserPlaybackRouting, @unchecked Send
     public static let playTimeout: TimeInterval = 25
     public static let readTimeout: TimeInterval = 10
 
-    public init(server: BrowserBridgeServer) {
+    public init(
+        server: BrowserBridgeServer,
+        canUseSite: @escaping @Sendable (MusicSource, BrowserPlaybackPolicy.Intent) -> Bool = { _, _ in true }
+    ) {
         self.server = server
+        self.canUseSite = canUseSite
     }
 
     public var isConnected: Bool { !server.connectedBrowsers.isEmpty }
@@ -24,8 +29,9 @@ public final class BridgePlaybackRouter: BrowserPlaybackRouting, @unchecked Send
         server.connectedBrowsers.contains { ExtensionVersion.needsReload(reported: $0.extensionVersion) }
     }
 
-    private func route(for site: MusicSource) -> BrowserPlaybackPolicy.Route {
-        BrowserPlaybackPolicy.route(for: site, tabs: server.currentTabs, connections: server.connectedBrowsers.map(\.id))
+    private func route(for site: MusicSource, intent: BrowserPlaybackPolicy.Intent = .controls) -> BrowserPlaybackPolicy.Route {
+        guard canUseSite(site, intent) else { return .noExtension }
+        return BrowserPlaybackPolicy.route(for: site, tabs: server.currentTabs, connections: server.connectedBrowsers.map(\.id))
     }
 
     // MARK: Playing a pick
@@ -34,7 +40,7 @@ public final class BridgePlaybackRouter: BrowserPlaybackRouting, @unchecked Send
         guard let site = BrowserSite(source: request.site) else { return .failed("not a music site") }
         let song = BrowserPlaybackPolicy.bridgeSong(request.song, on: request.site, spotifyTrackID: request.spotifyTrackID)
         let target: (connection: Int, tabID: Int?)
-        switch route(for: request.site) {
+        switch route(for: request.site, intent: .pick) {
         case .noExtension: return .noExtension
         case .tab(let connection, let tabID): target = (connection, tabID)
         case .newTab(let connection): target = (connection, nil)
@@ -87,7 +93,7 @@ public final class BridgePlaybackRouter: BrowserPlaybackRouting, @unchecked Send
     public func playPlaylist(_ id: String, from index: Int?, on source: MusicSource) async -> BrowserPlayOutcome {
         guard let (site, ownID) = BrowserPlaybackPolicy.parsePlaylistID(id), site.source == source else { return .notFound }
         let target: (connection: Int, tabID: Int?)
-        switch route(for: source) {
+        switch route(for: source, intent: .pick) {
         case .noExtension: return .noExtension
         case .tab(let connection, let tabID): target = (connection, tabID)
         case .newTab(let connection): target = (connection, nil)
@@ -108,7 +114,7 @@ public final class BridgePlaybackRouter: BrowserPlaybackRouting, @unchecked Send
     /// `nil`: no such tab, or the site pairs the video with no song for
     /// this listener.
     public func clip(ofVideo videoID: String) async -> BridgeClip? {
-        guard BrowserSite.youtubeVideoID(videoID) == videoID else { return nil }
+        guard canUseSite(.youtubeMusic, .captions), BrowserSite.youtubeVideoID(videoID) == videoID else { return nil }
         let tabs = server.currentTabs.filter { $0.site == .youtubeMusic && $0.bridgeCapabilities.contains(.clip) && $0.browserTabID != nil && $0.connectionID != nil }
         guard let tab = BrowserPlaybackPolicy.tab(for: .youtubeMusic, among: tabs), let connection = tab.connectionID, let tabID = tab.browserTabID else { return nil }
         let result = await server.request({ id in
@@ -124,7 +130,9 @@ public final class BridgePlaybackRouter: BrowserPlaybackRouting, @unchecked Send
     public func videoWords(inTab tabID: Int?, videoID: String) async -> [RecognizedWord]? {
         guard BrowserSite.youtubeVideoID(videoID) == videoID else { return nil }
         if let words = wordsCache.withLock({ $0[videoID] }) { return words.isEmpty ? nil : words }
-        let tabs = server.currentTabs.filter { $0.site == .youtubeMusic || $0.site == .youtube }
+        let tabs = server.currentTabs.filter {
+            ($0.site == .youtubeMusic || $0.site == .youtube) && canUseSite($0.site, .captions)
+        }
         let tab = tabID.flatMap { wanted in tabs.first { $0.browserTabID == wanted } }
             ?? BrowserPlaybackPolicy.tab(for: .youtubeMusic, among: tabs)
             ?? BrowserPlaybackPolicy.tab(for: .youtube, among: tabs)
@@ -187,7 +195,7 @@ public final class BridgePlaybackRouter: BrowserPlaybackRouting, @unchecked Send
     }
 
     public func hasVolume(on source: MusicSource) -> Bool {
-        guard let tab = BrowserPlaybackPolicy.tab(for: source, among: server.currentTabs) else { return false }
+        guard canUseSite(source, .controls), let tab = BrowserPlaybackPolicy.tab(for: source, among: server.currentTabs) else { return false }
         return tab.bridgeCapabilities.contains(.volume)
     }
 
