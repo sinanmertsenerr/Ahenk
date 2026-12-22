@@ -37,7 +37,8 @@ struct SourcesPane: View {
                     ForEach([MusicSource.appleMusic, .spotify]) { source in
                         MusicAppRow(source: source, services: services)
                     }
-                    if let identifier = services.youtubeMusic.bundleIdentifiers.sorted().first {
+                    if let identifier = services.youtubeMusic.bridgeBundleIdentifiers.sorted().first
+                        ?? services.youtubeMusic.bundleIdentifiers.sorted().first {
                         DockMusicRow(services: services, identifier: identifier)
                     }
                     if let remote = services.spotifyRemote {
@@ -130,7 +131,7 @@ struct SourcesPane: View {
             } header: {
                 Text("Browser Extension".l10n)
             } footer: {
-                if services.youtubeMusic.installed {
+                if services.youtubeMusic.installed && !services.youtubeMusic.hasBridgeCapableApp {
                     Text("YouTube Music opens in the Dock app. Other music sites can use the browser extension.".l10n)
                 } else {
                     Text("The extension reports YouTube Music, YouTube, Spotify, SoundCloud, Amazon Music, Deezer and TIDAL, and plays your picks, playlists and queue there.".l10n)

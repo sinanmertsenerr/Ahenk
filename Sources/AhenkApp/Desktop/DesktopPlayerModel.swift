@@ -462,7 +462,8 @@ final class DesktopPlayerModel {
         }
         if settings.sources.pauseOthersOnSwitch { local?.pause() }
         // A music site's playlist plays in the site, in its own order.
-        if case .playlist(let id, let name) = context, !router.usesDockApp(for: listeningSource),
+        if case .playlist(let id, let name) = context,
+           (!router.usesDockApp(for: listeningSource) || router.hasSiteControls(for: listeningSource)),
            PlaybackRouter.isSitePlaylist(CatalogPlaylist(id: id, name: name)) {
             let source = listeningSource
             Task { [weak self] in

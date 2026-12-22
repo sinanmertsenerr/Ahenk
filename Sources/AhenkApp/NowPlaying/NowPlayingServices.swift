@@ -144,13 +144,13 @@ final class NowPlayingServices {
         self.bridgeServer = bridgeServer
         self.siteLyrics = siteLyrics
         self.browserPlayback = bridgeServer.map { server in
-            BridgePlaybackRouter(server: server) { source, intent in
-                guard source == .youtubeMusic || intent == .captions else { return true }
+            BridgePlaybackRouter(server: server, access: { source, intent in
+                guard source == .youtubeMusic || intent == .captions else { return .anyBrowser }
                 let configuration = hub.configuration
-                return configuration.youtubeMusic.allowsBridge(
+                return configuration.youtubeMusic.allowedBridgeBundles(
                     for: source, intent: intent, active: hub.currentState.activeID, pinned: configuration.pinsYouTubeMusicApp
                 )
-            }
+            })
         }
         if let appleMusic, let spotify {
             bridge = MusicNotificationBridge(appleMusic: appleMusic, spotify: spotify)
@@ -161,7 +161,10 @@ final class NowPlayingServices {
     /// Every real source. `features` is the audio engine's store.
     static func live(settings: AppSettings, features: any AudioFeatureSource, local: (any LocalPlaybackEngine)? = nil) -> NowPlayingServices {
         let resolver = ResolverBox()
-        let youtubeMusic = YouTubeMusicPlayback(bundleIdentifiers: DockYouTubeMusic.bundleIdentifiers)
+        let youtubeMusic = YouTubeMusicPlayback(
+            bundleIdentifiers: DockYouTubeMusic.bundleIdentifiers,
+            bridgeBundleIdentifiers: DockYouTubeMusic.bridgeCapableBundleIdentifiers
+        )
         resolver.update(SourceResolver(youtubeMusic: youtubeMusic))
         let mediaRemote = AdapterLocator.invocation().map { invocation in
             MediaRemoteProvider(adapter: MediaRemoteAdapter(invocation: invocation), resolver: { resolver.resolver })
@@ -345,7 +348,10 @@ final class NowPlayingServices {
     func refreshYouTubeMusic(force: Bool = false) {
         guard !isDemo else { return }
         if force { _ = DockYouTubeMusic.refreshInstallation() }
-        let target = YouTubeMusicPlayback(bundleIdentifiers: DockYouTubeMusic.bundleIdentifiers)
+        let target = YouTubeMusicPlayback(
+            bundleIdentifiers: DockYouTubeMusic.bundleIdentifiers,
+            bridgeBundleIdentifiers: DockYouTubeMusic.bridgeCapableBundleIdentifiers
+        )
         guard target != youtubeMusic else { return }
         var next = hub.configuration
         next.youtubeMusic = target

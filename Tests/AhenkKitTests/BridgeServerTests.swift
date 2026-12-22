@@ -229,4 +229,136 @@ struct BridgeServerTests {
         #expect(items.upNext.map(\.song.title) == ["Quiet Engines"] && items.canRemove == false)
         #expect(items.items[1].song.origin?.id == "spotify:track:AhenkMockTrackSpotify2")
     }
+
+    @Test("Search Web App scopes YouTube Music bridge traffic exclusively to its own connection without bleeding into Search or Chrome")
+    func searchWebAppBridgeScoping() async throws {
+        let webAppID = "com.officecommun.search.webapp.9B7E1C44-2D8F-4A12-8C31-5E9F0A7B2C11"
+        let server = makeServer(base: base(), identify: { _, _, hello in
+            if hello.profile == "webapp" {
+                return BridgeBrowserProcess(processIdentifier: 801, bundleIdentifier: webAppID)
+            }
+            return BridgeBrowserProcess(processIdentifier: 351, bundleIdentifier: KnownApps.search)
+        })
+        server.start()
+        defer { server.stop() }
+        let port = try await port(of: server)
+
+        // Connect regular Search first with a playing YouTube Music tab and a SoundCloud tab.
+        let searchClient = BridgeLoopbackClient(port: port, origin: BridgeLoopbackClient.extensionOrigin)
+        defer { searchClient.close() }
+        _ = try await searchClient.greet(profile: "regular-search", browser: "Search")
+        let nowMs = Date().timeIntervalSince1970 * 1000
+        try await searchClient.send(.tabs([
+            BridgeTab(
+                tabID: 10, site: "youtubeMusic", title: "Regular Browser Song", artist: "Quiet Skies",
+                sampledAt: nowMs, state: .playing,
+                capabilities: [.playlists, .queue, .queueEdit, .volume, .clip]
+            ),
+            BridgeTab(
+                tabID: 11, site: "soundCloud", title: "Harbor Wind", artist: "Kestrel",
+                sampledAt: nowMs, state: .paused,
+                capabilities: [.playlists, .queue, .volume]
+            ),
+        ]))
+        try await waitFor { server.currentTabs.count == 2 }
+
+        let ytm = YouTubeMusicPlayback(bundleIdentifiers: [webAppID])
+        let pinnedRouter = BridgePlaybackRouter(server: server, access: { site, intent in
+            ytm.allowedBridgeBundles(for: site, intent: intent, active: nil, pinned: true)
+        })
+
+        // Before Search Web App connects, YT Music requests NEVER touch regular Search.
+        let song = CatalogSong(id: "youtubeMusic:YTmusic_Id1", title: "Lake Aurora", artistName: "North Garden")
+        let request = BrowserPlayRequest(site: .youtubeMusic, song: song)
+        #expect(await pinnedRouter.play(request) == .noExtension)
+        #expect(await pinnedRouter.playPlaylist("site:youtubeMusic:PL123", from: nil, on: .youtubeMusic) == .noExtension)
+        #expect(await pinnedRouter.playlists(on: .youtubeMusic) == nil)
+        #expect(await pinnedRouter.queue(on: .youtubeMusic) == nil)
+        #expect(await pinnedRouter.volume(on: .youtubeMusic) == nil)
+        #expect(!pinnedRouter.hasVolume(on: .youtubeMusic))
+        #expect(await pinnedRouter.clip(ofVideo: "YTmusic_Id1") == nil)
+        #expect(await pinnedRouter.videoWords(inTab: nil, videoID: "YTmusic_Id1") == nil)
+
+        // Other music sites (SoundCloud) in regular Search remain accessible.
+        async let scLists = pinnedRouter.playlists(on: .soundCloud)
+        guard case .request(let scReq) = try await searchClient.receive() else { Issue.record("expected soundCloud request on regular Search"); return }
+        #expect(scReq.kind == .playlists && scReq.site == "soundCloud" && scReq.tabID == 11)
+        try await searchClient.send(.result(BridgeResult(id: scReq.id, ok: true, playlists: [
+            BridgePlaylist(id: "sc1", name: "Coastline", url: "https://soundcloud.com/sets/sc1", songCount: 2),
+        ])))
+        #expect((await scLists)?.map(\.name) == ["Coastline"])
+
+        // Now connect Search Web App with its own YouTube Music tab.
+        let webAppClient = BridgeLoopbackClient(port: port, origin: BridgeLoopbackClient.extensionOrigin)
+        defer { webAppClient.close() }
+        _ = try await webAppClient.greet(profile: "webapp", browser: "Search")
+        try await webAppClient.send(.tabs([
+            BridgeTab(
+                tabID: 42, site: "youtubeMusic", title: "Lake Aurora", artist: "North Garden",
+                sampledAt: nowMs, state: .paused,
+                capabilities: [.playlists, .queue, .queueEdit, .volume, .clip]
+            ),
+        ]))
+        try await waitFor { server.currentTabs.count == 3 }
+        #expect(pinnedRouter.hasVolume(on: .youtubeMusic))
+
+        // play, playlists, queue, clip, and videoWords ALL route strictly to Search Web App (tab 42), never Search (tab 10).
+        async let played = pinnedRouter.play(request)
+        guard case .request(let playReq) = try await webAppClient.receive() else { Issue.record("expected play on web app"); return }
+        #expect(playReq.kind == .play && playReq.tabID == 42 && playReq.site == "youtubeMusic")
+        try await webAppClient.send(.result(BridgeResult(id: playReq.id, ok: true, outcome: .started)))
+        #expect(await played == .started)
+
+        async let clip = pinnedRouter.clip(ofVideo: "YTmusic_Id1")
+        guard case .request(let clipReq) = try await webAppClient.receive() else { Issue.record("expected clip on web app"); return }
+        #expect(clipReq.kind == .clip && clipReq.tabID == 42 && clipReq.videoID == "YTmusic_Id1")
+        try await webAppClient.send(.result(BridgeResult(
+            id: clipReq.id, ok: true,
+            clip: BridgeClip(videoID: "YTmusic_Id1", songID: "SongAudio01", segments: [BridgeClip.Segment(video: 12, song: 0, duration: 180)])
+        )))
+        #expect(await clip?.videoID == "YTmusic_Id1")
+
+        async let ytmLists = pinnedRouter.playlists(on: .youtubeMusic)
+        guard case .request(let plReq) = try await webAppClient.receive() else { Issue.record("expected playlists on web app"); return }
+        #expect(plReq.kind == .playlists && plReq.tabID == 42)
+        try await webAppClient.send(.result(BridgeResult(id: plReq.id, ok: true, playlists: [
+            BridgePlaylist(id: "PLapp1", name: "App Mix", url: "https://music.youtube.com/playlist?list=PLapp1", songCount: 5),
+        ])))
+        #expect((await ytmLists)?.map(\.id) == ["site:youtubeMusic:PLapp1"])
+
+        async let ytmQueue = pinnedRouter.queue(on: .youtubeMusic)
+        guard case .request(let qReq) = try await webAppClient.receive() else { Issue.record("expected queue on web app"); return }
+        #expect(qReq.kind == .queue && qReq.tabID == 42)
+        try await webAppClient.send(.result(BridgeResult(id: qReq.id, ok: true, queue: [
+            BridgeQueueItem(index: 0, song: BridgeSong(title: "Lake Aurora", artist: "North Garden"), isCurrent: true),
+            BridgeQueueItem(index: 1, song: BridgeSong(title: "Next Wave", artist: "North Garden"), isCurrent: false),
+        ])))
+        #expect((await ytmQueue)?.upNext.map(\.song.title) == ["Next Wave"])
+
+        async let words = pinnedRouter.videoWords(inTab: nil, videoID: "YTmusic_Id1")
+        guard case .request(let capReq) = try await webAppClient.receive() else { Issue.record("expected captions on web app"); return }
+        #expect(capReq.kind == .captions && capReq.tabID == 42 && capReq.videoID == "YTmusic_Id1")
+        try await webAppClient.send(.result(BridgeResult(
+            id: capReq.id, ok: true,
+            captions: [BridgeLyricLine(start: 1.0, end: 2.5, text: "Lake Aurora")]
+        )))
+        #expect((await words)?.map(\.text) == ["Lake Aurora"])
+
+        // Automatic mode with regular Search active: controls stay on regular Search (tab 10), picks still go to Search Web App (tab 42).
+        let activeSearch = PlayerID(source: .youtubeMusic, bundleIdentifier: KnownApps.search, instance: "regular-search/10")
+        let autoRouter = BridgePlaybackRouter(server: server, access: { site, intent in
+            ytm.allowedBridgeBundles(for: site, intent: intent, active: activeSearch, pinned: false)
+        })
+        async let autoVolume = autoRouter.volume(on: .youtubeMusic)
+        guard case .request(let volReq) = try await searchClient.receive() else { Issue.record("expected volume on regular Search"); return }
+        #expect(volReq.kind == .volume && volReq.tabID == 10)
+        try await searchClient.send(.result(BridgeResult(id: volReq.id, ok: true, volume: 0.65)))
+        #expect(await autoVolume == 0.65)
+
+        async let autoPick = autoRouter.play(request)
+        guard case .request(let autoPlayReq) = try await webAppClient.receive() else { Issue.record("expected pick on web app"); return }
+        #expect(autoPlayReq.kind == .play && autoPlayReq.tabID == 42)
+        try await webAppClient.send(.result(BridgeResult(id: autoPlayReq.id, ok: true, outcome: .started)))
+        #expect(await autoPick == .started)
+    }
 }

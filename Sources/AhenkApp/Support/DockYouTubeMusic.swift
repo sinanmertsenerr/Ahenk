@@ -1,15 +1,13 @@
+import AhenkKit
 import AppKit
 
-/// Both apps use the same standalone Safari installation. Discover its UUID
-/// from the public app bundle; never open a URL through the default browser.
+/// Discovers and opens standalone YouTube Music web apps (Search Web Apps and
+/// Safari Web Apps) from their verified bundles; never opens a URL through
+/// the default browser.
 @MainActor
 enum DockYouTubeMusic {
-    struct Installation: Equatable {
-        let url: URL
-        let identifier: String
-    }
+    typealias Installation = YouTubeMusicWebApp.Installation
 
-    private static let webApp = "com.apple.Safari.WebApp"
     private static let roots = [
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications", isDirectory: true),
         URL(fileURLWithPath: "/Applications", isDirectory: true)
@@ -20,6 +18,16 @@ enum DockYouTubeMusic {
     private static var recent: (fingerprint: Int, pid: pid_t, until: ContinuousClock.Instant)?
 
     static var bundleIdentifiers: Set<String> { Set(installations().map(\.identifier)) }
+    static var bridgeCapableBundleIdentifiers: Set<String> {
+        Set(installations().filter { $0.kind == .searchWebApp }.map(\.identifier))
+    }
+    /// Verified identifiers ordered with Search Web Apps before Safari Web Apps.
+    static var preferredBundleIdentifiers: [String] {
+        let apps = installations()
+        let search = apps.filter { $0.kind == .searchWebApp }.map(\.identifier).sorted()
+        let safari = apps.filter { $0.kind == .safariWebApp }.map(\.identifier).sorted()
+        return search + safari
+    }
     static var isInstalled: Bool { !installations().isEmpty }
 
     static func refreshInstallation() -> Bool { !installations(refresh: true).isEmpty }
@@ -39,90 +47,22 @@ enum DockYouTubeMusic {
         }
     }
 
-    /// Roots are ordered user-first. Names are only a tie breaker; Safari lets
-    /// the owner rename an installed web app without changing its identity.
+    /// Roots are ordered user-first. Names are only a tie breaker; web apps
+    /// may be renamed without changing their identity.
     static func discover(in roots: [URL], registered: (String, URL) -> Bool) -> [Installation] {
-        let files = FileManager.default
-        var result: [Installation] = []
-        for root in roots {
-            guard let children = try? files.contentsOfDirectory(
-                at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
-            ) else { continue }
-            for app in children.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
-                where app.pathExtension.lowercased() == "app" {
-                guard let install = installation(at: app, registered: registered),
-                      !result.contains(where: { $0.identifier == install.identifier })
-                else { continue }
-                result.append(install)
-            }
-        }
-        return result
+        YouTubeMusicWebApp.discover(in: roots, registered: registered)
     }
 
     private static func installation(at app: URL, registered: (String, URL) -> Bool) -> Installation? {
-        // Safari's template has no executable of its own. Skip ordinary apps
-        // without parsing their plists, and never follow aliases out of a root.
-        let plist = app.appendingPathComponent("Contents/Info.plist", isDirectory: false)
-        guard !FileManager.default.fileExists(atPath: app.appendingPathComponent("Contents/MacOS", isDirectory: true).path),
-              plist.resolvingSymlinksInPath().path == plist.standardizedFileURL.path,
-              let data = try? Data(contentsOf: plist),
-              let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
-              let identifier = verifiedIdentifier(in: info), registered(identifier, app)
-        else { return nil }
-        return Installation(url: app, identifier: identifier)
+        YouTubeMusicWebApp.installation(at: app, registered: registered)
     }
 
     static func verifiedIdentifier(in info: [String: Any]) -> String? {
-        guard info["LSTemplateApplication"] as? Bool == true, info["CFBundleExecutable"] == nil,
-              let parameters = info["LSTemplateApplicationParameters"] as? [String: Any],
-              parameters["CFBundleIdentifier"] as? String == webApp,
-              let suffix = parameters["TemplateAppUUID"] as? String, UUID(uuidString: suffix) != nil,
-              let id = info["CFBundleIdentifier"] as? String, id == webApp + "." + suffix,
-              let address = info["WKManifestURL"] as? String, let manifestURL = URL(string: address),
-              let source = components(manifestURL), source.percentEncodedPath == "/manifest.webmanifest",
-              source.percentEncodedQuery == nil,
-              let manifest = info["Manifest"] as? [String: Any],
-              let start = manifest["start_url"] as? String, let startURL = URL(string: start),
-              let home = components(startURL), isRoot(home),
-              home.percentEncodedQuery == nil || home.percentEncodedQuery == "source=pwa"
-        else { return nil }
-        if let scope = manifest["scope"] {
-            guard let value = scope as? String,
-                  value == "/" || value == "https://music.youtube.com/" else { return nil }
-        }
-        return id
-    }
-
-    private static func components(_ url: URL) -> URLComponents? {
-        guard url.baseURL == nil, let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              parts.scheme?.lowercased() == "https", parts.percentEncodedHost?.lowercased() == "music.youtube.com",
-              parts.user == nil, parts.password == nil, parts.port == nil, parts.fragment == nil,
-              url.absoluteString.dropFirst("https://".count).prefix(while: { !"/?#".contains($0) })
-                .lowercased() == "music.youtube.com"
-        else { return nil }
-        return parts
-    }
-
-    private static func isRoot(_ parts: URLComponents) -> Bool {
-        parts.percentEncodedPath.isEmpty || parts.percentEncodedPath == "/"
+        YouTubeMusicWebApp.verifiedIdentifier(in: info)
     }
 
     static func accepts(_ url: URL) -> Bool {
-        guard let parts = components(url) else { return false }
-        if isRoot(parts) { return parts.percentEncodedQuery == nil }
-        guard let items = parts.queryItems, items.count == 1,
-              let item = items.first, let value = item.value, !value.isEmpty else { return false }
-        switch (parts.percentEncodedPath, item.name) {
-        case ("/watch", "v"), ("/playlist", "list"):
-            guard item.name != "v" || value.utf8.count == 11 else { return false }
-            return value.unicodeScalars.allSatisfy { scalar in
-                scalar.isASCII && (CharacterSet.alphanumerics.contains(scalar) || scalar == "-" || scalar == "_")
-            }
-        case ("/search", "q"):
-            return !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                && !value.unicodeScalars.contains { $0.properties.generalCategory == .control }
-        default: return false
-        }
+        YouTubeMusicWebApp.accepts(url)
     }
 
     /// True means the request was accepted by the selected installation.
@@ -148,8 +88,11 @@ enum DockYouTubeMusic {
                     && $0.bundleURL?.standardizedFileURL.path == app.url.standardizedFileURL.path
             }
         }
-        guard let chosen = apps.first(where: { instance($0)?.isActive == true })
-                ?? apps.first(where: { instance($0) != nil }) ?? apps.first,
+        guard let chosen = YouTubeMusicWebApp.preferredInstallation(
+                from: apps,
+                isActive: { instance($0)?.isActive == true },
+                isRunning: { instance($0) != nil }
+              ),
               installation(at: chosen.url, registered: registered) == chosen
         else {
             cache = nil

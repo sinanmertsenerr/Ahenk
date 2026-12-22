@@ -34,12 +34,14 @@ public struct SourceResolver: Sendable, Equatable {
         return .other
     }
 
-    /// Browsers, their installed web apps (`com.google.Chrome.app.…`) and
-    /// Safari's web apps (`com.apple.Safari.WebApp.…`).
+    /// Browsers, their installed web apps (`com.google.Chrome.app.…`),
+    /// Safari's web apps (`com.apple.Safari.WebApp.…`) and Search's web apps
+    /// (`com.officecommun.search.webapp.…`).
     public func isBrowser(_ bundleIdentifier: String) -> Bool {
         if youtubeMusic.owns(bundleIdentifier) { return false }
         if browserBundleIdentifiers.contains(bundleIdentifier) { return true }
-        if bundleIdentifier.hasPrefix("com.apple.Safari.WebApp.") { return true }
+        if bundleIdentifier.hasPrefix(YouTubeMusicPlayback.safariWebAppPrefix) { return true }
+        if bundleIdentifier.hasPrefix(YouTubeMusicPlayback.searchWebAppPrefix) { return true }
         if let range = bundleIdentifier.range(of: ".app.") {
             return browserBundleIdentifiers.contains(String(bundleIdentifier[..<range.lowerBound]))
         }

@@ -4,15 +4,65 @@ import Foundation
 /// players. Only the bundle identifiers verified from the installed app's
 /// manifest qualify. Never infer the app from an artist, title or Safari PID.
 public struct YouTubeMusicPlayback: Sendable, Hashable {
-    public let bundleIdentifiers: Set<String>
+    public static let safariWebAppPrefix = YouTubeMusicWebApp.safariWebApp + "."
+    public static let searchWebAppPrefix = YouTubeMusicWebApp.searchWebApp + "."
 
-    public init(bundleIdentifiers: Set<String> = []) {
-        self.bundleIdentifiers = bundleIdentifiers.filter {
-            $0.hasPrefix("com.apple.Safari.WebApp.") && $0.count > "com.apple.Safari.WebApp.".count
+    public enum BridgeAccess: Equatable, Sendable {
+        case denied
+        case anyBrowser
+        case only(Set<String>)
+
+        public var isAllowed: Bool {
+            switch self {
+            case .denied: false
+            case .anyBrowser: true
+            case .only(let bundles): !bundles.isEmpty
+            }
+        }
+
+        public func allows(bundleIdentifier: String?) -> Bool {
+            switch self {
+            case .denied: false
+            case .anyBrowser: true
+            case .only(let bundles): bundleIdentifier.map(bundles.contains) ?? false
+            }
         }
     }
 
+    public let bundleIdentifiers: Set<String>
+    public let bridgeBundleIdentifiers: Set<String>
+
+    public init(bundleIdentifiers: Set<String> = [], bridgeBundleIdentifiers: Set<String>? = nil) {
+        let valid = bundleIdentifiers.filter(Self.isValidBundleIdentifier)
+        self.bundleIdentifiers = valid
+        if let bridgeBundleIdentifiers {
+            self.bridgeBundleIdentifiers = bridgeBundleIdentifiers.filter {
+                valid.contains($0) && Self.isSearchWebAppIdentifier($0)
+            }
+        } else {
+            self.bridgeBundleIdentifiers = valid.filter(Self.isSearchWebAppIdentifier)
+        }
+    }
+
+    public static func isSafariWebAppIdentifier(_ bundleID: String) -> Bool {
+        bundleID.hasPrefix(safariWebAppPrefix) && bundleID.count > safariWebAppPrefix.count
+    }
+
+    public static func isSearchWebAppIdentifier(_ bundleID: String) -> Bool {
+        bundleID.hasPrefix(searchWebAppPrefix) && bundleID.count > searchWebAppPrefix.count
+    }
+
+    private static func isValidBundleIdentifier(_ bundleID: String) -> Bool {
+        isSafariWebAppIdentifier(bundleID) || isSearchWebAppIdentifier(bundleID)
+    }
+
     public var installed: Bool { !bundleIdentifiers.isEmpty }
+    public var hasBridgeCapableApp: Bool { !bridgeBundleIdentifiers.isEmpty }
+
+    public func isBridgeCapable(_ bundleID: String?) -> Bool {
+        guard let bundleID else { return false }
+        return bridgeBundleIdentifiers.contains(bundleID)
+    }
 
     public func owns(_ bundleID: String?) -> Bool {
         guard let bundleID else { return false }
@@ -20,7 +70,61 @@ public struct YouTubeMusicPlayback: Sendable, Hashable {
     }
 
     public func owns(_ player: PlayerID) -> Bool {
-        player.source == .youtubeMusic && player.instance == nil && owns(player.bundleIdentifier)
+        guard player.source == .youtubeMusic, owns(player.bundleIdentifier) else { return false }
+        return player.instance == nil || isBridgeCapable(player.bundleIdentifier)
+    }
+
+    /// Which browser extension connections may handle a request for `source`:
+    /// - A Search Web App owns its own extension bridge (`.only(bridgeBundleIdentifiers)`),
+    ///   never bleeding into regular Search, Chrome, or Safari.
+    /// - A Safari Web App has no extension bridge (`.denied`).
+    /// - In Automatic mode, an actively playing regular browser tab keeps its
+    ///   own controls while new YouTube Music picks still target the Dock app.
+    public func allowedBridgeBundles(
+        for source: MusicSource,
+        intent: BrowserPlaybackPolicy.Intent = .controls,
+        active: PlayerID?,
+        pinned: Bool
+    ) -> BridgeAccess {
+        guard source.isSite else { return .denied }
+        guard installed else { return .anyBrowser }
+
+        let activeIsOwned = active.map(owns) == true
+        let activeBridgeBundle: String? = {
+            guard let id = active?.bundleIdentifier, isBridgeCapable(id) else { return nil }
+            return id
+        }()
+
+        if intent == .captions, pinned || activeIsOwned {
+            if let activeBridgeBundle { return .only([activeBridgeBundle]) }
+            if activeIsOwned && !pinned { return .denied }
+            return hasBridgeCapableApp ? .only(bridgeBundleIdentifiers) : .denied
+        }
+
+        guard source == .youtubeMusic else { return .anyBrowser }
+
+        if pinned {
+            if let activeBridgeBundle { return .only([activeBridgeBundle]) }
+            return hasBridgeCapableApp ? .only(bridgeBundleIdentifiers) : .denied
+        }
+
+        if intent == .pick {
+            return hasBridgeCapableApp ? .only(bridgeBundleIdentifiers) : .denied
+        }
+
+        if let activeBridgeBundle {
+            return .only([activeBridgeBundle])
+        }
+        if activeIsOwned {
+            return .denied
+        }
+        guard let active, active.source == .youtubeMusic, active.instance != nil, !owns(active.bundleIdentifier) else {
+            return .denied
+        }
+        if let bundle = active.bundleIdentifier {
+            return .only([bundle])
+        }
+        return .anyBrowser
     }
 
     /// Keep a user's existing browser session available in Automatic. An
@@ -28,13 +132,7 @@ public struct YouTubeMusicPlayback: Sendable, Hashable {
     public func allowsBridge(
         for source: MusicSource, intent: BrowserPlaybackPolicy.Intent = .controls, active: PlayerID?, pinned: Bool
     ) -> Bool {
-        guard source.isSite else { return false }
-        guard installed else { return true }
-        if intent == .captions, pinned || active.map(owns) == true { return false }
-        guard source == .youtubeMusic else { return true }
-        guard intent != .pick, !pinned, let active,
-              active.source == .youtubeMusic, active.instance != nil else { return false }
-        return !owns(active.bundleIdentifier)
+        allowedBridgeBundles(for: source, intent: intent, active: active, pinned: pinned).isAllowed
     }
 
     /// Old Continue Playing records can predate recognition of this Safari

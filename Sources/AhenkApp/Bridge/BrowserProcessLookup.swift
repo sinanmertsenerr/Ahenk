@@ -82,6 +82,9 @@ enum BrowserProcessLookup {
                 guard outermostApp(of: ancestor)?.url == bundle.url else { break }
                 main = ancestor
             }
+            if bundle.identifier == KnownApps.search, let webApp = searchWebAppOwner(of: pid, main: main) {
+                return webApp
+            }
             return BridgeBrowserProcess(processIdentifier: main, bundleIdentifier: bundle.identifier)
         }
         var chain: [pid_t] = [pid]
@@ -101,6 +104,28 @@ enum BrowserProcessLookup {
             }
         }
         return regular ?? other
+    }
+
+    /// A helper process inside Search.app that was spawned by a Search Web App
+    /// belongs to that web app rather than the main Search browser.
+    private static func searchWebAppOwner(of pid: pid_t, main: pid_t) -> BridgeBrowserProcess? {
+        var candidates: [pid_t] = []
+        if let responsible = CoreAudioQueries.responsiblePID(of: pid), responsible > 1 {
+            candidates.append(responsible)
+        }
+        candidates += CoreAudioQueries.ancestors(of: main).filter { $0 > 1 }
+        for candidate in candidates {
+            if let app = NSRunningApplication(processIdentifier: candidate),
+               let bundle = app.bundleIdentifier,
+               YouTubeMusicPlayback.isSearchWebAppIdentifier(bundle) {
+                return BridgeBrowserProcess(processIdentifier: candidate, bundleIdentifier: bundle)
+            }
+            if let bundle = outermostApp(of: candidate),
+               YouTubeMusicPlayback.isSearchWebAppIdentifier(bundle.identifier) {
+                return BridgeBrowserProcess(processIdentifier: candidate, bundleIdentifier: bundle.identifier)
+            }
+        }
+        return nil
     }
 
     /// The outermost `.app` a process's executable lies in, and its bundle

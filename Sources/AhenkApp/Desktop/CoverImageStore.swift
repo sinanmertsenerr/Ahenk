@@ -137,7 +137,7 @@ final class CoverImageStore {
         if let image = cache.object(forKey: key as NSString) { return image }
         var image: NSImage?
         let identifiers = source == .youtubeMusic && disk != nil
-            ? DockYouTubeMusic.bundleIdentifiers.sorted() : Self.appBundleIdentifiers[source]
+            ? DockYouTubeMusic.preferredBundleIdentifiers : Self.appBundleIdentifiers[source]
         if let app = identifiers?.lazy.compactMap({ NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }).first {
             let icon = NSWorkspace.shared.icon(forFile: app.path)
             icon.size = NSSize(width: pixelSize, height: pixelSize)

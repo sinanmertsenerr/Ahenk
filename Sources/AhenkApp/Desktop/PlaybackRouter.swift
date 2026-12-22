@@ -79,6 +79,21 @@ final class PlaybackRouter {
         )
     }
 
+    private var hasLiveYouTubeMusicBridgeTab: Bool {
+        guard services.youtubeMusic.hasBridgeCapableApp, let server = services.bridgeServer else { return false }
+        let configuration = services.hub.configuration
+        let access = configuration.youtubeMusic.allowedBridgeBundles(
+            for: .youtubeMusic, intent: .pick, active: services.hub.currentState.activeID, pinned: configuration.pinsYouTubeMusicApp
+        )
+        guard access.isAllowed else { return false }
+        return server.currentTabs.contains { tab in
+            tab.site == .youtubeMusic
+                && tab.browserTabID != nil
+                && tab.connectionID != nil
+                && access.allows(bundleIdentifier: tab.browserBundleIdentifier)
+        }
+    }
+
     /// How long the demo takes to start a song, when set (`--demo-scene
     /// loading` holds the loading state on screen with it).
     var demoStartDelay: TimeInterval?
@@ -121,6 +136,16 @@ final class PlaybackRouter {
     }
 
     private func playInYouTubeMusic(_ song: CatalogSong, interactive: Bool) async -> Outcome {
+        if hasLiveYouTubeMusicBridgeTab, let bridge = services.browserPlayback {
+            let answer = await bridge.play(BrowserPlayRequest(site: .youtubeMusic, song: song))
+            guard !Task.isCancelled else { return .needsUser }
+            switch answer {
+            case .noExtension, .noTab:
+                break
+            default:
+                return outcome(of: answer, song: true)
+            }
+        }
         let destination = await YouTubeMusicPlayback.destination(
             for: song, search: services.songSearch(for: .youtubeMusic), interactive: interactive
         )
@@ -305,6 +330,16 @@ final class PlaybackRouter {
     /// own order (the site's queue carries on from there).
     func playSitePlaylist(_ playlist: CatalogPlaylist, from index: Int?, in source: MusicSource) async -> Outcome {
         if usesDockApp(for: source) {
+            if hasLiveYouTubeMusicBridgeTab, let bridge = services.browserPlayback {
+                log.info("Playing a playlist of \(source.rawValue)\(index.map { " from song \($0 + 1)" } ?? "")")
+                let answer = await bridge.playPlaylist(playlist.id, from: index, on: source)
+                switch answer {
+                case .noExtension, .noTab:
+                    break
+                default:
+                    return outcome(of: answer, song: false)
+                }
+            }
             guard let (site, id) = BrowserPlaybackPolicy.parsePlaylistID(playlist.id), site == .youtubeMusic,
                   let url = YouTubeMusicPlayback.playlistURL(id: id) else { return dockFailure }
             return await openYouTubeMusic(.playlist(url))
