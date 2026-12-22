@@ -257,7 +257,7 @@ public struct WallpaperSettings: Codable, Equatable, Sendable {
     /// Slow-moving, blurred album cover when no video is found.
     public var useArtworkFallback = true
     /// Which source comes first; the cover is always the last resort.
-    public var preferredSource: WallpaperSourcePreference = .motionArtwork
+    public var preferredSource: WallpaperSourcePreference = .musicVideo
     public var crossfadeDuration = 1.2
     public var dimming = 0.15
     public var blur = 0.0

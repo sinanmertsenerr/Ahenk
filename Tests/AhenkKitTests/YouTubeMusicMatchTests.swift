@@ -101,11 +101,147 @@ struct YouTubeMusicMatchTests {
             YouTubeMusicEntry(id: "low00000001", title: "Amber - Mira x Ada x Deniz (Official Music Video)", artists: ["y"], duration: 284, kind: .userUpload),
         ]
         #expect(YouTubeMusicMatcher.isNotTheVideo("Mira & Ada & Deniz - Amber (Sözleri/Lyrics)", songTitle: "Amber"))
+        #expect(YouTubeMusicMatcher.isNotTheVideo("Mira - Amber (Audio) (feat. Deniz)", songTitle: "Amber"))
+        #expect(YouTubeMusicMatcher.isNotTheVideo("tiktok | Mira - Amber (Lyrics) (432Hz)", songTitle: "Amber"))
+        #expect(!YouTubeMusicMatcher.isNotTheVideo("Mira - Amber (Official Lyric Video)", songTitle: "Amber (Official Lyric Video)"))
         #expect(!YouTubeMusicMatcher.isNotTheVideo("Mira - Amber (Official Video)", songTitle: "Amber"))
         let found = YouTubeMusicMatcher.uploadAbove(official, among: entries, title: "Amber", artist: "Mira, Ada, Deniz, Kaya", duration: 229)
         #expect(found?.id == "reu00000001")
         #expect(found?.kind == .officialVideo)
         // Nothing above it: nothing to hand back.
         #expect(YouTubeMusicMatcher.uploadAbove(official, among: Array(entries.dropFirst(2)), title: "Amber", artist: "Mira, Ada, Deniz, Kaya", duration: 229) == nil)
+    }
+
+    private func searchResponse(_ items: [(id: String, title: String, artists: [String], duration: String, type: String)]) -> String {
+        let renderers = items.map { item -> [String: Any] in
+            var detail: [[String: Any]] = []
+            for (i, artist) in item.artists.enumerated() {
+                if i > 0 { detail.append(["text": " & "]) }
+                detail.append(["text": artist, "navigationEndpoint": ["browseEndpoint": ["browseId": "UC\(i)"]]])
+            }
+            detail.append(["text": " • "])
+            detail.append(["text": item.duration])
+            return ["musicResponsiveListItemRenderer": ["flexColumns": [
+                ["musicResponsiveListItemFlexColumnRenderer": ["text": ["runs": [[
+                    "text": item.title,
+                    "navigationEndpoint": ["watchEndpoint": [
+                        "videoId": item.id,
+                        "watchEndpointMusicSupportedConfigs": ["watchEndpointMusicConfig": ["musicVideoType": item.type]],
+                    ]],
+                ]]]]],
+                ["musicResponsiveListItemFlexColumnRenderer": ["text": ["runs": detail]]],
+            ]]]
+        }
+        let data = try! JSONSerialization.data(withJSONObject: ["contents": renderers])
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    @Test("oEmbed verification rejects lyric/TikTok/audio uploads filed as official even when closer in length")
+    func oEmbedVerification() async throws {
+        // Fan TikTok lyric upload (320 s) is closer to studio song (314 s) than
+        // the artist's real official music video (324 s), and YTM gives both the
+        // same clean song title. oEmbed exposes the real upload title and channel.
+        let searchJSON = searchResponse([
+            ("fan00000001", "Velvet Tide (feat. Mira)", ["Nova Atlas"], "5:20", "MUSIC_VIDEO_TYPE_OMV"),
+            ("vevo0000001", "Velvet Tide (feat. Mira)", ["Nova Atlas"], "5:24", "MUSIC_VIDEO_TYPE_OMV"),
+        ])
+        let fetcher = TableFetcher([
+            "youtubei/v1/search": (searchJSON, 200),
+            "v%3Dfan00000001": (#"{"title":"tiktok | Nova Atlas - Velvet Tide (Lyrics) ft. Mira (432Hz)","author_name":"432Hz VIBEz"}"#, 200),
+            "v%3Dvevo0000001": (#"{"title":"Nova Atlas - Velvet Tide (Official Music Video) ft. Mira","author_name":"NovaAtlasVEVO"}"#, 200),
+        ])
+        let matcher = YouTubeMusicMatcher(fetcher: fetcher, region: { "TR" })
+        let matched = try #require(await matcher.match(title: "Velvet Tide", artist: "Nova Atlas", duration: 314))
+        #expect(matched.id == "vevo0000001")
+        #expect(matched.kind == .officialVideo)
+    }
+
+    @Test("Audio-only uploads filed as OMV are rejected; songs without a clip return no official video")
+    func rejectsAudioOMV() async {
+        let searchJSON = searchResponse([
+            ("aud00000001", "Quiet Harbor (Audio) (feat. Mira)", ["Nova Atlas"], "4:52", "MUSIC_VIDEO_TYPE_OMV"),
+        ])
+        let fetcher = TableFetcher([
+            "youtubei/v1/search": (searchJSON, 200),
+            "v%3Daud00000001": (#"{"title":"Nova Atlas - Quiet Harbor (Audio) ft. Mira","author_name":"Nova Atlas"}"#, 200),
+        ])
+        let matcher = YouTubeMusicMatcher(fetcher: fetcher, region: { "TR" })
+        let matched = await matcher.match(title: "Quiet Harbor", artist: "Nova Atlas", duration: 291)
+        #expect(matched?.kind != .officialVideo)
+    }
+
+    @Test("Playing an open clip matches its exact video length and respects explicit clip titles")
+    func playingClipMatchesExactLength() async throws {
+        let searchJSON = searchResponse([
+            ("lyr00000001", "Signal Flame (Official Lyric Video)", ["Nova Atlas", "Mira"], "3:29", "MUSIC_VIDEO_TYPE_OMV"),
+            ("off00000001", "Signal Flame", ["Nova Atlas", "Mira"], "4:15", "MUSIC_VIDEO_TYPE_OMV"),
+        ])
+        let fetcher = TableFetcher([
+            "youtubei/v1/search": (searchJSON, 200),
+            "v%3Dlyr00000001": (#"{"title":"Nova Atlas, Mira - Signal Flame (Official Lyric Video)","author_name":"NovaAtlasVEVO"}"#, 200),
+            "v%3Doff00000001": (#"{"title":"Nova Atlas, Mira - Signal Flame (Official Video)","author_name":"NovaAtlasVEVO"}"#, 200),
+        ])
+        let matcher = YouTubeMusicMatcher(fetcher: fetcher, region: { "TR" })
+        let clip = try #require(await matcher.match(
+            title: "Signal Flame (Official Lyric Video)", artist: "Nova Atlas ve Mira", duration: 208.6, forPlayingClip: true
+        ))
+        #expect(clip.id == "lyr00000001")
+    }
+
+    @Test("Abbreviated studio titles match their official video's expanded title without mistaking unrelated songs")
+    func abbreviatedOfficialVideoTitle() async throws {
+        // Real-world case: studio song "B2LA" (154 s) vs official music video
+        // "Cakal - BACK2LA ( Official Music Video )" (153 s).
+        let searchJSON = searchResponse([
+            ("b2la0000001", "Nova - BACK2LA ( Official Music Video )", ["Nova"], "2:33", "MUSIC_VIDEO_TYPE_OMV"),
+            ("othr0000001", "Another Single", ["Nova"], "2:34", "MUSIC_VIDEO_TYPE_OMV"),
+        ])
+        let fetcher = TableFetcher([
+            "youtubei/v1/search": (searchJSON, 200),
+            "v%3Db2la0000001": (#"{"title":"Nova - BACK2LA ( Official Music Video )","author_name":"Nova"}"#, 200),
+        ])
+        let matcher = YouTubeMusicMatcher(fetcher: fetcher, region: { "TR" })
+        let matched = try #require(await matcher.match(title: "B2LA", artist: "Nova", duration: 154))
+        #expect(matched.id == "b2la0000001")
+        #expect(matched.kind == .officialVideo)
+
+        // Strict abbreviation check must still reject unrelated songs of the same artist.
+        #expect(YouTubeMusicMatcher.titleMatches(core: "b2la", in: "nova back2la official music video").matched)
+        #expect(YouTubeMusicMatcher.titleMatches(core: "b2la", in: "nova back 2 la official music video").matched)
+        #expect(YouTubeMusicMatcher.titleMatches(core: "s o s", in: "nova sos official video").exact)
+        #expect(!YouTubeMusicMatcher.titleMatches(core: "b2la", in: "nova another single official music video").matched)
+        #expect(!YouTubeMusicMatcher.titleMatches(core: "b2la", in: "nova barista official music video").matched)
+    }
+
+    @Test("Top result and Videos #1 consensus matches an official clip with an alternate title of the same length")
+    func topResultConsensusForAlternateTitle() async throws {
+        // Song titled "Signal" (154 s) whose official video has a completely
+        // different title "Harbor Lights" (153 s), confirmed as both YTM's
+        // Top Result card and Videos #1 by the same artist.
+        let combinedJSON = """
+        {"contents":[
+          {"musicCardShelfRenderer":{
+            "title":{"runs":[{"text":"Nova - Harbor Lights (Official Video)"}]},
+            "subtitle":{"runs":[{"text":"Video"},{"text":" • "},{"text":"Nova","navigationEndpoint":{"browseEndpoint":{"browseId":"UC1"}}},{"text":" • "},{"text":"2:33"}]},
+            "onTap":{"watchEndpoint":{"videoId":"alt00000001","watchEndpointMusicSupportedConfigs":{"watchEndpointMusicConfig":{"musicVideoType":"MUSIC_VIDEO_TYPE_OMV"}}}}
+          }},
+          {"musicResponsiveListItemRenderer":{"flexColumns":[
+            {"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Nova - Harbor Lights (Official Video)","navigationEndpoint":{"watchEndpoint":{"videoId":"alt00000001","watchEndpointMusicSupportedConfigs":{"watchEndpointMusicConfig":{"musicVideoType":"MUSIC_VIDEO_TYPE_OMV"}}}}}]}}},
+            {"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Nova","navigationEndpoint":{"browseEndpoint":{"browseId":"UC1"}}},{"text":" • "},{"text":"2:33"}]}}}
+          ]}}
+        ]}
+        """
+        let fetcher = TableFetcher([
+            "youtubei/v1/search": (combinedJSON, 200),
+            "v%3Dalt00000001": (#"{"title":"Nova - Harbor Lights (Official Video)","author_name":"Nova"}"#, 200),
+        ])
+        let matcher = YouTubeMusicMatcher(fetcher: fetcher, region: { "TR" })
+        let matched = try #require(await matcher.match(title: "Signal", artist: "Nova", duration: 154))
+        #expect(matched.id == "alt00000001")
+        #expect(matched.kind == .officialVideo)
+
+        // When the duration differs by > 10 s (another song), consensus rejects it.
+        let far = await matcher.match(title: "Signal", artist: "Nova", duration: 185)
+        #expect(far == nil)
     }
 }

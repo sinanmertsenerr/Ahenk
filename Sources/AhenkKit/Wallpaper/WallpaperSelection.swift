@@ -22,8 +22,8 @@ public enum WallpaperSelection {
         case (.motionArtwork, .songVideo): 1
         case (.motionArtwork, .artistVideo): 2
         case (.musicVideo, .songVideo): 0
-        case (.musicVideo, .artistVideo): 1
-        case (.musicVideo, .motionArtwork): 2
+        case (.musicVideo, .motionArtwork): 1
+        case (.musicVideo, .artistVideo): 2
         case (_, .generated): 3
         case (_, .userVideo): 4
         case (_, .artwork): 5
@@ -52,9 +52,14 @@ public enum WallpaperSelection {
         let usable = ordered.filter { !failed.contains($0.id) }
         if let pinned, let found = usable.first(where: { $0.id == pinned }) { return found }
         if let pick, let found = usable.first(where: { $0.id == pick }) { return found }
-        let allowed = allowsVideo ? usable : usable.filter { !$0.kind.isVideo }
+        // Another song's video (`artistVideo`) stays available as a manual
+        // picker dot, never auto-selected in place of this song's own clip,
+        // motion artwork or album cover.
+        let automatic = usable.filter { $0.kind != .artistVideo }
+        let allowed = allowsVideo ? automatic : automatic.filter { !$0.kind.isVideo }
         guard let best = allowed.first else { return nil }
-        if !waited, pending.contains(where: { rank($0, preference: preference) < rank(best.kind, preference: preference) }) {
+        let autoPending = pending.subtracting([.artistVideo])
+        if !waited, autoPending.contains(where: { rank($0, preference: preference) < rank(best.kind, preference: preference) }) {
             return nil
         }
         return best

@@ -126,8 +126,11 @@ public enum VideoRanking {
     /// The song's video under another name: a session or a series titles
     /// its upload after itself ("Artist | Some Session"), not after the
     /// song. Among the first results of a search for the song, a video that
-    /// names the artist, is watched a lot and runs exactly as long as the
-    /// song is that recording. Videos that do name the song are left to
+    /// names at least two of the song's artists (or carries a session marker),
+    /// is watched a lot and runs exactly as long as the song is that
+    /// recording. Requiring multiple artists or a session marker prevents
+    /// mistaking another hit single of similar length by a solo artist for
+    /// this song's clip. Videos that do name the song are left to
     /// `songVideos` and `songUploads`.
     public static func songVideosByLength(
         _ videos: [YouTubeVideo], title: String, artist: String, duration: TimeInterval?, among first: Int = 4
@@ -135,6 +138,8 @@ public enum VideoRanking {
         let core = TrackMatching.coreTitle(title)
         let names = artistNames(artist)
         guard let duration, duration > 30, !core.isEmpty, !names.isEmpty else { return [] }
+        let parts = names.count > 1 ? Array(names.dropFirst()) : names
+        let sessionMarkers = ["session", "sessions", "64 bars", "colors", "tiny desk", "freestyle", "cypher", "on the radar"]
         var ranked: [(RankedVideo, Int)] = []
         for (index, video) in unique(videos).prefix(max(0, first)).enumerated() {
             let text = TrackMatching.normalized(video.title)
@@ -143,6 +148,9 @@ public enum VideoRanking {
             guard (video.viewCount ?? 0) >= 50_000 else { continue }
             let channel = channelMatch(video.channel, names: names)
             guard names.contains(where: { contains(words: $0, in: text) }) || channel.isArtist || channel.sharesName else { continue }
+            let matchedArtists = parts.filter { contains(words: $0, in: text) }.count
+            let isSessionTitle = sessionMarkers.contains { contains(words: $0, in: text) }
+            guard (parts.count >= 2 && matchedArtists >= 2) || isSessionTitle else { continue }
             guard !hasHardNegative(remainder(of: text, removing: names), allowedWords: []) else { continue }
             ranked.append((RankedVideo(video: video, score: 3 + viewBonus(video.viewCount, weight: 0.2) - Double(index) * 0.2), index))
         }

@@ -426,14 +426,19 @@ final class WallpaperController {
         } else if case .stopped = music {} else {
             music = .stopped(since: now)
         }
-        // A new song (or new terms) looks things up again.
+        // A new song (or new terms, clip/song switch, or settled duration) looks things up again.
         if let snapshot, follows, settings.wallpaper.enabled {
             let next = makeRequest(snapshot)
+            let stableTrackID = next.trackID.hasPrefix("meta:") ? "" : next.trackID
             let identity = [
-                next.songKey, next.artist, next.source.rawValue, next.trackID, next.songVideoKind?.rawValue ?? "",
+                next.songKey, next.artist, next.source.rawValue, stableTrackID, next.isPlayingClip ? "clip" : "song",
                 settings.wallpaper.preferredSource.rawValue,
             ].joined(separator: "|")
-            if identity != requestIdentity {
+            let durationChanged = request.map { current in
+                (current.duration <= 0 && next.duration > 0)
+                    || (current.duration > 0 && next.duration > 0 && abs(current.duration - next.duration) > 3)
+            } ?? false
+            if identity != requestIdentity || durationChanged {
                 requestIdentity = identity
                 startLookup(next)
             }
@@ -594,20 +599,22 @@ final class WallpaperController {
             Self.log.info("The song's artists on Spotify: \(request.artist)")
         }
         guard !Task.isCancelled else { return }
-        // First what YouTube itself says is this song's video (or, with no
-        // video, its recording); ranking a plain search is the fallback.
+        // First what YouTube itself says is this song's official video (or,
+        // when the source is already playing a clip, the matching video);
+        // ranking a plain search is the fallback. Songs without an official
+        // video fall back to motion artwork or the album cover rather than a
+        // static art track, audio upload or another song's video.
         let length = request.duration > 0 ? request.duration : nil
-        var recording: YouTubeMusicEntry?
         var hasOfficialVideo = false
-        if let filed = await lookups.musicMatcher?.match(title: request.title, artist: request.artist, duration: length) {
+        if let filed = await lookups.musicMatcher?.match(
+            title: request.title, artist: request.artist, duration: length, forPlayingClip: asked.isPlayingClip
+        ) {
             guard !Task.isCancelled else { return }
-            if filed.kind == .officialVideo {
-                Self.log.info("YouTube files \u{201C}\(filed.title)\u{201D} as the song's official video")
+            if filed.kind != .artTrack {
+                Self.log.info("YouTube matched \u{201C}\(filed.title)\u{201D} (\(filed.kind.rawValue)) for the song")
                 if !songIDs.contains(filed.id) { add([.youtube(filed.video, kind: .songVideo)], for: asked) }
                 songIDs.insert(filed.id)
                 hasOfficialVideo = true
-            } else {
-                recording = filed
             }
         }
         do {
@@ -622,27 +629,15 @@ final class WallpaperController {
                 Self.log.info("The song's video goes by another name: \u{201C}\(session.video.title)\u{201D}")
                 ranked = [session]
             }
-            if ranked.isEmpty, let recording {
-                // No video anywhere: the label's own recording of the song.
-                Self.log.info("The song has no video; using its recording \u{201C}\(recording.title)\u{201D}")
-                ranked = [RankedVideo(video: recording.video, score: 0)]
-            }
-            if ranked.isEmpty {
-                // No video of its own: the song's own upload (often a still
-                // picture) rather than a video of another song.
-                let uploads = VideoRanking.songUploads(results, title: request.title, artist: request.artist, duration: length)
-                let sameLength = VideoRanking.songVideosByLength(results, title: request.title, artist: request.artist, duration: length)
-                // The artist's own upload, else the song under another
-                // name (a session), else somebody's copy of it.
-                if let own = uploads.first, own.score >= 3 {
-                    ranked = [own]
-                } else if let session = sameLength.first {
-                    ranked = [session]
-                } else {
-                    ranked = Array(uploads.prefix(1))
-                }
-                if let upload = ranked.first {
-                    Self.log.info("The song has no video named after it; using \u{201C}\(upload.video.title)\u{201D}")
+            if ranked.isEmpty, asked.isPlayingClip, let length {
+                // The source is already playing a clip (for example a lyric
+                // video or live clip on YouTube Music): match a non-art video
+                // of that exact length if no official music video matched.
+                let exact = VideoRanking.songUploads(results, title: request.title, artist: request.artist, duration: length)
+                    .filter { !$0.video.isArtTrack && ($0.video.duration.map { abs($0 - length) <= 4 } ?? false) }
+                if let match = exact.first {
+                    Self.log.info("Matched the playing clip by title and length: \u{201C}\(match.video.title)\u{201D}")
+                    ranked = [match]
                 }
             }
             let videos = ranked.prefix(2).filter { !songIDs.contains($0.video.id) }.map { WallpaperCandidate.youtube($0.video, kind: .songVideo) }
@@ -652,10 +647,6 @@ final class WallpaperController {
             // The official video is known: nothing to rank.
         } catch {
             Self.log.info("Video search for the song failed: \(String(describing: error))")
-            if let recording, !songIDs.contains(recording.id) {
-                add([.youtube(recording.video, kind: .songVideo)], for: asked)
-                songIDs.insert(recording.id)
-            }
         }
         finish(.songVideo, for: asked)
         do {
@@ -812,6 +803,15 @@ final class WallpaperController {
             if let status = info?.status, status != .embeddable {
                 Self.log.info("A wallpaper video does not allow embedding (\(status.rawValue)); trying the next")
                 self.failed.insert(candidate.id)
+            } else if candidate.kind == .songVideo,
+                      let request = self.request,
+                      !request.isPlayingClip,
+                      request.tabVideo?.id != candidate.id,
+                      self.lookups.store.pick(forSong: request.songKey) != candidate.id,
+                      let realTitle = info?.title,
+                      YouTubeMusicMatcher.isNotTheVideo(realTitle, songTitle: request.title) {
+                Self.log.info("A wallpaper candidate is not a music video (\u{201C}\(realTitle)\u{201D}); skipping")
+                self.failed.insert(candidate.id)
             }
             self.refresh()
         }
@@ -832,13 +832,16 @@ final class WallpaperController {
 
     private func updateWanted(plan: WallpaperPowerPlan, now: Date) {
         let wallpaper = settings.wallpaper
-        let ordered = WallpaperSelection.ordered(found + userCandidates, preference: wallpaper.preferredSource)
+        // When the player itself is playing a music video / clip, always prefer
+        // showing that clip over the album's motion artwork.
+        let preference: WallpaperSourcePreference = request?.isPlayingClip == true ? .musicVideo : wallpaper.preferredSource
+        let ordered = WallpaperSelection.ordered(found + userCandidates, preference: preference)
         let pinned = wallpaper.selectedVideoID.map { "user:\($0)" }
         var pick = request.flatMap { lookups.store.pick(forSong: $0.songKey) }
         if pick == nil, let forcedKind { pick = ordered.first { $0.kind == forcedKind }?.id }
         let waited = now.timeIntervalSince(lookupStarted) >= WallpaperSelection.patience
         var choice = request == nil && pinned == nil ? nil : WallpaperSelection.choose(
-            ordered, preference: wallpaper.preferredSource, pinned: pinned, pick: pick, failed: failed,
+            ordered, preference: preference, pinned: pinned, pick: pick, failed: failed,
             pending: pending, waited: waited, allowsVideo: plan.allowsVideo
         )
         // A YouTube video is asked about embedding before it loads.

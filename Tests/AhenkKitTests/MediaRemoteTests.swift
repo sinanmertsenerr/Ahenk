@@ -165,6 +165,16 @@ struct StreamDecoderTests {
         #expect(replaced?.artist == nil && replaced?.bundleIdentifier == "com.spotify.client" && replaced?.elapsedTime == nil)
     }
 
+    @Test("A new process in a diff drops any stale parent web-app identity")
+    func clearsParentOnProcessChange() {
+        let decoder = NowPlayingStreamDecoder()
+        let dock = decoder.decode(line: line(#"{"type":"data","diff":false,"payload":{"processIdentifier":100,"bundleIdentifier":"com.apple.WebKit.GPU","parentApplicationBundleIdentifier":"com.apple.Safari.WebApp.1111","title":"Song A","playing":true}}"#))
+        #expect(dock?.parentBundleIdentifier == "com.apple.Safari.WebApp.1111")
+        let switched = decoder.decode(line: line(#"{"type":"data","diff":true,"payload":{"processIdentifier":200,"title":"Video B"}}"#))
+        #expect(switched?.processIdentifier == 200)
+        #expect(switched?.parentBundleIdentifier == nil)
+    }
+
     @Test("A seek or resume without a fresh timestamp is anchored to now")
     func reanchoring() {
         let decoder = NowPlayingStreamDecoder(now: { 5000.5 })

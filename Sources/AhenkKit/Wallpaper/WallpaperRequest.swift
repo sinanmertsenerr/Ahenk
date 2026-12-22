@@ -43,21 +43,22 @@ public struct WallpaperRequest: Hashable, Sendable {
         WallpaperSongStore.songKey(title: title, artist: reportedArtist)
     }
 
+    /// Whether the source is currently playing a music video / clip itself
+    /// (YouTube Music in Video mode or a YouTube music video), as opposed to
+    /// an audio/art track.
+    public var isPlayingClip: Bool {
+        guard source == .youtubeMusic || source == .youtube else { return false }
+        return songVideoKind?.isMovingPicture ?? (source == .youtube)
+    }
+
     /// The song's own video when it plays on YouTube Music or YouTube and is
     /// a real video. YouTube Music plays most songs as "art tracks" (the
     /// cover as a still): there the page must say it is a video (an official
     /// one or an upload). On YouTube a music video page is a video unless
     /// the page calls it an art track.
     public var tabVideo: WallpaperCandidate? {
-        guard source == .youtubeMusic || source == .youtube, let id = BrowserSite.youtubeVideoID(trackID) else { return nil }
-        switch (source, songVideoKind) {
-        case (_, .some(let kind)) where !kind.isMovingPicture:
-            return nil
-        case (.youtubeMusic, nil):
-            return nil
-        default:
-            return .tabVideo(id: id, title: title, artist: reportedArtist, duration: duration)
-        }
+        guard isPlayingClip, let id = BrowserSite.youtubeVideoID(trackID) else { return nil }
+        return .tabVideo(id: id, title: title, artist: reportedArtist, duration: duration)
     }
 
     /// The video ID the tab plays, real video or not (never searched for:

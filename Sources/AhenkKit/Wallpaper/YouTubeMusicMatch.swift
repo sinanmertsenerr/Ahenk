@@ -108,51 +108,191 @@ public final class YouTubeMusicMatcher: Sendable {
     }
 
     /// The song's video (or its recording), or `nil` when YouTube Music
-    /// has neither or cannot be asked.
-    public func match(title: String, artist: String, duration: TimeInterval?) async -> YouTubeMusicEntry? {
+    /// has neither or cannot be asked. When `forPlayingClip` is true, the
+    /// source is already playing a video clip of known length, so exact
+    /// length matches are preferred even among non-OMV uploads of the song.
+    public func match(title: String, artist: String, duration: TimeInterval?, forPlayingClip: Bool = false) async -> YouTubeMusicEntry? {
         let names = VideoRanking.artistNames(artist)
         let core = TrackMatching.coreTitle(title)
         guard !core.isEmpty, let whole = names.first else { return nil }
-        let key = "ytm-match:v4:\(whole)|\(core)|\(Int((duration ?? 0).rounded()))"
+        let mode = forPlayingClip ? "clip" : "song"
+        let key = "ytm-match:v6:\(mode):\(whole)|\(core)|\(Int((duration ?? 0).rounded()))"
         if let stored = cache.value(YouTubeMusicMatch.self, forKey: key, maxAge: Self.lifetime, now: clock()) {
             if let entry = stored.entry { return entry }
             if cache.value(YouTubeMusicMatch.self, forKey: key, maxAge: Self.missLifetime, now: clock()) != nil { return nil }
         }
         let query = "\(artist) \(WallpaperRequest.plainTitle(title))"
         guard let videos = await search(query, filter: Self.videosFilter) else { return nil }
-        var found = Self.officialVideo(among: videos, title: title, artist: artist, duration: duration)
-        if found == nil, let songs = await search(query, filter: Self.songsFilter) {
-            found = Self.recording(among: songs, title: title, artist: artist, duration: duration)
+        var effectiveArtist = artist
+        var recording: YouTubeMusicEntry?
+        var found = await pickVerifiedVideo(
+            among: videos, title: title, artist: effectiveArtist, duration: duration, forPlayingClip: forPlayingClip
+        )
+        if found == nil, let topMatch = await topConsensusVideo(
+            among: videos, query: query, title: title, artist: effectiveArtist, duration: duration
+        ) {
+            found = topMatch
+        }
+        if found == nil, !forPlayingClip, let songs = await search(query, filter: Self.songsFilter) {
+            recording = Self.recording(among: songs, title: title, artist: artist, duration: duration)
             // The recording credits everyone on the song; a player may
             // have named only the first artist. Look for the video again
             // with all of them (a session's video is found by its artists).
-            if let recording = found, recording.artists.count > 1,
-               let video = Self.officialVideo(among: videos, title: title, artist: recording.artists.joined(separator: ", "), duration: duration) {
-                found = video
+            if let recording, recording.artists.count > 1 {
+                effectiveArtist = recording.artists.joined(separator: ", ")
+                found = await pickVerifiedVideo(
+                    among: videos, title: title, artist: effectiveArtist, duration: duration, forPlayingClip: false
+                )
             }
-        }
-        // An "official" video far from the song's length is looked at
-        // once more: YouTube Music files some lyric videos and copies as
-        // official and shows them under the song's own name, while the
-        // upload's real title says what it is.
-        if let official = found, official.kind == .officialVideo, let song = duration, let length = official.duration,
-           abs(length - song) > Self.doubtfulDifference,
-           let real = await realTitle(of: official.id), Self.isNotTheVideo(real, songTitle: title) {
-            Self.log.info("YouTube's official video for the song is \u{201C}\(real)\u{201D}; looking past it")
-            found = Self.uploadAbove(official, among: videos, title: title, artist: artist, duration: duration)
-                ?? Self.officialVideo(among: videos.filter { $0.id != official.id }, title: title, artist: artist, duration: duration)
+            if found == nil { found = recording }
         }
         cache.store(YouTubeMusicMatch(entry: found), forKey: key, onDisk: true, now: clock())
         return found
     }
 
-    /// The upload's title on YouTube itself (its public oEmbed answer).
-    private func realTitle(of id: String) async -> String? {
+    struct RealInfo: Sendable {
+        var title: String
+        var channel: String
+    }
+
+    /// Verifies candidate videos against their real YouTube title and channel
+    /// (oEmbed). YouTube Music files many fan lyric/TikTok/audio uploads as
+    /// `MUSIC_VIDEO_TYPE_OMV` under the song's clean name, often closer in
+    /// length to the studio track than the real official video with an intro.
+    private func pickVerifiedVideo(
+        among videos: [YouTubeMusicEntry], title: String, artist: String, duration: TimeInterval?, forPlayingClip: Bool
+    ) async -> YouTubeMusicEntry? {
+        let candidates = Self.videoCandidates(
+            among: videos, title: title, artist: artist, duration: duration, includeExactUploads: forPlayingClip
+        )
+        guard !candidates.isEmpty else { return nil }
+        let names = VideoRanking.artistNames(artist)
+        var disqualified: [YouTubeMusicEntry] = []
+        var verified: [(entry: YouTubeMusicEntry, info: RealInfo?, order: Int)] = []
+        for (order, candidate) in candidates.prefix(4).enumerated() {
+            guard !Task.isCancelled else { return nil }
+            let info = await realInfo(of: candidate.id)
+            if let info, Self.isNotTheVideo(info.title, songTitle: title) {
+                Self.log.info("YouTube's video for the song is \u{201C}\(info.title)\u{201D} (\(info.channel)); skipping")
+                disqualified.append(candidate)
+                continue
+            }
+            verified.append((candidate, info, order))
+        }
+        if let chosen = Self.bestVerified(
+            verified, title: title, names: names, duration: duration, forPlayingClip: forPlayingClip
+        ) {
+            if !forPlayingClip, chosen.kind == .officialVideo,
+               let stand = Self.closerUpload(than: chosen, among: videos, title: title, artist: artist, duration: duration) {
+                if let info = await realInfo(of: stand.id), Self.isNotTheVideo(info.title, songTitle: title) {
+                    return chosen
+                }
+                return stand
+            }
+            return chosen
+        }
+        // Every OMV candidate was disqualified as a lyric/audio/fan edit:
+        // check whether a clean re-upload of the real video sits above it.
+        for bad in disqualified {
+            if let stand = Self.uploadAbove(bad, among: videos, title: title, artist: artist, duration: duration) {
+                if let info = await realInfo(of: stand.id), Self.isNotTheVideo(info.title, songTitle: title) { continue }
+                return stand
+            }
+        }
+        return nil
+    }
+
+    /// When an official video uses a different spelling or alternate title
+    /// than the studio song (for example "B2LA" vs "BACK2LA"), YouTube Music's
+    /// unfiltered Top Result and filtered Videos #1 often agree on the exact
+    /// same official music video of the same artist and length.
+    private func topConsensusVideo(
+        among videos: [YouTubeMusicEntry], query: String, title: String, artist: String, duration: TimeInterval?
+    ) async -> YouTubeMusicEntry? {
+        guard let firstVideo = videos.first, firstVideo.kind == .officialVideo else { return nil }
+        let names = VideoRanking.artistNames(artist)
+        guard Self.sharedArtists(firstVideo, names: names) > 0,
+              !Self.isNotTheVideo(firstVideo.title, songTitle: title),
+              let song = duration, song > 30, let length = firstVideo.duration, abs(length - song) <= 10
+        else { return nil }
+        guard let top = await ask(query, filter: nil).flatMap(Self.topEntry(from:)),
+              top.kind == .officialVideo, top.id == firstVideo.id
+        else { return nil }
+        if let info = await realInfo(of: firstVideo.id), Self.isNotTheVideo(info.title, songTitle: title) {
+            Self.log.info("YouTube's top video for the song is \u{201C}\(info.title)\u{201D} (\(info.channel)); skipping")
+            return nil
+        }
+        return firstVideo
+    }
+
+    /// Picks the strongest oEmbed-verified candidate. For a song, genuine
+    /// artist/VEVO channels and explicit official-video markers outrank
+    /// third-party uploads even when a fan copy is slightly closer in length.
+    /// For an already-playing clip, matching the playing video's exact length
+    /// takes priority.
+    static func bestVerified(
+        _ verified: [(entry: YouTubeMusicEntry, info: RealInfo?, order: Int)],
+        title: String, names: [String], duration: TimeInterval?, forPlayingClip: Bool
+    ) -> YouTubeMusicEntry? {
+        let core = TrackMatching.coreTitle(title)
+        var best: (entry: YouTubeMusicEntry, score: Double, order: Int)?
+        for item in verified {
+            let entry = item.entry
+            let named = Self.titleMatches(core: core, in: TrackMatching.normalized(entry.title)).matched
+            let diff = duration.flatMap { song in entry.duration.map { abs($0 - song) } }
+            let channel = item.info.map { VideoRanking.channelMatch($0.channel, names: names) }
+            let marker = item.info.map { VideoRanking.markerStrength(TrackMatching.normalized($0.title)) } ?? 0
+            let ownChannel = (channel?.isArtist == true) || (channel?.isVEVO == true) || (channel?.sharesName == true)
+
+            var score = named ? 20.0 : 0.0
+            if entry.kind == .officialVideo { score += 4.0 }
+            if channel?.isVEVO == true { score += 8.0 }
+            else if channel?.isArtist == true { score += 7.0 }
+            else if channel?.sharesName == true { score += 5.0 }
+            score += marker * 1.5
+
+            if forPlayingClip {
+                if let diff {
+                    if diff <= 3 { score += 18.0 }
+                    else if diff <= 6 { score += 10.0 }
+                    else { score -= min(12.0, diff / 10.0) }
+                }
+            } else {
+                // Real official videos often add an intro or outro; do not let
+                // a small length advantage override an artist/VEVO channel.
+                if let diff {
+                    if diff <= 6 { score += 3.0 }
+                    else if diff <= 25 { score += 2.0 }
+                    else if diff <= 65 { score += 1.0 }
+                    else { score -= min(6.0, (diff - 65.0) / 15.0) }
+                }
+                if !ownChannel && marker == 0 { score -= 2.0 }
+            }
+            // Mild preference for YouTube Music's own ordering on near-ties.
+            score -= Double(item.order) * 0.25
+
+            if let current = best {
+                if score > current.score || (score == current.score && item.order < current.order) {
+                    best = (entry, score, item.order)
+                }
+            } else {
+                best = (entry, score, item.order)
+            }
+        }
+        guard var winner = best?.entry else { return nil }
+        if forPlayingClip && winner.kind == .userUpload { winner.kind = .officialVideo }
+        return winner
+    }
+
+    /// The upload's real title and channel on YouTube itself (its public
+    /// oEmbed answer).
+    private func realInfo(of id: String) async -> RealInfo? {
         guard let url = URL(string: "https://www.youtube.com/oembed?format=json&url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D\(id)"),
               let (data, status) = try? await fetcher.get(url), status == 200,
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let title = object["title"] as? String, !title.isEmpty
         else { return nil }
-        return object["title"] as? String
+        return RealInfo(title: title, channel: (object["author_name"] as? String) ?? "")
     }
 
     // MARK: The rules
@@ -173,16 +313,21 @@ public final class YouTubeMusicMatcher: Sendable {
         let song = TrackMatching.normalized(songTitle)
         let text = TrackMatching.normalized(videoTitle)
         let takes = ["live", "canli", "konser", "concert", "remix", "akustik", "acoustic", "cover", "slowed", "sped up", "speed up",
-                     "nightcore", "karaoke", "instrumental", "beat", "reverb", "8d"]
+                     "nightcore", "karaoke", "instrumental", "beat", "reverb", "8d", "bass boosted", "mashup"]
         return takes.contains { VideoRanking.contains(words: $0, in: text) && !VideoRanking.contains(words: $0, in: song) }
     }
 
     /// Words of an upload that is about the song but is not its video.
-    static let extras = ["lyrics", "lyric", "sozleri", "sozler", "ceviri", "translation", "reaction", "tepki video"]
+    static let extras = [
+        "lyrics", "lyric", "lyric video", "sozleri", "sozler", "ceviri", "cevirisi", "translation",
+        "reaction", "tepki video", "audio", "official audio", "audio only", "432hz", "432 hz",
+        "tiktok", "tik tok", "fan made", "fanmade", "1 hour", "one hour", "10 hours", "loop",
+        "teaser", "trailer", "snippet", "preview",
+    ]
 
     /// A title that says the upload is another take, a lyric video or the
     /// like, when the song's own title does not say so.
-    static func isNotTheVideo(_ videoTitle: String, songTitle: String) -> Bool {
+    public static func isNotTheVideo(_ videoTitle: String, songTitle: String) -> Bool {
         if isAnotherTake(videoTitle, songTitle: songTitle) { return true }
         let text = TrackMatching.normalized(videoTitle)
         let song = TrackMatching.normalized(songTitle)
@@ -217,28 +362,149 @@ public final class YouTubeMusicMatcher: Sendable {
         return nil
     }
 
+    /// Matches the song's normalized core title against a video's normalized
+    /// title: whole words first, then space-collapsed spelling variants
+    /// ("back 2 la" ↔ "back2la", "s o s" ↔ "sos"), then strict single-token
+    /// abbreviations or initialisms ("b2la" ↔ "back2la" / "back 2 la").
+    static func titleMatches(core: String, in text: String) -> (matched: Bool, exact: Bool) {
+        guard !core.isEmpty, !text.isEmpty else { return (false, false) }
+        if VideoRanking.contains(words: core, in: text) { return (true, true) }
+        let words = text.split(separator: " ").map(String.init)
+        let compact = core.replacingOccurrences(of: " ", with: "")
+        if compact.count >= 3 {
+            if words.contains(compact) { return (true, true) }
+            if words.count >= 2 {
+                for start in 0..<(words.count - 1) {
+                    var joined = words[start]
+                    for end in (start + 1)..<min(words.count, start + 4) {
+                        joined += words[end]
+                        if joined == compact { return (true, true) }
+                        if joined.count >= compact.count { break }
+                    }
+                }
+            }
+        }
+        guard !core.contains(" "), (3...8).contains(core.count) else { return (false, false) }
+        let hasDigit = core.contains(where: \.isNumber)
+        for word in words where word.count > core.count && word.count <= core.count * 3 {
+            if word.first == core.first, word.last == core.last,
+               isOrderedSubsequence(core, in: word),
+               hasDigit || (core.count >= 4 && hasContiguousPair(core, in: word)) {
+                return (true, false)
+            }
+        }
+        if words.count >= 2 {
+            for start in 0..<(words.count - 1) {
+                let maxEnd = min(words.count, start + min(5, core.count))
+                for end in (start + 2)...maxEnd {
+                    let slice = words[start..<end]
+                    if slice.count == core.count, String(slice.compactMap(\.first)) == core {
+                        return (true, false)
+                    }
+                    if hasDigit, slice.count <= 3 {
+                        let joined = slice.joined()
+                        if joined.count > core.count, joined.count <= core.count * 3,
+                           slice.first?.first == core.first, slice.last?.last == core.last,
+                           isOrderedSubsequence(core, in: joined) {
+                            return (true, false)
+                        }
+                    }
+                }
+            }
+        }
+        return (false, false)
+    }
+
+    private static func isOrderedSubsequence(_ needle: String, in haystack: String) -> Bool {
+        var index = haystack.startIndex
+        for ch in needle {
+            guard let found = haystack[index...].firstIndex(of: ch) else { return false }
+            index = haystack.index(after: found)
+        }
+        return true
+    }
+
+    private static func hasContiguousPair(_ needle: String, in haystack: String) -> Bool {
+        let chars = Array(needle)
+        guard chars.count >= 2 else { return false }
+        for i in 0..<(chars.count - 1) {
+            if haystack.contains(String(chars[i...(i + 1)])) { return true }
+        }
+        return false
+    }
+
+    /// All qualifying official video candidates (and exact-length named uploads
+    /// when matching an already-playing clip), ordered by YouTube Music's own
+    /// relevance with named matches first.
+    static func videoCandidates(
+        among entries: [YouTubeMusicEntry], title: String, artist: String, duration: TimeInterval?,
+        includeExactUploads: Bool = false
+    ) -> [YouTubeMusicEntry] {
+        let names = VideoRanking.artistNames(artist)
+        let core = TrackMatching.coreTitle(title)
+        let artistCount = max(1, names.count > 1 ? names.count - 1 : 1)
+        var scored: [(entry: YouTubeMusicEntry, rank: Double, index: Int)] = []
+        for (index, entry) in entries.enumerated() {
+            if entry.kind == .officialVideo {
+                let shared = sharedArtists(entry, names: names)
+                guard shared > 0, !isNotTheVideo(entry.title, songTitle: title) else { continue }
+                let difference = duration.flatMap { song in entry.duration.map { abs($0 - song) } }
+                let match = Self.titleMatches(core: core, in: TrackMatching.normalized(entry.title))
+                let accepted: Bool
+                let base: Double
+                if match.exact {
+                    accepted = difference.map { $0 <= 120 } ?? true
+                    base = 0.0
+                } else if match.matched {
+                    accepted = difference.map { $0 <= 30 } ?? (index == 0)
+                    base = 20.0
+                } else {
+                    accepted = artistCount >= 2 && shared >= 2 && (difference.map { $0 <= 6 } ?? false)
+                    base = 1_000.0
+                }
+                guard accepted else { continue }
+                let rank = base + (includeExactUploads ? (difference ?? 60.0) : Double(index) * 5.0 + min(40.0, difference ?? 20.0))
+                scored.append((entry, rank, index))
+            } else if includeExactUploads, entry.kind == .userUpload,
+                      let song = duration, song > 0, let length = entry.duration, abs(length - song) <= 4,
+                      !isNotTheVideo(entry.title, songTitle: title),
+                      Self.titleMatches(core: core, in: TrackMatching.normalized(entry.title)).matched,
+                      sharedArtists(entry, names: names) > 0 || isNamedVideo(entry, title: title, artist: artist) {
+                let rank = 100.0 + abs(length - song)
+                scored.append((entry, rank, index))
+            }
+        }
+        return scored.sorted { $0.rank != $1.rank ? $0.rank < $1.rank : $0.index < $1.index }.map(\.entry)
+    }
+
     /// Rule 1.
     public static func officialVideo(among entries: [YouTubeMusicEntry], title: String, artist: String, duration: TimeInterval?) -> YouTubeMusicEntry? {
         let names = VideoRanking.artistNames(artist)
         let core = TrackMatching.coreTitle(title)
         let artistCount = max(1, names.count > 1 ? names.count - 1 : 1)
         var best: (entry: YouTubeMusicEntry, distance: Double)?
-        for entry in entries where entry.kind == .officialVideo {
+        for (index, entry) in entries.enumerated() where entry.kind == .officialVideo {
             let shared = sharedArtists(entry, names: names)
-            guard shared > 0, !isAnotherTake(entry.title, songTitle: title) else { continue }
+            guard shared > 0, !isNotTheVideo(entry.title, songTitle: title) else { continue }
             let difference = duration.flatMap { song in entry.duration.map { abs($0 - song) } }
-            let named = VideoRanking.contains(words: core, in: TrackMatching.normalized(entry.title))
+            let match = Self.titleMatches(core: core, in: TrackMatching.normalized(entry.title))
             let accepted: Bool
-            if named {
+            let base: Double
+            if match.exact {
                 // Videos add an intro or an outro; a far longer one is a
                 // film or a medley.
                 accepted = difference.map { $0 <= 120 } ?? true
+                base = 0
+            } else if match.matched {
+                accepted = difference.map { $0 <= 30 } ?? (index == 0)
+                base = 100
             } else {
                 accepted = artistCount >= 2 && shared >= 2 && (difference.map { $0 <= 6 } ?? false)
+                base = 1_000
             }
             guard accepted else { continue }
             // Named after the song first, then the closest in length.
-            let distance = (named ? 0 : 1_000) + (difference ?? 60)
+            let distance = base + (difference ?? 60)
             if best == nil || distance < best!.distance { best = (entry, distance) }
         }
         if let official = best?.entry, let stand = closerUpload(than: official, among: entries, title: title, artist: artist, duration: duration) {

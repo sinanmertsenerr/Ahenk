@@ -194,6 +194,9 @@ struct VideoRankingTests {
         // A session's own upload names the artists and not the song.
         let session = YouTubeVideo(id: "ahenkMock0S", title: "Kestrel x Vale! | Harbor 64 Bars", channel: "Harbor Sessions", duration: 182, isVerifiedChannel: true, viewCount: 1_500_000)
         #expect(VideoRanking.songVideosByLength([session], title: "Saffron Static", artist: "Kestrel ve Vale!", duration: 179).map(\.video.id) == ["ahenkMock0S"])
+        // Another song by a solo artist that happens to share the same length is never mistaken for this song's clip.
+        let differentSong = YouTubeVideo(id: "ahenkMock0D", title: "Kestrel - Different Single (Official Video)", channel: "Kestrel", duration: 180, isOfficialArtistChannel: true, viewCount: 5_000_000)
+        #expect(VideoRanking.songVideosByLength([differentSong], title: "Saffron Static", artist: "Kestrel", duration: 179).isEmpty)
         let results = [
             F.video("ahenkVid021", "KESTREL & VALE - PAPER COMETS (Official Music Video)", channel: "KestrelValeVEVO", duration: 200),
             F.video("ahenkVid022", "Işıklı Sokak - Rıhtımda Dans (Resmi Video)", channel: "Işıklı Sokak", duration: 195),
@@ -530,7 +533,7 @@ struct WallpaperSelectionTests {
     func order() {
         let all = [cover, other, song, motion, song]
         #expect(WallpaperSelection.ordered(all, preference: .motionArtwork).map(\.id) == [motion.id, song.id, other.id, cover.id])
-        #expect(WallpaperSelection.ordered(all, preference: .musicVideo).map(\.id) == [song.id, other.id, motion.id, cover.id])
+        #expect(WallpaperSelection.ordered(all, preference: .musicVideo).map(\.id) == [song.id, motion.id, other.id, cover.id])
     }
 
     @Test("Pinned, then picked, then the best that has not failed; waiting for a better source until patience runs out")
@@ -541,6 +544,14 @@ struct WallpaperSelectionTests {
         #expect(WallpaperSelection.choose(ordered, preference: .motionArtwork, pinned: cover.id, pick: other.id)?.id == cover.id)
         #expect(WallpaperSelection.choose(ordered, preference: .motionArtwork, pick: "gone")?.id == motion.id)
         #expect(WallpaperSelection.choose(ordered, preference: .motionArtwork, failed: [motion.id])?.id == song.id)
+
+        // Without the song's own clip, auto-selection falls back to motion artwork or the album cover — never another song's video.
+        let withoutClip = WallpaperSelection.ordered([motion, other, cover], preference: .musicVideo)
+        #expect(WallpaperSelection.choose(withoutClip, preference: .musicVideo)?.id == motion.id)
+        let coverOnly = WallpaperSelection.ordered([other, cover], preference: .musicVideo)
+        #expect(WallpaperSelection.choose(coverOnly, preference: .musicVideo)?.id == cover.id)
+        #expect(WallpaperSelection.choose(coverOnly, preference: .musicVideo, pending: [.artistVideo], waited: false)?.id == cover.id)
+        #expect(WallpaperSelection.choose(coverOnly, preference: .musicVideo, pick: other.id)?.id == other.id, "manual dot picks still work")
 
         let early = [cover]
         #expect(WallpaperSelection.choose(early, preference: .motionArtwork, pending: [.motionArtwork], waited: false) == nil)
@@ -579,9 +590,13 @@ struct WallpaperRequestTests {
         #expect(WallpaperRequest(snapshot: snapshot(.youtubeMusic, id: watch, kind: .artTrack)).tabVideo == nil)
         #expect(WallpaperRequest(snapshot: snapshot(.youtubeMusic, id: watch, kind: nil)).tabVideo == nil, "unknown on YouTube Music: probably a song")
         let official = WallpaperRequest(snapshot: snapshot(.youtubeMusic, id: watch, kind: .officialVideo))
+        #expect(official.isPlayingClip)
         #expect(official.tabVideo?.media == .youtube(videoID: "ahenkMockV2") && official.tabVideo?.kind == .songVideo)
         #expect(official.tabVideo?.duration == 214)
+        #expect(!WallpaperRequest(snapshot: snapshot(.youtubeMusic, id: watch, kind: .artTrack)).isPlayingClip)
+        #expect(!WallpaperRequest(snapshot: snapshot(.youtubeMusic, id: watch, kind: nil)).isPlayingClip)
         let youtube = "https://www.youtube.com/watch?v=ahenkMockV1"
+        #expect(WallpaperRequest(snapshot: snapshot(.youtube, id: youtube, kind: nil)).isPlayingClip)
         #expect(WallpaperRequest(snapshot: snapshot(.youtube, id: youtube, kind: nil)).tabVideo != nil, "a YouTube page is a video")
         #expect(WallpaperRequest(snapshot: snapshot(.youtube, id: youtube, kind: .artTrack)).tabVideo == nil)
         #expect(WallpaperRequest(snapshot: snapshot(.spotifyWeb, id: "spotify:track:x", kind: nil)).tabVideo == nil)

@@ -253,10 +253,12 @@ extension AdapterPayload {
             source = .otherApp
             kind = isMusicApp == true ? .music : .unknown
         }
-        // What the player says about itself wins over the guesses.
+        // What the player says about itself wins over the guesses. For the
+        // standalone YouTube Music web app, a video mediaType marks a music
+        // video clip rather than a non-music video player.
         if let mediaType {
             if mediaType.localizedCaseInsensitiveContains("video") {
-                kind = .video
+                if !isYouTubeMusicApp { kind = .video }
             } else if mediaType.localizedCaseInsensitiveContains("podcast") || mediaType.localizedCaseInsensitiveContains("audiobook") {
                 kind = .podcast
             } else if mediaType.localizedCaseInsensitiveContains("music"), kind == .unknown {
@@ -264,6 +266,12 @@ extension AdapterPayload {
             }
         }
         if isAdvertisement == true { kind = .advertisement }
+
+        let songVideoKind: SongVideoKind? = isYouTubeMusicApp
+            ? Self.inferredYouTubeMusicVideoKind(
+                title: title, album: album, artworkAspectRatio: artworkAspectRatio, mediaType: mediaType
+            )
+            : nil
 
         let isPlaying = self.isPlaying
         let rate: Double = isPlaying ? ((playbackRate ?? 0) > 0 ? playbackRate! : 1) : 0
@@ -308,8 +316,31 @@ extension AdapterPayload {
             capabilities: capabilities,
             contentKind: kind,
             artworkData: artworkData,
-            artworkIdentifier: artworkData.map { data in artworkIdentifier ?? ArtworkDigest.hex(of: data) }
+            artworkIdentifier: artworkData.map { data in artworkIdentifier ?? ArtworkDigest.hex(of: data) },
+            songVideoKind: songVideoKind
         )
+    }
+
+    /// YouTube Music's standalone Safari web app has no browser extension, so
+    /// MediaRemote carries no `musicVideoType`. Songs play over square album
+    /// covers with an album credit; music videos play with an empty album and
+    /// a widescreen (16:9) thumbnail (and often an explicit video title tag).
+    static func inferredYouTubeMusicVideoKind(
+        title: String, album: String, artworkAspectRatio: Double?, mediaType: String?
+    ) -> SongVideoKind? {
+        if !album.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .artTrack }
+        if let mediaType, mediaType.localizedCaseInsensitiveContains("video") { return .officialVideo }
+        if let ratio = artworkAspectRatio, ratio.isFinite, ratio > 0 {
+            if ratio > 1.25 { return .officialVideo }
+            if abs(ratio - 1) <= 0.15 { return .artTrack }
+        }
+        let lower = " " + TrackMatching.normalized(title) + " "
+        let markers = [
+            "official music video", "official video", "music video", "official mv",
+            "official lyric video", "lyric video", "official clip", "resmi klip", "resmi video",
+        ]
+        if markers.contains(where: { lower.contains(" " + $0 + " ") }) { return .officialVideo }
+        return nil
     }
 
     static func shuffle(fromMediaRemote value: Int) -> Bool? {

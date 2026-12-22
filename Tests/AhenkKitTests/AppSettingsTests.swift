@@ -89,7 +89,7 @@ struct AppSettingsTests {
             w.useMotionArtwork = false
             w.useMusicVideos = false
             w.useArtworkFallback = false
-            w.preferredSource = .musicVideo
+            w.preferredSource = .motionArtwork
             w.crossfadeDuration = 3
             w.dimming = 0.5
             w.blur = 0.4

@@ -37,6 +37,14 @@ public final class NowPlayingStreamDecoder {
         let isDiff = (object["diff"] as? Bool) ?? false
 
         if isDiff {
+            // WebKit can publish the PID, parent and metadata in separate
+            // notifications. Never attach an old web app's parent to a new
+            // process while waiting for its identity.
+            if let previous = AdapterPayload.int(fields["processIdentifier"]),
+               let current = AdapterPayload.int(payload["processIdentifier"]),
+               previous != current {
+                fields.removeValue(forKey: "parentApplicationBundleIdentifier")
+            }
             for (key, value) in payload where key != "artworkData" {
                 if value is NSNull {
                     fields.removeValue(forKey: key)

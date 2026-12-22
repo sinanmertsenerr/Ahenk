@@ -56,13 +56,16 @@ final class SongClipTiming {
     static let maximumAudioChunks = 6
     static let maximumCollectedClipSeconds: TimeInterval = 72
     /// System audio: how long a window is, how many at most, and how long
-    /// the whole attempt may take.
-    static let systemWindowSeconds: TimeInterval = 20
-    static let maximumAudioWindows = 4
-    static let maximumSongSeconds: TimeInterval = 45
-    static let systemAudioSeconds: TimeInterval = 60
-    /// How far before the song's place the clip is read on for a match.
-    static let maximumSystemReadAhead: TimeInterval = 48
+    /// the whole attempt may take. Twelve seconds is enough for spectral-flux
+    /// correlation to lock on the first window while still growing up to 50 s.
+    static let systemWindowSeconds: TimeInterval = 12
+    static let maximumAudioWindows = 5
+    static let maximumSongSeconds: TimeInterval = 50
+    static let systemAudioSeconds: TimeInterval = 75
+    /// How far ahead of the song's place the clip is read for a match (covers
+    /// long cinematic intros like 45–90 s on the very first audio window).
+    static let maximumSystemReadAhead: TimeInterval = 96
+    static let maximumSystemChunks = 10
 
     init(
         settings: AppSettings, lyrics: LyricsController, bridge: BridgePlaybackRouter?, cache: CatalogCache,
@@ -152,17 +155,11 @@ final class SongClipTiming {
             guard !Task.isCancelled else { return (nil, true) }
             if let map = audio.map { return (map, false) }
         }
-        let captionMap = await withTaskCancellationHandler {
-            await captions.value
-        } onCancel: {
-            captions.cancel()
-        }
-        guard !Task.isCancelled else { return (nil, true) }
-        // Lyrics can be over a second off. Never move the visible player
-        // on a caption guess while the tab comparison is still running,
-        // or let that guess prevent a better measurement on a later play.
-        if let captionMap { return (captionMap, false) }
         if audio.playerGone { return (nil, true) }
+        // Players without a browser-extension sound stream (Safari Web Apps,
+        // Spotify, Apple Music, local files) should start system-audio capture
+        // immediately rather than stalling 6–16 s on caption/lyrics timeouts;
+        // captions run in parallel as a fallback when system audio cannot lock.
         if listenToSystemAudio != nil {
             let heard = await alignBySystemAudio(
                 track: track, videoID: videoID, videoDuration: videoDuration,
@@ -174,6 +171,16 @@ final class SongClipTiming {
             guard !Task.isCancelled else { return (nil, true) }
             if audio.playerGone { return (nil, true) }
         }
+        let captionMap = await withTaskCancellationHandler {
+            await captions.value
+        } onCancel: {
+            captions.cancel()
+        }
+        guard !Task.isCancelled else { return (nil, true) }
+        // Lyrics can be over a second off. Never move the visible player
+        // on a caption guess while the audio comparison is still running,
+        // or let that guess prevent a better measurement on a later play.
+        if let captionMap { return (captionMap, false) }
 
         // Tier 3: Whisper against timed lyrics, when it can help.
         guard let runner = whisper else { return (nil, audio.transientFailure) }
@@ -392,7 +399,10 @@ final class SongClipTiming {
                 continue
             }
             misses = 0
-            guard let after = snapshot(), after.track.id == before.track.id, after.isPlaying else {
+            guard let after = snapshot(), after.isPlaying,
+                  after.track.id == before.track.id
+                      || (before.track.id.hasPrefix("meta:") && TrackMatching.coreTitle(after.track.title) == TrackMatching.coreTitle(before.track.title))
+            else {
                 return AudioAttempt(playerGone: true)
             }
             // Compare where the song stood at the capture's real start time as
@@ -406,24 +416,48 @@ final class SongClipTiming {
             windows += 1
 
             // The clip's sound for the span the window could fall in, read a
-            // piece at a time while the match is unsure.
+            // piece at a time while the match is unsure. Start from `needStart`
+            // on mid-song playback so chunks are not wasted on unreachable
+            // earlier portions of the clip, and cover long intros up to 120 s.
             let needStart = max(0, beganAt + allowed.lowerBound)
-            let needEnd = min(videoDuration ?? .infinity, beganAt + heard.seconds + allowed.upperBound)
+            if clipSamples.isEmpty, needStart > cursor { cursor = needStart }
+            let readAhead = min(120.0, max(Self.maximumSystemReadAhead, allowed.upperBound + heard.seconds + 8))
+            let targetEnd = min(videoDuration ?? .infinity, beganAt + heard.seconds + allowed.upperBound, needStart + readAhead)
             var shortChunks = 0
-            while chunks < Self.maximumAudioChunks, cursor + 1 < needEnd,
-                  cursor < needStart + Self.maximumSystemReadAhead,
-                  clipSamples.isEmpty || clipStart + Double(clipSamples.count) / max(1, clipRate) < needStart + Self.maximumSystemReadAhead {
-                let span = min(Self.audioChunkSeconds, (videoDuration ?? .infinity) - cursor)
-                guard span >= 4 else { break }
+            var wantedSpan: TimeInterval?
+            chunkLoop: while chunks < Self.maximumSystemChunks, cursor + 1 < targetEnd,
+                             clipSamples.isEmpty || clipStart + Double(clipSamples.count) / max(1, clipRate) < targetEnd {
+                if Task.isCancelled { return AudioAttempt() }
+                let defaultSpan = min(Self.audioChunkSeconds, (videoDuration ?? .infinity) - cursor)
+                let span = min(defaultSpan, wantedSpan ?? defaultSpan)
+                wantedSpan = nil
+                guard span >= 4 else { break chunkLoop }
                 switch await media.sound(from: cursor, seconds: span) {
                 case .sound(let chunk):
                     shortChunks = 0
                     chunks += 1
                     Self.append(chunk.samples, from: chunk.start, rate: chunk.sampleRate, to: &clipSamples, start: &clipStart, rate: &clipRate)
                     cursor = max(cursor + 1, chunk.start + chunk.seconds)
-                case .notYet, .failed:
+                case .notYet(let heldUntil):
+                    if let heldUntil, heldUntil.isFinite {
+                        let available = floor((heldUntil - cursor - 0.1) * 10) / 10
+                        if available >= 4.2, available < span - 0.05 {
+                            wantedSpan = available
+                            continue chunkLoop
+                        }
+                        // If we already hold clip audio up to the player's
+                        // buffer frontier, run alignment now instead of
+                        // waiting for distant seconds that may not be needed.
+                        if !clipSamples.isEmpty, cursor >= heldUntil - 4.2 {
+                            break chunkLoop
+                        }
+                    }
                     shortChunks += 1
-                    if shortChunks >= 3 { break }
+                    if shortChunks >= 4 { break chunkLoop }
+                    try? await Task.sleep(for: .milliseconds(400))
+                case .failed:
+                    shortChunks += 1
+                    if shortChunks >= 3 { break chunkLoop }
                     try? await Task.sleep(for: .milliseconds(400))
                 }
             }
