@@ -100,12 +100,16 @@ final class AppEnvironment {
         } else {
             lookups = .offline
         }
-        return WallpaperController(
+        let controller = WallpaperController(
             settings: settings, nowPlaying: nowPlaying, power: power, demo: demo, lookups: lookups,
             songOverride: demo == nil ? nil : options.wallpaperSong,
             forcedKind: options.wallpaperSource.flatMap(WallpaperCandidate.Kind.init(rawValue:)),
             clipTiming: demo == nil && !services.isDemo ? makeClipTiming() : nil
         )
+        services.onClipBridgeAvailable = { [weak controller] in
+            controller?.clipBridgeBecameAvailable()
+        }
+        return controller
     }()
 
     /// Where a song falls in its clip: YouTube Music's pairing first, then
@@ -127,11 +131,19 @@ final class AppEnvironment {
                     || report.bridgeCapabilities.contains(.sound)
             }
             songSound = { song, from, seconds in
-                guard let key = tab(song)?.tabID,
-                      let result = await bridgeServer.heldSound(inTab: key, from: from, seconds: seconds), result.ok
-                else { return .failed("the song tab did not give its sound") }
-                return result.sound?.window.map(ClipSoundAnswer.sound)
-                    ?? .notYet(heldUntil: result.sound?.heldUntil)
+                guard let key = tab(song)?.tabID else {
+                    return .failed("the song tab is gone")
+                }
+                switch await bridgeServer.heldSoundResult(inTab: key, trackID: song.track.id, from: from, seconds: seconds) {
+                case .success(let result):
+                    guard result.ok else {
+                        return .failed(result.error ?? "the song tab did not give its sound")
+                    }
+                    return result.sound?.window.map(ClipSoundAnswer.sound)
+                        ?? .notYet(heldUntil: result.sound?.heldUntil)
+                case .failure(let failure):
+                    return .failed("bridge \(failure)")
+                }
             }
         }
         // Players that are not a browser tab (Spotify, Apple Music, a file)

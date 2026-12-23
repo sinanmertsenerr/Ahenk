@@ -14,9 +14,15 @@ enum SongClipCheck {
         let fetcher = URLSessionFetcher(timeout: 12)
         let cache = CatalogCache(directory: nil)
         let matcher = YouTubeMusicMatcher(fetcher: fetcher, region: { "US" }, cache: cache)
-        let filed = await matcher.match(title: song.title, artist: song.artist, duration: song.duration > 0 ? song.duration : nil)
+        let matchOutcome = await matcher.rankedMatch(title: song.title, artist: song.artist, duration: song.duration > 0 ? song.duration : nil)
+        let filed: YouTubeMusicEntry?
+        switch matchOutcome {
+        case .videos(let entries): filed = entries.first
+        case .recording(let entry): filed = entry
+        default: filed = nil
+        }
         guard let found = SongClip.clip(from: filed, songDuration: song.duration) else {
-            throw SmokeFailure("YouTube files no official video for the song (\(filed.map { "\($0.kind.rawValue) \u{201C}\($0.title)\u{201D}" } ?? "nothing found"))")
+            throw SmokeFailure("YouTube files no official video for the song (\(filed.map { "\($0.kind.rawValue) \u{201C}\($0.title)\u{201D}" } ?? String(describing: matchOutcome)))")
         }
         let video = found.video
         let about = "clip \u{201C}\(video.title)\u{201D} (\(video.id), \(Int(video.duration ?? 0)) s against the song's \(Int(song.duration)) s)"
@@ -244,35 +250,58 @@ enum SongClipCheck {
         }
     }
 
-    /// Test the live muted decoder against a synthetic 1x reference,
-    /// independently of uncertainties in the song's words or audio.
+    /// Test the live muted decoder against a synthetic 1x reference: minor
+    /// drift converges smoothly via bounded `.setRate` micro-slew into the
+    /// bridge deadband with zero hard seeks, while a large discontinuity snaps.
     private static func checkClock(_ media: YouTubeMediaView) async throws -> String {
         defer { media.track(rate: 1) }
         var notes: [String] = []
-        for drift in [0.12, -0.35, 0.075] {
+        // 1. Minor drift converges via micro-slew with zero hard seeks.
+        for drift in [0.22, -0.28] {
             guard let start = await sample(media), media.sampledRate != nil else {
                 throw SmokeFailure("No direct video clock")
             }
             let began = Date()
             let reference = start - drift
+            let before = media.corrections
             var time = start
             var stable = 0
             media.resetSync()
-            while Date().timeIntervalSince(began) < 4 {
+            while Date().timeIntervalSince(began) < 10 {
                 let now = Date()
-                media.follow(time: time, target: reference + now.timeIntervalSince(began), duration: media.duration, rate: 1, now: now)
+                media.follow(
+                    time: time, target: reference + now.timeIntervalSince(began),
+                    duration: media.duration, rate: 1, now: now, source: .bridge
+                )
                 try await Task.sleep(for: .seconds(VideoSync.clockInterval))
                 guard let next = await sample(media), media.sampledRate != nil else { stable = 0; continue }
                 time = next
                 let elapsed = Date().timeIntervalSince(began)
                 let error = time - (reference + elapsed)
-                stable = abs(error) <= VideoSync.frameTolerance ? stable + 1 : 0
+                stable = abs(error) <= 0.08 ? stable + 1 : 0
                 if stable >= 3 {
-                    notes.append(String(format: "%+.0f to %+.0f ms in %.0f ms", drift * 1000, error * 1000, elapsed * 1000))
+                    guard media.corrections == before else {
+                        throw SmokeFailure("Minor drift \(drift) s triggered a hard seek instead of micro-slew")
+                    }
+                    notes.append(String(format: "slew %+.0f to %+.0f ms in %.1f s", drift * 1000, error * 1000, elapsed))
                     break
                 }
             }
-            guard stable >= 3 else { throw SmokeFailure("Live clock did not settle for drift \(drift) s") }
+            guard stable >= 3 else { throw SmokeFailure("Live clock did not slew-settle for drift \(drift) s") }
+        }
+        // 2. Explicit discontinuity snaps via hard seek.
+        if let start = await sample(media), media.sampledRate != nil {
+            let before = media.corrections
+            let target = max(1, start + 6)
+            media.resetSync()
+            let command = media.follow(
+                time: start, target: target, duration: media.duration,
+                rate: 1, now: Date(), source: .bridge, discontinuity: true
+            )
+            guard case .seek = command, media.corrections == before + 1 else {
+                throw SmokeFailure("Discontinuity did not trigger a hard seek")
+            }
+            notes.append("discontinuity seek ok")
         }
         return "; synthetic drift on live video: " + notes.joined(separator: ", ")
     }

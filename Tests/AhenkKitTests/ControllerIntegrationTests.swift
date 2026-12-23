@@ -1,0 +1,805 @@
+import Foundation
+import os
+import Testing
+@testable import AhenkKit
+
+@Suite("Stage 2 controller, alignment, and sync integration")
+struct ControllerIntegrationTests {
+    private static let sampleRate = 16_000.0
+    private let t0 = Date(timeIntervalSinceReferenceDate: 950_000_000)
+
+    // MARK: - Helpers
+
+    private struct DeterministicRNG {
+        var state: UInt64
+
+        mutating func nextUnit() -> Double {
+            state ^= state >> 12
+            state ^= state << 25
+            state ^= state >> 27
+            let value = state &* 2_685_821_657_736_338_717
+            return Double(value >> 11) * (1.0 / Double(1 << 53))
+        }
+
+        mutating func nextSigned() -> Float {
+            Float(nextUnit() * 2 - 1)
+        }
+    }
+
+    private func makeMusic(seconds: Double, seed: UInt64, rate: Double = sampleRate) -> [Float] {
+        let count = Int((seconds * rate).rounded())
+        var out = [Float](repeating: 0, count: count)
+        var rng = DeterministicRNG(state: seed == 0 ? 1 : seed)
+        let scale = [110.0, 123.47, 130.81, 146.83, 164.81, 174.61, 196.0, 220.0, 261.63, 293.66, 329.63, 392.0, 440.0, 523.25, 659.25]
+        var cursor = 0.08
+        while cursor < seconds - 0.15 {
+            let step = 0.14 + rng.nextUnit() * 0.42
+            let baseFreq = scale[Int(rng.nextUnit() * Double(scale.count)) % scale.count]
+            let lengthSec = 0.12 + rng.nextUnit() * 0.45
+            let startIdx = Int(cursor * rate)
+            let length = min(count - startIdx, Int(lengthSec * rate))
+            let amp = 0.12 + rng.nextUnit() * 0.18
+            let decay = 4.0 + rng.nextUnit() * 14.0
+            let noise = rng.nextUnit() < 0.45 ? (0.08 + rng.nextUnit() * 0.14) : 0
+            let twoPi = 2.0 * Double.pi
+            let f2 = min(rate * 0.45, baseFreq * 2.0)
+            let f3 = min(rate * 0.45, baseFreq * 3.01)
+            let f4 = min(rate * 0.45, baseFreq * 5.02)
+            for idx in 0..<max(0, length) {
+                let pos = startIdx + idx
+                if pos >= count { break }
+                let t = Double(idx) / rate
+                let env = min(1.0, t / 0.008) * exp(-t * decay)
+                let tonal = sin(twoPi * baseFreq * t)
+                    + 0.65 * sin(twoPi * f2 * t)
+                    + 0.40 * sin(twoPi * f3 * t)
+                    + 0.25 * sin(twoPi * f4 * t)
+                let transient = noise * exp(-t * 45.0) * Double(rng.nextSigned())
+                out[pos] += Float(amp * env * tonal + transient)
+            }
+            cursor += step
+        }
+        return out
+    }
+
+    private func makeClip(from song: [Float], offset: Double, clipDuration: Double, introSeed: UInt64 = 777) -> [Float] {
+        let rate = Self.sampleRate
+        let count = Int((clipDuration * rate).rounded())
+        var clip = makeMusic(seconds: clipDuration, seed: introSeed)
+        let shiftSamples = Int((offset * rate).rounded())
+        for i in 0..<count {
+            let songIdx = i - shiftSamples
+            if songIdx >= 0, songIdx < song.count {
+                clip[i] = song[songIdx] * 0.8
+            } else {
+                clip[i] *= 0.35
+            }
+        }
+        return clip
+    }
+
+    private func snapshot(
+        id: String,
+        source: MusicSource = .youtubeMusic,
+        bundle: String? = "com.officecommun.search.webapp.TEST",
+        instance: String? = "webapp/42",
+        title: String,
+        artist: String = "Nova Atlas",
+        duration: TimeInterval = 200,
+        elapsed: TimeInterval = 10,
+        rate: Double = 1.0,
+        at: Date? = nil,
+        isPositionKnown: Bool = true,
+        videoKind: SongVideoKind? = nil
+    ) -> NowPlayingSnapshot {
+        NowPlayingSnapshot(
+            track: Track(id: id, source: source, title: title, artist: artist, duration: duration),
+            bundleIdentifier: bundle,
+            instanceIdentifier: instance,
+            elapsedTime: elapsed,
+            playbackRate: rate,
+            timestamp: at ?? t0,
+            isPositionKnown: isPositionKnown,
+            contentKind: .music,
+            songVideoKind: videoKind
+        )
+    }
+
+    // MARK: - 1. Outgoing-video race
+
+    @Test("Delayed position replies arriving 8-11 ms after 4 consecutive track transitions issue zero outgoing seeks")
+    func outgoingVideoRaceFourTransitions() {
+        var coordinator = WallpaperSyncCoordinator()
+
+        struct TransitionCase {
+            let outgoingVideo: String
+            let from: NowPlayingSnapshot
+            let to: NowPlayingSnapshot
+            let jumpSeconds: Double
+        }
+
+        let cases: [TransitionCase] = [
+            // +206 s jump across songs on same player
+            TransitionCase(
+                outgoingVideo: "youtube:outVid00001",
+                from: snapshot(id: "https://music.youtube.com/watch?v=songAAA0001", title: "Harbor Drift", elapsed: 2),
+                to: snapshot(id: "https://music.youtube.com/watch?v=songBBB0002", title: "Copper Skies", elapsed: 208),
+                jumpSeconds: 206
+            ),
+            // +118 s jump when switching browser instance / player
+            TransitionCase(
+                outgoingVideo: "youtube:outVid00002",
+                from: snapshot(id: "https://music.youtube.com/watch?v=songBBB0002", instance: "webapp/42", title: "Copper Skies", elapsed: 12),
+                to: snapshot(id: "https://music.youtube.com/watch?v=songCCC0003", instance: "search/99", title: "Glass Morning", elapsed: 130),
+                jumpSeconds: 118
+            ),
+            // +162 s jump when switching recordings of the same title
+            TransitionCase(
+                outgoingVideo: "youtube:outVid00003",
+                from: snapshot(id: "https://music.youtube.com/watch?v=recOrig0001", title: "Midnight Signal", elapsed: 5),
+                to: snapshot(id: "https://music.youtube.com/watch?v=recAlt00002", title: "Midnight Signal", elapsed: 167),
+                jumpSeconds: 162
+            ),
+            // +169 s jump when switching sources (YTM -> Spotify)
+            TransitionCase(
+                outgoingVideo: "youtube:outVid00004",
+                from: snapshot(id: "https://music.youtube.com/watch?v=recAlt00002", source: .youtubeMusic, title: "Midnight Signal", elapsed: 4),
+                to: snapshot(id: "spotify:track:sp999", source: .spotify, bundle: "com.spotify.client", instance: nil, title: "Velvet Orbit", elapsed: 173),
+                jumpSeconds: 169
+            ),
+        ]
+
+        var outgoingSeeks = 0
+        for item in cases {
+            let gen = coordinator.beginSession(snapshot: item.from)
+            let session = coordinator.session!
+            let syncGuard = WallpaperSyncCoordinator.SyncGuard(
+                session: session,
+                candidateID: item.outgoingVideo,
+                viewOwnerGeneration: gen,
+                syncGeneration: 1
+            )
+
+            // Same-track callback BEFORE transition is valid.
+            #expect(syncGuard.isValid(
+                liveGeneration: coordinator.generation,
+                liveSession: coordinator.session,
+                liveSnapshot: item.from,
+                liveWantedID: item.outgoingVideo,
+                liveFrontID: item.outgoingVideo,
+                liveViewOwnerGeneration: gen,
+                liveSyncGeneration: 1,
+                isPlaying: true
+            ))
+
+            // Track transitions; even while outgoing video stays in `front` during lookup
+            // and even if `syncGeneration` wasn't bumped yet, delayed reply must be rejected!
+            #expect(coordinator.trackChanged(comparedTo: item.to))
+            _ = coordinator.beginSession(snapshot: item.to)
+
+            let acceptedAfterTransition = syncGuard.isValid(
+                liveGeneration: coordinator.generation,
+                liveSession: coordinator.session,
+                liveSnapshot: item.to,
+                liveWantedID: item.outgoingVideo, // worst-case stale wanted
+                liveFrontID: item.outgoingVideo,  // outgoing video still visible during crossfade
+                liveViewOwnerGeneration: gen,
+                liveSyncGeneration: 1,
+                isPlaying: true
+            )
+            if acceptedAfterTransition { outgoingSeeks += 1 }
+
+            // Even if `beginSession` had NOT run yet (snapshot updated 8 ms before lookup reset):
+            let staleBeforeReset = syncGuard.isValid(
+                liveGeneration: gen,
+                liveSession: session,
+                liveSnapshot: item.to,
+                liveWantedID: item.outgoingVideo,
+                liveFrontID: item.outgoingVideo,
+                liveViewOwnerGeneration: gen,
+                liveSyncGeneration: 1,
+                isPlaying: true
+            )
+            if staleBeforeReset { outgoingSeeks += 1 }
+        }
+
+        // Ending playback also invalidates any in-flight callback immediately.
+        let activeGen = coordinator.beginSession(snapshot: cases[0].from)
+        let stopGuard = WallpaperSyncCoordinator.SyncGuard(
+            session: coordinator.session!,
+            candidateID: "youtube:outVid00001",
+            viewOwnerGeneration: activeGen,
+            syncGeneration: 2
+        )
+        _ = coordinator.endSession()
+        if stopGuard.isValid(
+            liveGeneration: coordinator.generation,
+            liveSession: coordinator.session,
+            liveSnapshot: nil,
+            liveWantedID: "youtube:outVid00001",
+            liveFrontID: "youtube:outVid00001",
+            liveViewOwnerGeneration: activeGen,
+            liveSyncGeneration: 2,
+            isPlaying: false
+        ) {
+            outgoingSeeks += 1
+        }
+
+        #expect(outgoingSeeks == 0, "zero seeks may ever be issued to an outgoing video across track transitions")
+    }
+
+    // MARK: - 2. songIDs self-suppression fix
+
+    @Test("Unknown videoType tab ID is never self-suppressed when YTM resolves it as an official video")
+    func unknownTabVideoTypeNotSelfSuppressed() {
+        let watchURL = "https://music.youtube.com/watch?v=ahenkOmv001"
+        // Unknown videoType (`songVideoKind == nil`) on YouTube Music: `tabVideo` is nil.
+        let unknownSnap = snapshot(id: watchURL, source: .youtubeMusic, title: "Glass Harbor", videoKind: nil)
+        let unknownReq = WallpaperRequest(snapshot: unknownSnap)
+        #expect(unknownReq.tabVideo == nil)
+        #expect(unknownReq.tabVideoID == "ahenkOmv001")
+
+        let matchedOMV = YouTubeMusicEntry(
+            id: "ahenkOmv001", title: "Nova Atlas - Glass Harbor (Official Video)",
+            artists: ["Nova Atlas"], duration: 204, kind: .officialVideo
+        )
+        let altOMV = YouTubeMusicEntry(
+            id: "ahenkOmv002", title: "Nova Atlas - Glass Harbor (Director's Cut)",
+            artists: ["Nova Atlas"], duration: 215, kind: .officialVideo
+        )
+
+        let res = WallpaperSyncCoordinator.resolveMusicMatch(outcome: .videos([matchedOMV, altOMV]), request: unknownReq)
+        #expect(!res.shouldStop)
+        #expect(!res.shouldRunFallbackSearch)
+        #expect(res.primaryCandidates.map(\.id) == ["youtube:ahenkOmv001"], "tab ID resolved as OMV must be inserted, not self-suppressed")
+        #expect(res.alternateCandidates.map(\.id) == ["youtube:ahenkOmv002"])
+        #expect(!res.excludedArtTrackIDs.contains("ahenkOmv001"))
+
+        // Confirmed artTrack tab ID IS excluded, and if YTM only returns that art track, fallback search is NOT killed!
+        let artSnap = snapshot(id: "https://music.youtube.com/watch?v=ahenkAtv001", source: .youtubeMusic, title: "Glass Harbor", videoKind: .artTrack)
+        let artReq = WallpaperRequest(snapshot: artSnap)
+        let artOnlyRes = WallpaperSyncCoordinator.resolveMusicMatch(
+            outcome: .videos([YouTubeMusicEntry(id: "ahenkAtv001", title: "Glass Harbor", artists: ["Nova Atlas"], duration: 200, kind: .artTrack)]),
+            request: artReq
+        )
+        #expect(artOnlyRes.excludedArtTrackIDs.contains("ahenkAtv001"))
+        #expect(artOnlyRes.primaryCandidates.isEmpty)
+        #expect(artOnlyRes.shouldRunFallbackSearch, "never suppress fallback search when no usable video was inserted")
+    }
+
+    // MARK: - 3. Ranked alternate OMV fallback, cancellation, and embedChecked replay persistence
+
+    @Test("Ranked alternate OMVs promote on embed/playback failure, cancelled lookups skip fallback, and rejected IDs stay gated on replay")
+    func rankedAlternatesCancellationAndReplayGuard() {
+        let req = WallpaperRequest(snapshot: snapshot(id: "spotify:track:1", source: .spotify, title: "Glass Harbor"))
+        let omv1 = YouTubeMusicEntry(id: "ahenkOmv101", title: "Glass Harbor (Official Video)", artists: ["Nova Atlas"], duration: 204, kind: .officialVideo)
+        let omv2 = YouTubeMusicEntry(id: "ahenkOmv102", title: "Glass Harbor (Official Video 2)", artists: ["Nova Atlas"], duration: 206, kind: .officialVideo)
+        let omv3 = YouTubeMusicEntry(id: "ahenkOmv103", title: "Glass Harbor (Official Video 3)", artists: ["Nova Atlas"], duration: 208, kind: .officialVideo)
+
+        // Cancelled outcome stops immediately and NEVER runs fallback search.
+        let cancelled = WallpaperSyncCoordinator.resolveMusicMatch(outcome: .cancelled, request: req)
+        #expect(cancelled.shouldStop && !cancelled.shouldRunFallbackSearch && cancelled.primaryCandidates.isEmpty)
+
+        // Transport failure and unrecognized payload stay distinct from .notFound and allow fallback search.
+        let transport = WallpaperSyncCoordinator.resolveMusicMatch(outcome: .transportFailure, request: req)
+        #expect(!transport.shouldStop && transport.shouldRunFallbackSearch && transport.wasTransientFailure)
+        let payload = WallpaperSyncCoordinator.resolveMusicMatch(outcome: .unrecognizedPayload, request: req)
+        #expect(!payload.shouldStop && payload.shouldRunFallbackSearch && payload.wasTransientFailure)
+        let absent = WallpaperSyncCoordinator.resolveMusicMatch(outcome: .notFound, request: req)
+        #expect(!absent.shouldStop && absent.shouldRunFallbackSearch && !absent.wasTransientFailure)
+
+        // Ranked OMV promotion through embed rejection and playback failure.
+        let res = WallpaperSyncCoordinator.resolveMusicMatch(outcome: .videos([omv1, omv2, omv3]), request: req)
+        #expect(res.primaryCandidates.map(\.id) == ["youtube:ahenkOmv101"])
+        #expect(res.alternateCandidates.map(\.id) == ["youtube:ahenkOmv102", "youtube:ahenkOmv103"])
+
+        var coord = WallpaperSyncCoordinator()
+        let gen1 = coord.beginSession(snapshot: snapshot(id: "spotify:track:1", source: .spotify, title: "Glass Harbor"))
+        coord.storeRankedAlternates(res.alternateCandidates, forGeneration: gen1)
+
+        // 1st OMV fails oEmbed (disabled) -> 2nd ranked OMV promoted automatically!
+        let began1 = coord.beginEmbedCheck(candidateID: "youtube:ahenkOmv101")
+        #expect(began1)
+        let embed1 = coord.finishEmbedCheck(candidateID: "youtube:ahenkOmv101", generation: gen1, status: .disabled, titleMismatch: false)
+        #expect(embed1 == .rejected(promotedAlternate: res.alternateCandidates[0]))
+        #expect(coord.unembeddableIDs.contains("youtube:ahenkOmv101"))
+
+        // 2nd OMV passes oEmbed, then fails at runtime playback -> 3rd ranked OMV promoted!
+        let began2 = coord.beginEmbedCheck(candidateID: "youtube:ahenkOmv102")
+        #expect(began2)
+        let embed2 = coord.finishEmbedCheck(candidateID: "youtube:ahenkOmv102", generation: gen1, status: .embeddable, titleMismatch: false)
+        #expect(embed2 == .allowed)
+        let promoted3 = coord.markFailed(
+            candidateID: "youtube:ahenkOmv102", isSongVideo: true, everyEmbedded: false,
+            offer: [res.primaryCandidates[0], res.alternateCandidates[0], .artwork]
+        )
+        #expect(promoted3?.id == "youtube:ahenkOmv103")
+
+        // Stale generation embed completion is ignored after switching tracks.
+        let gen2 = coord.beginSession(snapshot: snapshot(id: "spotify:track:2", source: .spotify, title: "Other Song"))
+        let staleEmbed = coord.finishEmbedCheck(candidateID: "youtube:ahenkOmv103", generation: gen1, status: .disabled, titleMismatch: false)
+        #expect(staleEmbed == .ignored)
+        #expect(!coord.failed.contains("youtube:ahenkOmv103"))
+
+        // Replay of track 1: previously rejected `ahenkOmv101` MUST NOT bypass validation!
+        _ = coord.beginSession(snapshot: snapshot(id: "spotify:track:1", source: .spotify, title: "Glass Harbor"))
+        #expect(!coord.canSkipEmbedCheck(candidateID: "youtube:ahenkOmv101"))
+        let replayBegan1 = coord.beginEmbedCheck(candidateID: "youtube:ahenkOmv101")
+        #expect(!replayBegan1, "known unembeddable ID immediately rejected on replay")
+        #expect(coord.failed.contains("youtube:ahenkOmv101"))
+        // Previously allowed `ahenkOmv102` must also re-validate per session (no stale cross-song embedChecked bypass).
+        #expect(!coord.canSkipEmbedCheck(candidateID: "youtube:ahenkOmv102"))
+        _ = gen2
+    }
+
+    // MARK: - 4. Delayed reveal behind artwork
+
+    @Test("Pending large-offset clips stay hidden behind artwork until a verified map arrives or deadline expires")
+    func delayedRevealBehindArtwork() {
+        let video = WallpaperCandidate.youtube(
+            YouTubeVideo(id: "ahenkTex001", title: "TEXAS (Official Video)", channel: "Artist", duration: 202),
+            kind: .songVideo
+        )
+        let ordered = [video, .artwork]
+        let texasGuess = SongClip.guess(songDuration: 106, videoDuration: 202)
+        #expect(texasGuess?.confidence == .pending && texasGuess?.needsDelayedReveal == true)
+
+        var coord = WallpaperSyncCoordinator()
+        _ = coord.beginSession(snapshot: snapshot(id: "sp:texas", source: .spotify, title: "TEXAS", duration: 106))
+
+        // At t = 0 s and t = 5 s: hidden behind artwork while preloading.
+        let early = coord.presentationTarget(
+            choice: video, ordered: ordered, allowsVideo: true,
+            map: nil, guess: texasGuess, isManualPick: false, now: t0, deadline: 12
+        )
+        #expect(early.visible?.id == WallpaperCandidate.artwork.id)
+        #expect(early.preload?.id == video.id)
+        #expect(early.wakeAt == t0.addingTimeInterval(12))
+
+        // An unverified provisional/pending `onLikely` audio map still keeps video hidden behind artwork.
+        let unverifiedLikely = SongClipMap(offset: 44.46, sharedSeconds: 106, confidence: .pending)
+        let mid = coord.presentationTarget(
+            choice: video, ordered: ordered, allowsVideo: true,
+            map: nil, guess: unverifiedLikely, isManualPick: false, now: t0.addingTimeInterval(5), deadline: 12
+        )
+        #expect(mid.visible?.id == WallpaperCandidate.artwork.id)
+        #expect(mid.preload?.id == video.id)
+
+        // The moment a `.verified` map arrives (e.g. at t = 6 s), reveal IMMEDIATELY!
+        let verified = SongClipMap(offset: 44.46, sharedSeconds: 106, confidence: .verified)
+        let revealed = coord.presentationTarget(
+            choice: video, ordered: ordered, allowsVideo: true,
+            map: verified, guess: texasGuess, isManualPick: false, now: t0.addingTimeInterval(6), deadline: 12
+        )
+        #expect(revealed.visible?.id == video.id)
+        #expect(revealed.preload == nil)
+        #expect(revealed.wakeAt == nil)
+
+        // If verification never arrives, bounded deadline expiration reveals the video.
+        var deadlineCoord = WallpaperSyncCoordinator()
+        _ = deadlineCoord.beginSession(snapshot: snapshot(id: "sp:texas", source: .spotify, title: "TEXAS", duration: 106))
+        let beforeDeadline = deadlineCoord.presentationTarget(
+            choice: video, ordered: ordered, allowsVideo: true,
+            map: nil, guess: texasGuess, isManualPick: false, now: t0, deadline: 12
+        )
+        #expect(beforeDeadline.visible?.id == WallpaperCandidate.artwork.id)
+        let atDeadline = deadlineCoord.presentationTarget(
+            choice: video, ordered: ordered, allowsVideo: true,
+            map: nil, guess: texasGuess, isManualPick: false, now: t0.addingTimeInterval(12), deadline: 12
+        )
+        #expect(atDeadline.visible?.id == video.id && atDeadline.preload == nil)
+
+        // Close-length `.provisional` clips (`needsDelayedReveal == false`) reveal immediately without hiding behind artwork.
+        let closeGuess = SongClip.guess(songDuration: 186, videoDuration: 188)
+        #expect(closeGuess?.confidence == .provisional && closeGuess?.needsDelayedReveal == false)
+        let immediate = deadlineCoord.presentationTarget(
+            choice: video, ordered: ordered, allowsVideo: true,
+            map: nil, guess: closeGuess, isManualPick: false, now: t0, deadline: 12
+        )
+        #expect(immediate.visible?.id == video.id && immediate.preload == nil)
+    }
+
+    // MARK: - 5. Late `.clip` capability / reconnect bounded retry & hearing retry
+
+    @Test("Late .clip capability and reconnect trigger bounded pairing retries; permanent .noPairing stops retries")
+    func bridgeAvailabilityBoundedRetries() {
+        var coord = WallpaperSyncCoordinator()
+        let gen = coord.beginSession(snapshot: snapshot(id: "sp:1", source: .spotify, title: "Glass Harbor"))
+        let cid = "youtube:ahenkVid001"
+
+        // Initial attempt fails transiently with `.noCapability`.
+        let beganInitial = coord.beginPairing(candidateID: cid, isRetry: false)
+        #expect(beganInitial)
+        let fin0 = coord.finishPairing(candidateID: cid, generation: gen, outcome: .transient(.noCapability))
+        #expect(fin0.accepted && !fin0.shouldRetryImmediately)
+
+        // 1st `onClipBridgeAvailable`: eligible for bounded retry #1.
+        let retryList1 = coord.clipBridgeBecameAvailable(candidateIDs: [cid], verifiedIDs: [])
+        #expect(retryList1 == [cid])
+        let beganRetry1 = coord.beginPairing(candidateID: cid, isRetry: true)
+        #expect(beganRetry1)
+        #expect(coord.pairingRetries[cid] == 1)
+        _ = coord.finishPairing(candidateID: cid, generation: gen, outcome: .transient(.disconnected))
+
+        // 2nd `onClipBridgeAvailable`: eligible for bounded retry #2; while in-flight, another reconnect queues retry #3!
+        let retryList2 = coord.clipBridgeBecameAvailable(candidateIDs: [cid], verifiedIDs: [])
+        #expect(retryList2 == [cid])
+        let beganRetry2 = coord.beginPairing(candidateID: cid, isRetry: true)
+        #expect(beganRetry2)
+        #expect(coord.pairingRetries[cid] == 2)
+        // Reconnect while retry #2 is in-flight queues an immediate follow-up if #2 fails transiently.
+        let retryWhileInFlight = coord.clipBridgeBecameAvailable(candidateIDs: [cid], verifiedIDs: [])
+        #expect(retryWhileInFlight.isEmpty)
+        let fin2 = coord.finishPairing(candidateID: cid, generation: gen, outcome: .transient(.timedOut))
+        #expect(fin2.accepted && fin2.shouldRetryImmediately)
+
+        // Retry #3 executes and exhausts the retry cap (`maxPairingRetries = 3`).
+        let beganRetry3 = coord.beginPairing(candidateID: cid, isRetry: true)
+        #expect(beganRetry3)
+        #expect(coord.pairingRetries[cid] == 3)
+        _ = coord.finishPairing(candidateID: cid, generation: gen, outcome: .transient(.tabMissing))
+        let exhaustedRetries = coord.clipBridgeBecameAvailable(candidateIDs: [cid], verifiedIDs: [])
+        #expect(exhaustedRetries.isEmpty, "retry budget is bounded")
+
+        // Confirmed `.noPairing` never retries on bridge availability.
+        let cid2 = "youtube:ahenkVid002"
+        let beganCid2 = coord.beginPairing(candidateID: cid2, isRetry: false)
+        #expect(beganCid2)
+        _ = coord.finishPairing(candidateID: cid2, generation: gen, outcome: .noPairing)
+        let noPairingRetries = coord.clipBridgeBecameAvailable(candidateIDs: [cid2], verifiedIDs: [])
+        #expect(noPairingRetries.isEmpty)
+
+        // Transient hearing failures schedule bounded retries without player recreation.
+        let h1 = coord.nextHearingRetryDelay(candidateID: cid)
+        let h2 = coord.nextHearingRetryDelay(candidateID: cid)
+        let h3 = coord.nextHearingRetryDelay(candidateID: cid)
+        let h4 = coord.nextHearingRetryDelay(candidateID: cid)
+        #expect(h1 == 1.5 && h2 == 3.0 && h3 == 4.5 && h4 == nil)
+    }
+
+    // MARK: - 6. BridgeClip.direction == .counterpart & songVideoType
+
+    @Test("BridgeClip.direction == .counterpart and songVideoType wire cleanly into SongClipMap and ClipPairingOutcome")
+    func counterpartDirectionAndSongVideoType() throws {
+        // Extension 1.7.6 reversed wrapper (primary=ATV song, counterpart=OMV video) normalized into video/song order.
+        let counterpartClip = BridgeClip(
+            videoID: "ahenkTex00V",
+            songID: "ahenkTex00S",
+            songSeconds: 106,
+            direction: .counterpart,
+            songVideoType: "MUSIC_VIDEO_TYPE_ATV",
+            segments: [
+                .init(video: 44.46, song: 0, duration: 60),
+                .init(video: 120.46, song: 60, duration: 46),
+            ]
+        )
+        let map = try #require(SongClipMap(
+            counterpartClip, songID: "ahenkTex00S", videoID: "ahenkTex00V", songDuration: 106, videoDuration: 202
+        ))
+        #expect(map.isVerified && map.segments.count == 2)
+        #expect(abs(map.videoPosition(song: 10) - 54.46) < 0.001)
+        #expect(abs(map.videoPosition(song: 70) - 130.46) < 0.001)
+
+        // Also verified through `ClipPairingOutcome.resolve`.
+        let track = Track(id: "https://music.youtube.com/watch?v=ahenkTex00S", source: .youtubeMusic, title: "TEXAS", artist: "Artist", duration: 106)
+        let resolved = ClipPairingOutcome.resolve(.success(counterpartClip), track: track, videoID: "ahenkTex00V", videoDuration: 202)
+        #expect(resolved == .mapped(map))
+
+        // Forward clip whose `songVideoType` is NOT an art track (e.g. OMV or podcast) is rejected!
+        let badTypeClip = BridgeClip(
+            videoID: "ahenkTex00V", songID: "ahenkTex00S", songSeconds: 106,
+            direction: .counterpart, songVideoType: "MUSIC_VIDEO_TYPE_OMV",
+            segments: [.init(video: 44.46, song: 0, duration: 106)]
+        )
+        #expect(SongClipMap(badTypeClip, songID: "ahenkTex00S", videoID: "ahenkTex00V", songDuration: 106, videoDuration: 202) == nil)
+        #expect(SongClipMap(badTypeClip, songDuration: 106) == nil)
+
+        // Untyped `.counterpart` without songID, songVideoType, or songSeconds is rejected.
+        let ungrounded = BridgeClip(
+            videoID: "ahenkTex00V", songID: "ahenkTex00S", songSeconds: nil,
+            direction: .counterpart, songVideoType: nil,
+            segments: [.init(video: 44.46, song: 0, duration: 106)]
+        )
+        #expect(SongClipMap(ungrounded, songID: nil, videoID: "ahenkTex00V", songDuration: 106, videoDuration: 202) == nil)
+        #expect(SongClipMap(ungrounded, songDuration: 106) == nil)
+
+        // Unnormalized reversed axes (`videoID == songID`, `songID == videoID`) still swap axes when type allows video,
+        // and reject when `songVideoType` claims the counterpart is an ATV.
+        let unnormalizedReversed = BridgeClip(
+            videoID: "ahenkTex00S", songID: "ahenkTex00V", songSeconds: 202,
+            direction: .counterpart, songVideoType: "MUSIC_VIDEO_TYPE_OMV",
+            segments: [.init(video: 0, song: 44.46, duration: 106)]
+        )
+        let swapped = try #require(SongClipMap(
+            unnormalizedReversed, songID: "ahenkTex00S", videoID: "ahenkTex00V", songDuration: 106, videoDuration: 202
+        ))
+        #expect(abs(swapped.videoPosition(song: 10) - 54.46) < 0.001)
+
+        let invalidReversedATV = BridgeClip(
+            videoID: "ahenkTex00S", songID: "ahenkTex00V", songSeconds: 202,
+            direction: .counterpart, songVideoType: "MUSIC_VIDEO_TYPE_ATV",
+            segments: [.init(video: 0, song: 44.46, duration: 106)]
+        )
+        #expect(SongClipMap(invalidReversedATV, songID: "ahenkTex00S", videoID: "ahenkTex00V", songDuration: 106, videoDuration: 202) == nil)
+
+        // Failure mapping distinguishes transient failures from permanent `.noPairing`.
+        #expect(ClipPairingOutcome.resolve(.failure(.noCapability), track: track, videoID: "ahenkTex00V", videoDuration: 202) == .transient(.noCapability))
+        #expect(ClipPairingOutcome.resolve(.failure(.disconnected), track: track, videoID: "ahenkTex00V", videoDuration: 202) == .transient(.disconnected))
+        #expect(ClipPairingOutcome.resolve(.failure(.timedOut), track: track, videoID: "ahenkTex00V", videoDuration: 202) == .transient(.timedOut))
+        #expect(ClipPairingOutcome.resolve(.failure(.tabMissing), track: track, videoID: "ahenkTex00V", videoDuration: 202) == .transient(.tabMissing))
+        #expect(ClipPairingOutcome.resolve(.failure(.noPairing), track: track, videoID: "ahenkTex00V", videoDuration: 202) == .noPairing)
+    }
+
+    // MARK: - 7. Incremental audio alignment, mid-song starts, jitter resilience & caption race
+
+    @Test("ClipSampleBuffer preserves accumulated samples across >50 ms jitter, overlaps, and inter-window gaps")
+    func sampleBufferJitterResilience() {
+        let rate = 1_000.0
+        var buf = ClipSampleBuffer()
+        let first = [Float](repeating: 1, count: 5_000) // 0.0 -> 5.0 s
+        buf.append(first, from: 0, rate: rate)
+        #expect(buf.start == 0 && abs(buf.end - 5.0) < 0.001)
+
+        // 180 ms forward timestamp jitter (>50 ms old cutoff!) preserves `first` via exact zero-padding!
+        let second = [Float](repeating: 2, count: 4_000) // 5.18 -> 9.18 s
+        buf.append(second, from: 5.18, rate: rate)
+        #expect(buf.start == 0)
+        #expect(abs(buf.end - 9.18) < 0.002)
+        #expect(buf.samples[0] == 1 && buf.samples[5_050] == 0 && buf.samples[5_200] == 2)
+
+        // Slight backward overlap (-120 ms) trims overlap without throwing away prior samples!
+        let third = [Float](repeating: 3, count: 2_000) // 9.06 -> 11.06 s
+        buf.append(third, from: 9.06, rate: rate)
+        #expect(buf.start == 0 && abs(buf.end - 11.06) < 0.002)
+        #expect(buf.samples[0] == 1 && buf.samples.last == 3)
+
+        // Genuine large seek (+25 s) resets cleanly to the new position.
+        let jumped = [Float](repeating: 4, count: 4_000)
+        buf.append(jumped, from: 36.0, rate: rate)
+        #expect(buf.start == 36.0 && buf.samples.count == 4_000 && buf.samples[0] == 4)
+    }
+
+    @Test("Incremental bridge alignment handles mid-song starts past 72 s, long intros, and rejects unknown positions")
+    func incrementalBridgeAlignmentMidSongAndLongIntro() async throws {
+        let rate = Self.sampleRate
+        let song = makeMusic(seconds: 140, seed: 404)
+        let offset = 45.0 // mid-song at 95 s matches clip at 140 s (far beyond old 72 s / 6-chunk cap!)
+        let clip = makeClip(from: song, offset: offset, clipDuration: 210, introSeed: 505)
+
+        let slice: @Sendable ([Float], TimeInterval, TimeInterval) -> ClipAudioChunk = { buffer, from, seconds in
+            let lo = max(0, Int((from * rate).rounded()))
+            let hi = min(buffer.count, Int(((from + seconds) * rate).rounded()))
+            guard hi - lo >= Int(AudioClipAligner.minimumOverlapSeconds * rate) else { return .notYet(heldUntil: Double(buffer.count) / rate) }
+            return .sound(HeldSound(start: Double(lo) / rate, sampleRate: rate, samples: Array(buffer[lo..<hi])))
+        }
+
+        // Unknown position must refuse alignment cleanly without poisoning state.
+        let unknownResult = await ClipAlignmentEngine.correlateBridgeAudio(
+            songAt: 95, isPositionKnown: false, songDuration: 140, videoDuration: 210,
+            allowed: SongClip.possibleOffsets(songDuration: 140, videoDuration: 210)!,
+            fetchSong: { from, sec in slice(song, from, sec) },
+            fetchClip: { from, sec in slice(clip, from, sec) },
+            onLikely: { _ in }, pollDelay: .milliseconds(1)
+        )
+        #expect(unknownResult.match == nil && unknownResult.transientFailure)
+
+        // Mid-song start at 95 s adapts clip cursor away from 0 s and recovers +45 s cleanly!
+        let requestedStarts = OSAllocatedUnfairLock<[TimeInterval]>(initialState: [])
+        let midSongResult = await ClipAlignmentEngine.correlateBridgeAudio(
+            songAt: 95, isPositionKnown: true, songDuration: 140, videoDuration: 210,
+            allowed: SongClip.possibleOffsets(songDuration: 140, videoDuration: 210)!,
+            fetchSong: { from, sec in slice(song, from, sec) },
+            fetchClip: { from, sec in
+                requestedStarts.withLock { $0.append(from) }
+                return slice(clip, from, sec)
+            },
+            onLikely: { _ in }, pollDelay: .milliseconds(1)
+        )
+        let match = try #require(midSongResult.match)
+        #expect(match.isConfident)
+        #expect(abs(match.offset - offset) < 0.05)
+        let firstClipRequest = try #require(requestedStarts.withLock { $0.first })
+        #expect(firstClipRequest >= 80, "mid-song start must adapt clip read cursor near song position instead of starting at 0 s")
+
+        // Long 92 s cinematic intro from t = 0 s (beyond old 72 s cap) recovers +92 s!
+        let longOffset = 92.0
+        let shortSong = makeMusic(seconds: 40, seed: 606)
+        let longIntroClip = makeClip(from: shortSong, offset: longOffset, clipDuration: 150, introSeed: 707)
+        let longIntroResult = await ClipAlignmentEngine.correlateBridgeAudio(
+            songAt: 0, isPositionKnown: true, songDuration: 40, videoDuration: 150,
+            allowed: SongClip.possibleOffsets(songDuration: 40, videoDuration: 150)!,
+            fetchSong: { from, sec in slice(shortSong, from, sec) },
+            fetchClip: { from, sec in slice(longIntroClip, from, sec) },
+            onLikely: { _ in }, pollDelay: .milliseconds(1)
+        )
+        let longMatch = try #require(longIntroResult.match)
+        #expect(longMatch.isConfident)
+        #expect(abs(longMatch.offset - longOffset) < 0.05)
+    }
+
+    @Test("Incremental system audio starts at 5 s, forwards songPlaybackRate, and preserves samples across gaps")
+    func incrementalSystemAudioWithPlaybackRate() async throws {
+        let rate = Self.sampleRate
+        let playbackRate = 1.2
+        let song = makeMusic(seconds: 40, seed: 808)
+        let trueOffset = 18.5
+        let clip = makeClip(from: song, offset: trueOffset, clipDuration: 70, introSeed: 909)
+
+        // Resample song to wall-clock speed `1.2x` to simulate a sped-up process tap capture.
+        let wallCount = Int(Double(song.count) / playbackRate)
+        let wallSong: [Float] = (0..<wallCount).map { i in
+            let x = Double(i) * playbackRate
+            let idx = min(Int(x), song.count - 1)
+            let next = min(idx + 1, song.count - 1)
+            return song[idx] + Float(x - Double(idx)) * (song[next] - song[idx])
+        }
+
+        let track = Track(id: "sp:varispeed", source: .spotify, title: "Fast Pulse", artist: "Nova Atlas", duration: 40)
+        let cursor = OSAllocatedUnfairLock<TimeInterval>(initialState: 0)
+        let requestedDurations = OSAllocatedUnfairLock<[TimeInterval]>(initialState: [])
+
+        let result = await ClipAlignmentEngine.correlateSystemAudio(
+            track: track,
+            videoDuration: 70,
+            allowed: SongClip.possibleOffsets(songDuration: 40, videoDuration: 70)!,
+            snapshot: {
+                let wall = cursor.withLock { $0 }
+                return NowPlayingSnapshot(
+                    track: track, elapsedTime: wall * playbackRate, playbackRate: playbackRate,
+                    timestamp: t0.addingTimeInterval(wall), isPositionKnown: true, contentKind: .music
+                )
+            },
+            listen: { seconds in
+                requestedDurations.withLock { $0.append(seconds) }
+                let wallStart = cursor.withLock { $0 }
+                let lo = Int((wallStart * rate).rounded())
+                let hi = min(wallSong.count, Int(((wallStart + seconds) * rate).rounded()))
+                guard hi > lo else { return nil }
+                // Advance cursor with an extra 0.5 s gap to simulate inter-window correlation latency!
+                cursor.withLock { $0 = wallStart + seconds + 0.5 }
+                let began = t0.addingTimeInterval(wallStart)
+                return SystemAudioWindow(
+                    samples: Array(wallSong[lo..<hi]), sampleRate: rate,
+                    beganAt: began, endedAt: began.addingTimeInterval(Double(hi - lo) / rate)
+                )
+            },
+            fetchClip: { from, seconds in
+                let lo = max(0, Int((from * rate).rounded()))
+                let hi = min(clip.count, Int(((from + seconds) * rate).rounded()))
+                guard hi - lo >= Int(AudioClipAligner.minimumOverlapSeconds * rate) else {
+                    return .notYet(heldUntil: Double(clip.count) / rate)
+                }
+                return .sound(HeldSound(start: Double(lo) / rate, sampleRate: rate, samples: Array(clip[lo..<hi])))
+            },
+            onLikely: { _ in },
+            now: { t0 },
+            pollDelay: .milliseconds(1)
+        )
+
+        #expect(requestedDurations.withLock { $0.first } == 5.0, "first system window must start incrementally at 5 s, not 12 s")
+        let match = try #require(result.match)
+        #expect(match.isConfident)
+        #expect(abs(match.offset - trueOffset) < 0.08)
+    }
+
+    @Test("Caption alignment completes independently and wins immediately without blocking behind slow audio")
+    func captionWinsImmediatelyOverSlowAudio() async {
+        let audioCancelled = OSAllocatedUnfairLock(initialState: false)
+        let audioFinishedNormally = OSAllocatedUnfairLock(initialState: false)
+        let started = ContinuousClock.now
+        let captionMap = SongClipMap(offset: 44.46, sharedSeconds: 106, confidence: .verified)
+
+        let outcome = await ClipAlignmentEngine.race(
+            audio: {
+                do {
+                    try await Task.sleep(for: .seconds(60))
+                } catch {
+                    audioCancelled.withLock { $0 = true }
+                    return ClipAlignmentEngine.AudioRunResult(transientFailure: true)
+                }
+                audioFinishedNormally.withLock { $0 = true }
+                return ClipAlignmentEngine.AudioRunResult()
+            },
+            captions: {
+                await Task.yield()
+                return captionMap
+            }
+        )
+
+        let elapsed = started.duration(to: .now)
+        #expect(outcome == .matched(captionMap, source: .captions))
+        #expect(!audioFinishedNormally.withLock { $0 }, "caption match must win without waiting for slow audio capture")
+        #expect(audioCancelled.withLock { $0 }, "slow audio task must be cancelled once captions win")
+        #expect(elapsed < .seconds(30), "caption match must not block on the 60 s audio branch")
+
+        // When captions return nil quickly, race continues waiting for audio and returns audio's match.
+        let audioMap = SongClipMap(offset: 12.25, sharedSeconds: 180, confidence: .verified)
+        let audioWins = await ClipAlignmentEngine.race(
+            audio: {
+                await Task.yield()
+                return ClipAlignmentEngine.AudioRunResult(map: audioMap)
+            },
+            captions: { nil }
+        )
+        #expect(audioWins == .matched(audioMap, source: .audio))
+    }
+
+    // MARK: - 8. Smooth `.setRate` micro-slew vs hard `.seek` on discontinuities
+
+    @Test("ClockDriver applies bounded micro-slew and restores nominal rate for minor drift, and hard-seeks on discontinuities")
+    func smoothMicroSlewVsHardSeekDiscontinuity() {
+        // ClockSource selection across bridge vs MediaRemote / desktop sources.
+        let bridgeSnap = snapshot(id: "https://music.youtube.com/watch?v=x1234567890", instance: "webapp/42", title: "A")
+        let safariWebAppSnap = snapshot(id: "meta:1", bundle: "com.apple.Safari.WebApp.ABC", instance: nil, title: "A")
+        let spotifySnap = snapshot(id: "spotify:track:1", source: .spotify, bundle: "com.spotify.client", instance: nil, title: "A")
+        let localSnap = snapshot(id: "local:1", source: .local, bundle: nil, instance: nil, title: "A")
+        #expect(VideoSync.clockSource(for: bridgeSnap) == .bridge)
+        #expect(VideoSync.clockSource(for: localSnap) == .bridge)
+        #expect(VideoSync.clockSource(for: safariWebAppSnap) == .mediaRemote)
+        #expect(VideoSync.clockSource(for: spotifySnap) == .mediaRemote)
+
+        // Clamping stays safely within ±5% of nominal.
+        #expect(VideoSync.clampedPlaybackRate(1.5, nominal: 1.0) == 1.05)
+        #expect(VideoSync.clampedPlaybackRate(0.5, nominal: 1.0) == 0.95)
+        #expect(abs(VideoSync.clampedPlaybackRate(1.5, nominal: 1.2) - 1.26) < 0.0001)
+
+        // 1. Sustained minor drift (-0.25 s) on bridge clock converges via smooth `.setRate` with ZERO hard seeks!
+        var driver = VideoSync.ClockDriver()
+        var videoPos = 20.0 - 0.25
+        var decoderRate = 1.0
+        var rateChanges = 0
+        var seeks = 0
+        for step in 0..<(40 * 4) {
+            let elapsed = Double(step) * 0.25
+            let target = 20.0 + elapsed
+            if step > 0 { videoPos += 0.25 * decoderRate }
+            let cmd = driver.step(
+                time: videoPos, target: target, duration: 210,
+                rate: 1.0, sampledRate: decoderRate, now: t0.addingTimeInterval(elapsed),
+                source: .bridge
+            )
+            switch cmd {
+            case .none:
+                break
+            case .setRate(let r):
+                #expect((0.95...1.05).contains(r))
+                decoderRate = r
+                if abs(r - 1.0) > 0.001 { rateChanges += 1 }
+            case .seek:
+                seeks += 1
+            }
+        }
+        #expect(seeks == 0 && driver.corrections == 0, "minor drift must converge smoothly via micro-slew")
+        #expect(rateChanges > 0)
+        #expect(decoderRate == 1.0, "nominal rate must be restored once converged inside deadband")
+        #expect(abs(videoPos - (20.0 + 39.75)) <= 0.08)
+
+        // 2. Discontinuity during buffering is preserved and triggers a hard seek on the first non-buffering frame.
+        driver.markDiscontinuity()
+        let whileBuffering = driver.step(
+            time: nil, target: 85.0, duration: 210,
+            rate: 1.0, sampledRate: 1.0, now: t0.addingTimeInterval(41),
+            source: .bridge, buffering: true
+        )
+        #expect(whileBuffering == .none && driver.pendingDiscontinuity)
+
+        let afterBuffering = driver.step(
+            time: 60.0, target: 85.0, duration: 210,
+            rate: 1.0, sampledRate: 1.03, now: t0.addingTimeInterval(41.25),
+            source: .bridge, buffering: false
+        )
+        guard case .seek(let seekPos, let resetRate) = afterBuffering else {
+            Issue.record("expected hard seek after preserved discontinuity, got \(afterBuffering)")
+            return
+        }
+        #expect(seekPos > 85.0 && resetRate == 1.0 && driver.corrections == 1 && !driver.pendingDiscontinuity)
+
+        // 3. Song nominal playback rate change (1.0 -> 1.25) updates decoder cleanly without seeking.
+        let rateShift = driver.step(
+            time: 85.5, target: 85.5, duration: 210,
+            rate: 1.25, sampledRate: 1.0, now: t0.addingTimeInterval(42),
+            source: .bridge
+        )
+        #expect(rateShift == .setRate(1.25))
+    }
+}

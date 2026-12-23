@@ -58,12 +58,30 @@ class WallpaperMediaView: NSView {
     var motion = VideoSync.Motion()
     var learnedLead = VideoSync.jumpLead
     var syncGeneration = 0
+    /// The `WallpaperSyncCoordinator.generation` that created this view.
+    /// Outgoing views from earlier songs never receive sync commands.
+    var ownerGeneration: UInt64 = 0
+    /// Segment index in a multi-segment `SongClipMap` at the last sync tick.
+    var lastSegmentIndex: Int?
+    /// One-shot discontinuity signal (user seek, resume, new map, scene cut).
+    var pendingDiscontinuity = false
 
     func resetSync() {
         lastJump = nil
         awaitsLanding = false
         motion = VideoSync.Motion()
+        lastSegmentIndex = nil
+        pendingDiscontinuity = false
         syncGeneration &+= 1
+    }
+
+    func markDiscontinuity() {
+        pendingDiscontinuity = true
+    }
+
+    func consumeDiscontinuity() -> Bool {
+        defer { pendingDiscontinuity = false }
+        return pendingDiscontinuity
     }
 
     var isHeld = false

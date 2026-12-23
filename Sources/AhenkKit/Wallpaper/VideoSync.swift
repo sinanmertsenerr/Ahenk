@@ -42,6 +42,98 @@ public enum VideoSync {
         case seek(TimeInterval)
     }
 
+    /// Selects the clock precision tier for a snapshot: browser extension tabs
+    /// and in-process local/demo players carry a direct clock; MediaRemote and
+    /// AppleScript sources carry coarser reporting jitter.
+    public static func clockSource(for snapshot: NowPlayingSnapshot) -> ClockSource {
+        if snapshot.instanceIdentifier != nil || snapshot.track.source == .local || snapshot.track.source == .demo {
+            return .bridge
+        }
+        return .mediaRemote
+    }
+
+    /// Clamps a decoder micro-slew rate safely within ±5% of the song's nominal
+    /// rate and within valid HTMLMediaElement bounds (`0.25...4.0`).
+    public static func clampedPlaybackRate(_ desired: Double, nominal: Double) -> Double {
+        let base = nominal.isFinite && nominal > 0 ? min(4.0, max(0.25, nominal)) : 1.0
+        guard desired.isFinite, desired > 0 else { return base }
+        let low = max(0.25, base * 0.95)
+        let high = min(4.0, base * 1.05)
+        return min(high, max(low, desired))
+    }
+
+    /// Stateful per-decoder driver pairing `Tracking` with bounded playback-rate
+    /// slewing, nominal rate restoration, and discontinuity preservation across
+    /// transient buffering frames.
+    public struct ClockDriver: Sendable {
+        public enum Command: Equatable, Sendable {
+            case none
+            case setRate(Double)
+            case seek(position: TimeInterval, resetRate: Double)
+        }
+
+        public private(set) var tracking = Tracking()
+        public private(set) var nominalRate: Double = 1.0
+        public private(set) var appliedRate: Double?
+        public private(set) var corrections = 0
+        public private(set) var pendingDiscontinuity = false
+
+        public init() {}
+
+        public mutating func reset(restoringRate nominal: Double? = nil) {
+            tracking = Tracking()
+            appliedRate = nil
+            pendingDiscontinuity = false
+            if let nominal, nominal.isFinite, nominal > 0 {
+                nominalRate = min(4.0, max(0.25, nominal))
+            }
+        }
+
+        public mutating func markDiscontinuity() {
+            pendingDiscontinuity = true
+        }
+
+        public mutating func step(
+            time: TimeInterval?, target: TimeInterval?, duration: TimeInterval?,
+            rate: Double, sampledRate: Double?, now: Date,
+            source: ClockSource = .bridge, buffering: Bool = false, discontinuity: Bool = false
+        ) -> Command {
+            let base = rate.isFinite && rate > 0 ? min(4.0, max(0.25, rate)) : 1.0
+            if discontinuity { pendingDiscontinuity = true }
+            if abs(base - nominalRate) > 0.005 {
+                nominalRate = base
+                tracking = Tracking()
+                appliedRate = nil
+                return .setRate(base)
+            }
+            let effectiveDiscontinuity = pendingDiscontinuity
+            let validFrame = !buffering && (time.map { $0.isFinite && $0 >= 0 } ?? false)
+                && (target.map { $0.isFinite && $0 >= 0 } ?? false)
+            if validFrame {
+                pendingDiscontinuity = false
+            }
+            let action = tracking.action(
+                time: time, target: target, duration: duration, rate: base, now: now,
+                source: source, buffering: buffering, discontinuity: effectiveDiscontinuity
+            )
+            switch action {
+            case .none:
+                if appliedRate == nil, let sampledRate, abs(sampledRate - base) > 0.005 {
+                    return .setRate(base)
+                }
+                return .none
+            case .setRate(let desired):
+                let clamped = VideoSync.clampedPlaybackRate(desired, nominal: base)
+                appliedRate = abs(clamped - base) <= 0.001 ? nil : clamped
+                return .setRate(clamped)
+            case .seek(let position):
+                appliedRate = nil
+                corrections += 1
+                return .seek(position: position, resetRate: base)
+            }
+        }
+    }
+
     /// One tracker per decoder. Pass the song's nominal rate on every
     /// sample, never the temporary rate applied to the muted video.
     public struct Tracking: Sendable {

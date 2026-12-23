@@ -155,21 +155,49 @@ public struct SongClipMap: Codable, Equatable, Sendable {
     /// that plays: a song of another length is another recording (a live
     /// take, another edit), whose stretches say nothing about this one.
     public init?(_ clip: BridgeClip, songDuration: TimeInterval) {
+        if let rawType = clip.songVideoType, SongVideoKind(youTubeType: rawType) != .artTrack { return nil }
+        if let other = clip.songID, other == clip.videoID { return nil }
+        if clip.direction == .counterpart, clip.songVideoType == nil, clip.songSeconds == nil { return nil }
         if songDuration > 0, let length = clip.songSeconds, abs(length - songDuration) > max(3, songDuration * 0.02) { return nil }
         self.init(segments: clip.segments.map { Segment(video: $0.video, song: $0.song, duration: $0.duration) })
     }
 
-    /// The bridge's "video" is the primary item queried. If that was
-    /// the playing recording, reverse both axes and validate songSeconds
-    /// against the counterpart (the wallpaper video).
+    /// Validates a YouTube Music bridge pairing against the requested wallpaper
+    /// `videoID`, optional playing `songID`, durations, `BridgeClip.direction`
+    /// (`.primary` vs `.counterpart`), and `BridgeClip.songVideoType`.
+    ///
+    /// Extension 1.7.6 normalizes segment clocks to `(video, song)` order even
+    /// when `direction == .counterpart` (reversed wrapper where primary was the
+    /// ATV song and counterpart was the requested OMV). If a caller passes an
+    /// unnormalized reversed clip whose `videoID == songID` and `songID == videoID`,
+    /// both axes and `songSeconds` are reversed and validated accordingly.
     public init?(
         _ clip: BridgeClip, songID: String?, videoID: String,
         songDuration: TimeInterval, videoDuration: TimeInterval? = nil
     ) {
         guard let other = clip.songID, BrowserSite.youtubeVideoID(other) == other,
               BrowserSite.youtubeVideoID(clip.videoID) == clip.videoID, clip.videoID != other else { return nil }
+        let forward = clip.videoID == videoID && (songID == nil || other == songID)
         let reverse = clip.videoID == songID && other == videoID
-        guard reverse || (clip.videoID == videoID && (songID == nil || other == songID)) else { return nil }
+        guard forward || reverse else { return nil }
+
+        if let rawType = clip.songVideoType {
+            guard let kind = SongVideoKind(youTubeType: rawType) else { return nil }
+            if reverse {
+                // When reversed, `other` (`clip.songID`) is the wallpaper video, never an art track.
+                guard kind.isMovingPicture else { return nil }
+            } else {
+                // When forward (`.primary` or extension-normalized `.counterpart`), `other` is the paired song.
+                guard kind == .artTrack else { return nil }
+            }
+        }
+        if !reverse, clip.direction == .counterpart,
+           clip.songVideoType == nil, songID == nil, clip.songSeconds == nil {
+            // Require at least one grounding signal (ATV type, known recording ID, or duration)
+            // when accepting a counterpart-derived wrapper.
+            return nil
+        }
+
         let expected = reverse ? videoDuration : songDuration
         if let actual = clip.songSeconds {
             guard actual.isFinite, actual > 0 else { return nil }

@@ -190,6 +190,9 @@ final class WallpaperController {
     @ObservationIgnored private var clipMaps: [String: SongClipMap] = [:]
     @ObservationIgnored private var pairingTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var clipTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var hearingRetryTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var embedTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var primeTasks: [String: Task<Void, Never>] = [:]
     /// Where the song most likely falls in a clip (`SongClip.guess`): the
     /// clip runs from there until its map is known.
     @ObservationIgnored private var clipGuesses: [String: SongClipMap] = [:]
@@ -207,16 +210,18 @@ final class WallpaperController {
     @ObservationIgnored private var isStarted = false
 
     // The song and its lookups.
+    @ObservationIgnored private var coordinator = WallpaperSyncCoordinator()
     @ObservationIgnored private var request: WallpaperRequest?
     @ObservationIgnored private var requestIdentity: String?
     @ObservationIgnored private var found: [WallpaperCandidate] = []
     @ObservationIgnored private var pending: Set<WallpaperCandidate.Kind> = []
-    @ObservationIgnored private var failed: Set<String> = []
-    @ObservationIgnored private var embedChecked: Set<String> = []
-    @ObservationIgnored private var embedChecking: Set<String> = []
     @ObservationIgnored private var lookupStarted = Date.distantPast
     @ObservationIgnored private var lookupTasks: [Task<Void, Never>] = []
     @ObservationIgnored private var wanted: WallpaperCandidate?
+    /// An unverified `.pending` clip preloading silently behind artwork while
+    /// pairing or audio alignment runs (up to `defaultDelayedRevealDeadline`).
+    @ObservationIgnored private var preloadCandidate: WallpaperCandidate?
+    @ObservationIgnored private var delayedRevealWakeAt: Date?
     /// The choice before the embedding check (what the dots highlight).
     @ObservationIgnored private var chosenID: String?
 
@@ -312,12 +317,11 @@ final class WallpaperController {
         for (center, token) in tokens { center.removeObserver(token) }
         tokens = []
         desktop.stop()
-        lookupTasks.forEach { $0.cancel() }
-        lookupTasks = []
+        cancelSessionTasks()
+        coordinator.endSession()
         wake?.cancel()
-        patience?.cancel()
-        syncTimer?.invalidate()
-        syncTimer = nil
+        wake = nil
+        wakeAt = nil
         coverageTimer?.invalidate()
         coverageTimer = nil
         screens.values.forEach { $0.close() }
@@ -325,6 +329,32 @@ final class WallpaperController {
         players.values.forEach { $0.tearDown() }
         players = [:]
         lookups.store.flush()
+    }
+
+    /// Cancels all in-flight lookup, embedding, pairing, hearing, retry, and
+    /// priming tasks and invalidates sync on every existing media view.
+    private func cancelSessionTasks() {
+        lookupTasks.forEach { $0.cancel() }
+        lookupTasks = []
+        embedTasks.values.forEach { $0.cancel() }
+        embedTasks = [:]
+        pairingTasks.values.forEach { $0.cancel() }
+        pairingTasks = [:]
+        clipTasks.values.forEach { $0.cancel() }
+        clipTasks = [:]
+        hearingRetryTasks.values.forEach { $0.cancel() }
+        hearingRetryTasks = [:]
+        primeTasks.values.forEach { $0.cancel() }
+        primeTasks = [:]
+        patience?.cancel()
+        patience = nil
+        syncTimer?.invalidate()
+        syncTimer = nil
+        for screen in screens.values {
+            for view in screen.media.values {
+                view.resetSync()
+            }
+        }
     }
 
     private func listen(_ center: NotificationCenter, _ name: Notification.Name, _ handler: @escaping @MainActor (WallpaperController) -> Void) {
@@ -348,7 +378,7 @@ final class WallpaperController {
         }
         settings.wallpaper.selectedVideoID = nil
         if let request { lookups.store.setPick(candidateID, forSong: request.songKey) }
-        failed.remove(candidateID)
+        coordinator.allowManualChoice(candidateID)
         refresh()
     }
 
@@ -426,43 +456,69 @@ final class WallpaperController {
         } else if case .stopped = music {} else {
             music = .stopped(since: now)
         }
-        // A new song (or new terms, clip/song switch, or settled duration) looks things up again.
+        var transitioned = false
+        // A new song (or new terms, clip/song switch, player switch, or settled duration) looks things up again.
         if let snapshot, follows, settings.wallpaper.enabled {
             let next = makeRequest(snapshot)
             let stableTrackID = next.trackID.hasPrefix("meta:") ? "" : next.trackID
+            let playerKey = PlayerID(snapshot: snapshot).description
             let identity = [
-                next.songKey, next.artist, next.source.rawValue, stableTrackID, next.isPlayingClip ? "clip" : "song",
-                settings.wallpaper.preferredSource.rawValue,
+                next.songKey, next.artist, next.source.rawValue, playerKey, stableTrackID,
+                next.isPlayingClip ? "clip" : "song", settings.wallpaper.preferredSource.rawValue,
             ].joined(separator: "|")
             let durationChanged = request.map { current in
                 (current.duration <= 0 && next.duration > 0)
                     || (current.duration > 0 && next.duration > 0 && abs(current.duration - next.duration) > 3)
             } ?? false
-            if identity != requestIdentity || durationChanged {
+            if identity != requestIdentity || durationChanged || coordinator.trackChanged(comparedTo: snapshot) {
+                transitioned = true
                 requestIdentity = identity
-                startLookup(next)
+                lastPosition = nil
+                startLookup(next, snapshot: snapshot)
             }
-        } else if snapshot == nil || !follows {
-            if request != nil {
+        } else if snapshot == nil || !follows || !settings.wallpaper.enabled {
+            if request != nil || coordinator.session != nil {
+                transitioned = true
                 request = nil
                 requestIdentity = nil
-                lookupTasks.forEach { $0.cancel() }
+                lastPosition = nil
+                cancelSessionTasks()
+                coordinator.endSession()
+                found = []
                 pending = []
+                clipMaps = [:]
+                clipGuesses = [:]
+                clipsToHear = []
+                clipsHeard = []
+                preloadCandidate = nil
+                delayedRevealWakeAt = nil
             }
         }
-        // A seek or a resume brings a following video back in step.
-        if let snapshot {
+        // A seek or a resume on the SAME track brings a following video back in step.
+        // Outgoing videos from an earlier generation never receive sync commands.
+        if let snapshot, !transitioned, snapshot.isPositionKnown {
             let position = snapshot.elapsed(at: now)
             if let last = lastPosition {
                 let expected = last.elapsed + now.timeIntervalSince(last.at) * last.rate
                 if music == .playing && (!wasPlaying || abs(expected - position) > 1.5) {
+                    let generation = coordinator.generation
                     for screen in screens.values {
-                        if let front = screen.front { screen.media[front]?.resetSync() }
+                        if let front = screen.front, let view = screen.media[front], view.ownerGeneration == generation {
+                            view.resetSync()
+                            view.markDiscontinuity()
+                        }
                     }
                     needsSync = true
                 }
             }
             lastPosition = (position, now, snapshot.playbackRate)
+        } else if let snapshot, snapshot.isPositionKnown {
+            lastPosition = (snapshot.elapsed(at: now), now, snapshot.playbackRate)
+        } else {
+            lastPosition = nil
+        }
+        if music == .playing, !wasPlaying, !transitioned {
+            resumePendingHearing()
         }
         refresh()
     }
@@ -508,21 +564,18 @@ final class WallpaperController {
 
     // MARK: Lookups
 
-    private func startLookup(_ request: WallpaperRequest) {
-        lookupTasks.forEach { $0.cancel() }
-        lookupTasks = []
+    private func startLookup(_ request: WallpaperRequest, snapshot: NowPlayingSnapshot?) {
+        cancelSessionTasks()
+        let generation = coordinator.beginSession(snapshot: snapshot)
         self.request = request
         found = []
-        failed = []
         pending = []
-        pairingTasks.values.forEach { $0.cancel() }
-        pairingTasks = [:]
-        clipTasks.values.forEach { $0.cancel() }
-        clipTasks = [:]
         clipMaps = [:]
         clipGuesses = [:]
         clipsToHear = []
         clipsHeard = []
+        preloadCandidate = nil
+        delayedRevealWakeAt = nil
         lookupStarted = Date()
         artistName = request.artist
         isArtistTyped = request.artist != request.reportedArtist
@@ -534,24 +587,27 @@ final class WallpaperController {
             if wallpaper.useArtworkFallback { found.append(.artwork) }
             if wallpaper.useMotionArtwork, lookups.motion != nil, lookups.catalog != nil, request.isSearchable {
                 pending.insert(.motionArtwork)
-                lookupTasks.append(Task { [weak self] in await self?.findMotionArtwork(request) })
+                lookupTasks.append(Task { [weak self] in await self?.findMotionArtwork(request, generation: generation) })
             }
             if wallpaper.useMusicVideos, lookups.videos != nil, request.isSearchable {
                 pending.formUnion([.songVideo, .artistVideo])
-                lookupTasks.append(Task { [weak self] in await self?.findVideos(request) })
+                lookupTasks.append(Task { [weak self] in await self?.findVideos(request, generation: generation) })
             }
         }
         Self.log.info("Looking up the wallpaper for the playing song (\(pending.map(\.rawValue).sorted().joined(separator: ", ")))")
         patience?.cancel()
         if !pending.isEmpty {
-            let work = DispatchWorkItem { [weak self] in self?.refresh() }
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.coordinator.generation == generation else { return }
+                self.refresh()
+            }
             patience = work
             DispatchQueue.main.asyncAfter(deadline: .now() + WallpaperSelection.patience + 0.05, execute: work)
         }
     }
 
-    private func findMotionArtwork(_ request: WallpaperRequest) async {
-        defer { finish(.motionArtwork, for: request) }
+    private func findMotionArtwork(_ request: WallpaperRequest, generation: UInt64) async {
+        defer { finish(.motionArtwork, for: request, generation: generation) }
         guard let catalog = lookups.catalog, let finder = lookups.motion else { return }
         let track = Track(id: request.trackID, source: request.source, title: request.title, artist: request.artist,
                           album: request.album, duration: request.duration)
@@ -562,17 +618,18 @@ final class WallpaperController {
             Self.log.info("Motion artwork: the catalog did not answer (\(String(describing: error)))")
             return
         }
+        guard !Task.isCancelled, coordinator.generation == generation else { return }
         guard let album = match?.albumID.flatMap(ITunesCatalog.number(in:)) else {
             Self.log.info("Motion artwork: the song's album is not in the catalog (\(match == nil ? "no match" : "artist only"))")
             return
         }
-        guard !Task.isCancelled else { return }
         let lookup = await finder.artwork(albumID: album)
         switch lookup {
         case .found(let artwork):
-            guard !Task.isCancelled, let url = artwork.url(forAspectRatio: mainAspectRatio) else { return }
+            guard !Task.isCancelled, coordinator.generation == generation,
+                  let url = artwork.url(forAspectRatio: mainAspectRatio) else { return }
             Self.log.info("Motion artwork found for the song's album")
-            add([.motion(artwork, url: url)], for: request)
+            add([.motion(artwork, url: url)], for: request, generation: generation)
         case .none:
             Self.log.info("Motion artwork: the album has none")
         case .failed:
@@ -580,14 +637,12 @@ final class WallpaperController {
         }
     }
 
-    private func findVideos(_ request: WallpaperRequest) async {
+    private func findVideos(_ request: WallpaperRequest, generation: UInt64) async {
         guard let search = lookups.videos else {
-            finish(.songVideo, for: request)
-            finish(.artistVideo, for: request)
+            finish(.songVideo, for: request, generation: generation)
+            finish(.artistVideo, for: request, generation: generation)
             return
         }
-        var songIDs: Set<String> = []
-        if let tabID = request.tabVideoID { songIDs.insert(tabID) }
         // Search with everyone on the song: Spotify's app names only the
         // first artist, and the video is often on another one's channel.
         // (A name the user typed for the artist stays as typed.)
@@ -598,85 +653,137 @@ final class WallpaperController {
             request.artist = SpotifyTrackArtists.credit(names)
             Self.log.info("The song's artists on Spotify: \(request.artist)")
         }
-        guard !Task.isCancelled else { return }
-        // First what YouTube itself says is this song's official video (or,
-        // when the source is already playing a clip, the matching video);
-        // ranking a plain search is the fallback. Songs without an official
-        // video fall back to motion artwork or the album cover rather than a
-        // static art track, audio upload or another song's video.
+        guard !Task.isCancelled, coordinator.generation == generation else { return }
         let length = request.duration > 0 ? request.duration : nil
-        var hasOfficialVideo = false
-        if let filed = await lookups.musicMatcher?.match(
-            title: request.title, artist: request.artist, duration: length, forPlayingClip: asked.isPlayingClip
-        ) {
-            guard !Task.isCancelled else { return }
-            if filed.kind != .artTrack {
-                Self.log.info("YouTube matched \u{201C}\(filed.title)\u{201D} (\(filed.kind.rawValue)) for the song")
-                if !songIDs.contains(filed.id) { add([.youtube(filed.video, kind: .songVideo)], for: asked) }
-                songIDs.insert(filed.id)
-                hasOfficialVideo = true
-            }
+        let recordingID = SongClip.recordingID(
+            Track(id: asked.trackID, source: asked.source, title: asked.title, artist: asked.reportedArtist, duration: asked.duration)
+        )
+        let outcome: YouTubeMusicMatcher.Outcome?
+        if let matcher = lookups.musicMatcher {
+            outcome = await matcher.rankedMatch(
+                title: request.title, artist: request.artist, duration: length,
+                forPlayingClip: asked.isPlayingClip, recordingID: recordingID
+            )
+        } else {
+            outcome = nil
         }
-        do {
-            guard !hasOfficialVideo else { throw CancellationError() }
-            let results = try await search.search(request.songQuery)
-            guard !Task.isCancelled else { return }
-            var ranked = VideoRanking.songVideos(results, title: request.title, artist: request.artist, duration: length)
-            if ranked.isEmpty, let session = VideoRanking.songVideosByLength(results, title: request.title, artist: request.artist, duration: length).first {
-                // A session titles its upload after itself, not after the
-                // song ("Artist | Some Session"): a real video of this very
-                // recording, better than the recording over a still.
-                Self.log.info("The song's video goes by another name: \u{201C}\(session.video.title)\u{201D}")
-                ranked = [session]
+        guard !Task.isCancelled, coordinator.generation == generation else { return }
+
+        let resolution = WallpaperSyncCoordinator.resolveMusicMatch(outcome: outcome, request: asked)
+        if resolution.shouldStop {
+            // Cancelled lookup must stop cleanly without entering fallback search.
+            return
+        }
+        if resolution.wasTransientFailure {
+            Self.log.info("YouTube Music lookup failed transiently (\(String(describing: outcome))); trying fallback search")
+        }
+        if let coArtists = resolution.recordingArtists, asked.artist == asked.reportedArtist {
+            request.artist = SpotifyTrackArtists.credit(coArtists)
+        }
+        var excludedForSongSearch = resolution.excludedArtTrackIDs
+        if asked.tabVideo != nil, let tabID = asked.tabVideoID {
+            excludedForSongSearch.insert(tabID)
+        }
+        var artistExcludedIDs = resolution.artistExcludedIDs
+
+        coordinator.storeRankedAlternates(resolution.alternateCandidates, forGeneration: generation)
+        if !resolution.primaryCandidates.isEmpty {
+            if let first = resolution.primaryCandidates.first {
+                Self.log.info("YouTube matched \u{201C}\(first.title)\u{201D} for the song (\(resolution.alternateCandidates.count) alternate(s) retained)")
             }
-            if ranked.isEmpty, asked.isPlayingClip, let length {
-                // The source is already playing a clip (for example a lyric
-                // video or live clip on YouTube Music): match a non-art video
-                // of that exact length if no official music video matched.
-                let exact = VideoRanking.songUploads(results, title: request.title, artist: request.artist, duration: length)
-                    .filter { !$0.video.isArtTrack && ($0.video.duration.map { abs($0 - length) <= 4 } ?? false) }
-                if let match = exact.first {
-                    Self.log.info("Matched the playing clip by title and length: \u{201C}\(match.video.title)\u{201D}")
-                    ranked = [match]
+            add(resolution.primaryCandidates, for: asked, generation: generation)
+        }
+
+        if resolution.shouldRunFallbackSearch {
+            do {
+                let results = try await search.search(request.songQuery)
+                guard !Task.isCancelled, coordinator.generation == generation else { return }
+                var ranked = VideoRanking.songVideos(results, title: request.title, artist: request.artist, duration: length)
+                if ranked.isEmpty, let session = VideoRanking.songVideosByLength(results, title: request.title, artist: request.artist, duration: length).first {
+                    Self.log.info("The song's video goes by another name: \u{201C}\(session.video.title)\u{201D}")
+                    ranked = [session]
                 }
+                if ranked.isEmpty, asked.isPlayingClip, let length {
+                    let exact = VideoRanking.songUploads(results, title: request.title, artist: request.artist, duration: length)
+                        .filter { !$0.video.isArtTrack && ($0.video.duration.map { abs($0 - length) <= 4 } ?? false) }
+                    if let match = exact.first {
+                        Self.log.info("Matched the playing clip by title and length: \u{201C}\(match.video.title)\u{201D}")
+                        ranked = [match]
+                    }
+                }
+                let videos = ranked.prefix(3)
+                    .filter { !excludedForSongSearch.contains($0.video.id) }
+                    .map { WallpaperCandidate.youtube($0.video, kind: .songVideo) }
+                artistExcludedIDs.formUnion(ranked.map(\.video.id))
+                if let first = videos.first {
+                    coordinator.storeRankedAlternates(Array(videos.dropFirst()), forGeneration: generation)
+                    add([first], for: asked, generation: generation)
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                Self.log.info("Video search for the song failed: \(String(describing: error))")
             }
-            let videos = ranked.prefix(2).filter { !songIDs.contains($0.video.id) }.map { WallpaperCandidate.youtube($0.video, kind: .songVideo) }
-            songIDs.formUnion(ranked.map(\.video.id))
-            add(videos, for: asked)
-        } catch is CancellationError {
-            // The official video is known: nothing to rank.
-        } catch {
-            Self.log.info("Video search for the song failed: \(String(describing: error))")
         }
-        finish(.songVideo, for: asked)
+        guard !Task.isCancelled, coordinator.generation == generation else { return }
+        finish(.songVideo, for: asked, generation: generation)
         do {
             let results = try await search.search(asked.artistQuery)
-            guard !Task.isCancelled else { return }
-            let ranked = VideoRanking.artistVideos(results, artist: request.artist, excluding: songIDs, songTitle: request.title, limit: 4)
-            add(ranked.map { WallpaperCandidate.youtube($0.video, kind: .artistVideo) }, for: asked)
+            guard !Task.isCancelled, coordinator.generation == generation else { return }
+            let ranked = VideoRanking.artistVideos(results, artist: request.artist, excluding: artistExcludedIDs, songTitle: request.title, limit: 4)
+            add(ranked.map { WallpaperCandidate.youtube($0.video, kind: .artistVideo) }, for: asked, generation: generation)
+        } catch is CancellationError {
+            return
         } catch {
             Self.log.info("Video search for the artist failed: \(String(describing: error))")
         }
-        finish(.artistVideo, for: asked)
+        finish(.artistVideo, for: asked, generation: generation)
     }
 
-    private func add(_ candidates: [WallpaperCandidate], for request: WallpaperRequest) {
-        guard request == self.request, !candidates.isEmpty else { return }
-        found.append(contentsOf: candidates)
-        candidates.forEach(prepareClip)
+    private func add(_ candidates: [WallpaperCandidate], for request: WallpaperRequest, generation: UInt64) {
+        guard generation == coordinator.generation, request == self.request, !candidates.isEmpty else { return }
+        var added: [WallpaperCandidate] = []
+        for candidate in candidates where !found.contains(where: { $0.id == candidate.id }) {
+            found.append(candidate)
+            added.append(candidate)
+        }
+        guard !added.isEmpty else { return }
+        added.forEach(prepareClip)
         refresh()
     }
 
     // MARK: The song's place in its clip
 
-    /// The video of a candidate that is the song's clip beside a song that
-    /// plays as sound (see `SongClip`). The tab's own video is the song
-    /// itself and in step by definition.
+    /// The video of a candidate that needs pairing/audio alignment with the
+    /// playing song (`WallpaperRequest.needsAudioAlignment` ensures replacement
+    /// clips still align even when the source is in video mode).
     private func clipVideoID(_ candidate: WallpaperCandidate) -> String? {
         guard clipTiming != nil, candidate.kind == .songVideo, case .youtube(let id) = candidate.media,
-              request?.tabVideo?.id != candidate.id, let snapshot = nowPlaying.snapshot, SongClip.isWanted(for: snapshot)
+              let request, request.needsAudioAlignment(videoID: id),
+              let snapshot = nowPlaying.snapshot,
+              snapshot.track.source != .demo, AudioCapturePolicy.reactsTo(snapshot),
+              !snapshot.track.title.trimmingCharacters(in: .whitespaces).isEmpty,
+              !snapshot.track.artist.trimmingCharacters(in: .whitespaces).isEmpty
         else { return nil }
         return id
+    }
+
+    /// Called by `NowPlayingServices.onClipBridgeAvailable` when late `.clip`
+    /// capability arrives or a verified Search Web App reconnects: runs a
+    /// bounded pairing retry for active unverified clips.
+    func clipBridgeBecameAvailable() {
+        guard isStarted, clipTiming != nil, let track = nowPlaying.snapshot?.track else { return }
+        let eligible = found.compactMap { candidate -> (WallpaperCandidate, String)? in
+            guard let id = clipVideoID(candidate) else { return nil }
+            return (candidate, id)
+        }
+        guard !eligible.isEmpty else { return }
+        let verified = Set(clipMaps.compactMap { $0.value.isVerified ? $0.key : nil })
+        let retryIDs = Set(coordinator.clipBridgeBecameAvailable(candidateIDs: eligible.map(\.0.id), verifiedIDs: verified))
+        for (candidate, videoID) in eligible where retryIDs.contains(candidate.id) {
+            Self.log.info("Retrying clip pairing after bridge became available")
+            startPairing(candidate, videoID: videoID, track: track, isRetry: true)
+        }
     }
 
     /// What is kept about the clip, else the site's own pairing (about a
@@ -686,7 +793,6 @@ final class WallpaperController {
         guard let clipTiming, let id = clipVideoID(candidate), clipMaps[candidate.id] == nil, clipTasks[candidate.id] == nil,
               !clipsToHear.contains(candidate.id), let track = nowPlaying.snapshot?.track
         else { return }
-        // Do not count extra scenes as an intro.
         if let guess = SongClip.guess(songDuration: track.duration, videoDuration: candidate.duration) {
             clipGuesses[candidate.id] = guess
         }
@@ -696,7 +802,7 @@ final class WallpaperController {
             Self.log.info("The song's place in its clip is known\(map.offset.map { " (\(String(format: "%+.1f", $0)) s into it)" } ?? "")")
             return
         case .unknown:
-            // Read before and not told: not asked or heard again for now.
+            // Confirmed incompatibility from an earlier full read: do not retry for now.
             clipsToHear.insert(candidate.id)
             clipsHeard.insert(candidate.id)
             return
@@ -706,16 +812,35 @@ final class WallpaperController {
         // Load the site pairing in parallel with the player. A slow
         // browser response must not block a ready audio comparison.
         clipsToHear.insert(candidate.id)
-        let asked = request
+        startPairing(candidate, videoID: id, track: track, isRetry: false)
+    }
+
+    private func startPairing(_ candidate: WallpaperCandidate, videoID id: String, track: Track, isRetry: Bool) {
+        guard let clipTiming, pairingTasks[candidate.id] == nil, clipMaps[candidate.id]?.isVerified != true,
+              coordinator.beginPairing(candidateID: candidate.id, isRetry: isRetry)
+        else { return }
+        let generation = coordinator.generation
         pairingTasks[candidate.id] = Task { [weak self] in
-            let map = await clipTiming.ask(track: track, videoID: id)
-            guard let self, !Task.isCancelled, self.request == asked else { return }
+            let outcome = await clipTiming.askResult(track: track, videoID: id, videoDuration: candidate.duration)
+            guard let self, !Task.isCancelled, self.coordinator.generation == generation else { return }
             self.pairingTasks[candidate.id] = nil
-            if let map {
+            let (accepted, shouldRetryNow) = self.coordinator.finishPairing(
+                candidateID: candidate.id, generation: generation, outcome: outcome
+            )
+            guard accepted else { return }
+            switch outcome {
+            case .mapped(let map):
                 // The site can describe scene cuts that one audio window
-                // cannot. Prefer it even when the audio answer arrived first.
+                // cannot. Prefer it even when audio alignment is still running.
                 self.clipTasks.removeValue(forKey: candidate.id)?.cancel()
-                self.clipFound(map, for: candidate)
+                self.hearingRetryTasks.removeValue(forKey: candidate.id)?.cancel()
+                self.clipFound(map, for: candidate, generation: generation)
+            case .noPairing:
+                break
+            case .transient:
+                if shouldRetryNow {
+                    self.startPairing(candidate, videoID: id, track: track, isRetry: true)
+                }
             }
         }
     }
@@ -723,62 +848,106 @@ final class WallpaperController {
     /// Whether the clip's player should hold its sound: the site's pairing
     /// is not known (yet), and this Mac can hear.
     private func clipNeedsHearing(_ candidate: WallpaperCandidate) -> Bool {
-        guard let clipTiming, clipVideoID(candidate) != nil, clipMaps[candidate.id] == nil, !clipsHeard.contains(candidate.id) else { return false }
+        guard let clipTiming, clipVideoID(candidate) != nil, clipMaps[candidate.id]?.isVerified != true,
+              !clipsHeard.contains(candidate.id)
+        else { return false }
         return clipTiming.canHear
     }
 
-    /// Hears the clip through its player on a display, once per song.
+    /// Hears the clip through its player on a display, with bounded retry on
+    /// transient failures (without requiring player recreation).
     private func hearClip(_ candidate: WallpaperCandidate) {
-        guard let clipTiming, let id = clipVideoID(candidate), clipMaps[candidate.id] == nil, clipTasks[candidate.id] == nil,
-              clipsToHear.contains(candidate.id), !clipsHeard.contains(candidate.id), let track = nowPlaying.snapshot?.track,
-              hearingPlayer(of: candidate) != nil
+        guard let clipTiming, let id = clipVideoID(candidate), clipMaps[candidate.id]?.isVerified != true,
+              clipTasks[candidate.id] == nil, clipsToHear.contains(candidate.id), !clipsHeard.contains(candidate.id),
+              let track = nowPlaying.snapshot?.track, hearingPlayer(of: candidate) != nil
         else { return }
+        hearingRetryTasks.removeValue(forKey: candidate.id)?.cancel()
         clipsHeard.insert(candidate.id)
-        let asked = request
+        let generation = coordinator.generation
         clipTasks[candidate.id] = Task { [weak self] in
             let (map, mayRetry) = await clipTiming.hear(
                 track: track, videoID: id, videoDuration: candidate.duration,
-                snapshot: { [weak self] in self?.nowPlaying.snapshot },
-                player: { [weak self] in self?.hearingPlayer(of: candidate) }
+                snapshot: { [weak self] in
+                    guard let self, self.coordinator.generation == generation else { return nil }
+                    return self.nowPlaying.snapshot
+                },
+                player: { [weak self] in
+                    guard let self, self.coordinator.generation == generation else { return nil }
+                    return self.hearingPlayer(of: candidate)
+                }
             ) { [weak self] likely in
-                // Likely, not yet sure: the clip runs from there meanwhile.
-                guard let self, !Task.isCancelled, self.request == asked, self.clipMaps[candidate.id] == nil, self.clipGuesses[candidate.id] != likely else { return }
+                guard let self, !Task.isCancelled, self.coordinator.generation == generation,
+                      self.clipMaps[candidate.id] == nil, self.clipGuesses[candidate.id] != likely
+                else { return }
                 self.clipGuesses[candidate.id] = likely
-                self.screens.values.forEach { $0.media[candidate.id]?.resetSync() }
+                for screen in self.screens.values {
+                    if let view = screen.media[candidate.id], view.ownerGeneration == generation {
+                        view.resetSync()
+                        view.markDiscontinuity()
+                    }
+                }
                 self.needsSync = true
                 self.refresh()
             }
-            guard let self, !Task.isCancelled, self.request == asked else { return }
+            guard let self, !Task.isCancelled, self.coordinator.generation == generation else { return }
             self.clipTasks[candidate.id] = nil
             if let map {
-                self.clipFound(map, for: candidate)
+                self.clipFound(map, for: candidate, generation: generation)
             } else if mayRetry {
-                // Its player went away meanwhile: heard again with the next one.
                 self.clipsHeard.remove(candidate.id)
+                self.scheduleHearingRetry(for: candidate, generation: generation)
             }
+        }
+    }
+
+    private func scheduleHearingRetry(for candidate: WallpaperCandidate, generation: UInt64) {
+        guard coordinator.generation == generation, clipMaps[candidate.id]?.isVerified != true,
+              hearingRetryTasks[candidate.id] == nil,
+              let delay = coordinator.nextHearingRetryDelay(candidateID: candidate.id)
+        else { return }
+        Self.log.info("Scheduling clip hearing retry in \(String(format: "%.1f", delay)) s")
+        hearingRetryTasks[candidate.id] = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard let self, !Task.isCancelled, self.coordinator.generation == generation else { return }
+            self.hearingRetryTasks[candidate.id] = nil
+            guard self.music == .playing, self.clipMaps[candidate.id]?.isVerified != true else { return }
+            self.hearClip(candidate)
+        }
+    }
+
+    private func resumePendingHearing() {
+        guard music == .playing else { return }
+        for candidate in found where clipsToHear.contains(candidate.id) && !clipsHeard.contains(candidate.id)
+            && clipTasks[candidate.id] == nil && hearingRetryTasks[candidate.id] == nil {
+            hearClip(candidate)
         }
     }
 
     /// The clip's player that holds its sound, on whichever display has one.
     private func hearingPlayer(of candidate: WallpaperCandidate) -> YouTubeMediaView? {
-        screens.values.compactMap { $0.media[candidate.id] as? YouTubeMediaView }.first { $0.hearsSound && !$0.hasFailed && $0.isLoaded }
+        let generation = coordinator.generation
+        return screens.values
+            .compactMap { $0.media[candidate.id] as? YouTubeMediaView }
+            .first { $0.ownerGeneration == generation && $0.hearsSound && !$0.hasFailed && $0.isLoaded }
     }
 
     /// The clip follows the song from here on, at the song's place in it.
-    private func clipFound(_ map: SongClipMap, for candidate: WallpaperCandidate) {
+    private func clipFound(_ map: SongClipMap, for candidate: WallpaperCandidate, generation: UInt64) {
+        guard generation == coordinator.generation else { return }
         clipMaps[candidate.id] = map
+        hearingRetryTasks.removeValue(forKey: candidate.id)?.cancel()
         for screen in screens.values {
-            guard let view = screen.media[candidate.id] else { continue }
+            guard let view = screen.media[candidate.id], view.ownerGeneration == generation else { continue }
             view.setLoops(syncMode(of: candidate) != .followsSong)
-            // Moved at once, not after the last jump has settled.
             view.resetSync()
+            view.markDiscontinuity()
         }
         needsSync = true
         refresh()
     }
 
-    private func finish(_ kind: WallpaperCandidate.Kind, for request: WallpaperRequest) {
-        guard request == self.request, pending.remove(kind) != nil else { return }
+    private func finish(_ kind: WallpaperCandidate.Kind, for request: WallpaperRequest, generation: UInt64) {
+        guard generation == coordinator.generation, request == self.request, pending.remove(kind) != nil else { return }
         if pending.isEmpty {
             let videos = found.filter { $0.kind.isVideo }.count
             Self.log.info("Wallpaper lookups done: \(videos) video\(videos == 1 ? "" : "s") for the playing song")
@@ -786,32 +955,54 @@ final class WallpaperController {
         refresh()
     }
 
-    /// Whether YouTube allows the video in an embedded player (asked once
-    /// per video, just before it would show; no answer means try it).
+    /// Whether YouTube allows the video in an embedded player (asked per
+    /// session, strictly bound to its originating generation; a previously
+    /// rejected ID never bypasses validation on replay).
     private func checkEmbedding(_ candidate: WallpaperCandidate) {
+        let generation = coordinator.generation
         guard case .youtube(let id) = candidate.media, let search = lookups.videos else {
-            embedChecked.insert(candidate.id)
+            _ = coordinator.finishEmbedCheck(candidateID: candidate.id, generation: generation, status: .embeddable, titleMismatch: false)
             return
         }
-        guard !embedChecking.contains(candidate.id) else { return }
-        embedChecking.insert(candidate.id)
-        Task { [weak self] in
+        guard coordinator.beginEmbedCheck(candidateID: candidate.id) else {
+            if coordinator.unembeddableIDs.contains(candidate.id),
+               let alternate = coordinator.popNextAlternate(), let asked = request {
+                add([alternate], for: asked, generation: generation)
+            }
+            return
+        }
+        let asked = request
+        embedTasks[candidate.id] = Task { [weak self] in
             let info = await search.embedInfo(of: id)
-            guard let self else { return }
-            self.embedChecking.remove(candidate.id)
-            self.embedChecked.insert(candidate.id)
-            if let status = info?.status, status != .embeddable {
-                Self.log.info("A wallpaper video does not allow embedding (\(status.rawValue)); trying the next")
-                self.failed.insert(candidate.id)
-            } else if candidate.kind == .songVideo,
-                      let request = self.request,
-                      !request.isPlayingClip,
-                      request.tabVideo?.id != candidate.id,
-                      self.lookups.store.pick(forSong: request.songKey) != candidate.id,
-                      let realTitle = info?.title,
-                      YouTubeMusicMatcher.isNotTheVideo(realTitle, songTitle: request.title) {
-                Self.log.info("A wallpaper candidate is not a music video (\u{201C}\(realTitle)\u{201D}); skipping")
-                self.failed.insert(candidate.id)
+            guard let self, !Task.isCancelled, self.coordinator.generation == generation, self.request == asked else { return }
+            self.embedTasks[candidate.id] = nil
+            let titleMismatch: Bool
+            if candidate.kind == .songVideo, let asked, !asked.isPlayingClip,
+               asked.tabVideo?.id != candidate.id,
+               self.lookups.store.pick(forSong: asked.songKey) != candidate.id,
+               let realTitle = info?.title {
+                titleMismatch = YouTubeMusicMatcher.isNotTheVideo(realTitle, songTitle: asked.title)
+            } else {
+                titleMismatch = false
+            }
+            let decision = self.coordinator.finishEmbedCheck(
+                candidateID: candidate.id, generation: generation, status: info?.status, titleMismatch: titleMismatch
+            )
+            switch decision {
+            case .ignored:
+                return
+            case .allowed:
+                break
+            case .rejected(let alternate):
+                if let status = info?.status, status != .embeddable {
+                    Self.log.info("A wallpaper video does not allow embedding (\(status.rawValue)); trying the next")
+                } else if let realTitle = info?.title, titleMismatch {
+                    Self.log.info("A wallpaper candidate is not a music video (\u{201C}\(realTitle)\u{201D}); skipping")
+                }
+                if let alternate, let asked {
+                    self.add([alternate], for: asked, generation: generation)
+                    return
+                }
             }
             self.refresh()
         }
@@ -835,27 +1026,61 @@ final class WallpaperController {
         // When the player itself is playing a music video / clip, always prefer
         // showing that clip over the album's motion artwork.
         let preference: WallpaperSourcePreference = request?.isPlayingClip == true ? .musicVideo : wallpaper.preferredSource
-        let ordered = WallpaperSelection.ordered(found + userCandidates, preference: preference)
+        var ordered = WallpaperSelection.ordered(found + userCandidates, preference: preference)
         let pinned = wallpaper.selectedVideoID.map { "user:\($0)" }
         var pick = request.flatMap { lookups.store.pick(forSong: $0.songKey) }
         if pick == nil, let forcedKind { pick = ordered.first { $0.kind == forcedKind }?.id }
         let waited = now.timeIntervalSince(lookupStarted) >= WallpaperSelection.patience
         var choice = request == nil && pinned == nil ? nil : WallpaperSelection.choose(
-            ordered, preference: preference, pinned: pinned, pick: pick, failed: failed,
+            ordered, preference: preference, pinned: pinned, pick: pick, failed: coordinator.failed,
             pending: pending, waited: waited, allowsVideo: plan.allowsVideo
         )
         // A YouTube video is asked about embedding before it loads.
         var gated: WallpaperCandidate?
-        if let candidate = choice, candidate.isEmbedded, !embedChecked.contains(candidate.id) {
+        for _ in 0..<4 {
+            guard let candidate = choice, candidate.isEmbedded, !coordinator.canSkipEmbedCheck(candidateID: candidate.id) else {
+                break
+            }
+            if coordinator.unembeddableIDs.contains(candidate.id) {
+                _ = coordinator.beginEmbedCheck(candidateID: candidate.id)
+                if let alternate = coordinator.popNextAlternate(), !found.contains(where: { $0.id == alternate.id }) {
+                    found.append(alternate)
+                    prepareClip(alternate)
+                    ordered = WallpaperSelection.ordered(found + userCandidates, preference: preference)
+                }
+                choice = WallpaperSelection.choose(
+                    ordered, preference: preference, pinned: pinned, pick: pick, failed: coordinator.failed,
+                    pending: pending, waited: waited, allowsVideo: plan.allowsVideo
+                )
+                continue
+            }
             checkEmbedding(candidate)
             gated = candidate
             choice = nil
+            break
         }
-        if choice?.id != wanted?.id, let choice {
-            Self.log.info("Wallpaper: \(choice.kind.rawValue)\(choice.title.isEmpty ? "" : " \u{201C}\(choice.title)\u{201D}")")
+
+        // Respect `.pending` / `needsDelayedReveal`: keep unverified large-offset
+        // clips hidden behind artwork while preloading and aligning in background.
+        let target: (visible: WallpaperCandidate?, preload: WallpaperCandidate?, wakeAt: Date?)
+        if let choice {
+            let isManual = (pick == choice.id || pinned == choice.id)
+            target = coordinator.presentationTarget(
+                choice: choice, ordered: ordered, allowsVideo: plan.allowsVideo,
+                map: clipMaps[choice.id], guess: clipGuesses[choice.id],
+                isManualPick: isManual, now: now
+            )
+        } else {
+            target = (nil, nil, nil)
         }
-        wanted = choice
-        chosenID = gated?.id ?? choice?.id
+
+        if target.visible?.id != wanted?.id, let visible = target.visible {
+            Self.log.info("Wallpaper: \(visible.kind.rawValue)\(visible.title.isEmpty ? "" : " \u{201C}\(visible.title)\u{201D}")")
+        }
+        wanted = target.visible
+        preloadCandidate = target.preload
+        delayedRevealWakeAt = target.wakeAt
+        chosenID = gated?.id ?? target.visible?.id
         if offer != ordered { offer = ordered }
         let videos = ordered.contains { $0.kind.isVideo && $0.kind != .userVideo }
         let nextPhase: PickerPhase
@@ -873,7 +1098,9 @@ final class WallpaperController {
     }
 
     private func candidate(_ id: String) -> WallpaperCandidate? {
-        offer.first { $0.id == id } ?? (wanted?.id == id ? wanted : nil)
+        offer.first { $0.id == id }
+            ?? (wanted?.id == id ? wanted : nil)
+            ?? (preloadCandidate?.id == id ? preloadCandidate : nil)
     }
 
     // MARK: Screens
@@ -981,7 +1208,8 @@ final class WallpaperController {
         updateWanted(plan: plan, now: now)
         applyLook()
         let wallpaper = settings.wallpaper
-        var nextWake: Date?
+        var nextWake: Date? = delayedRevealWakeAt
+        let generation = coordinator.generation
         for screen in screens.values {
             let inputs = WallpaperStage.Inputs(
                 isEnabled: isEnabled(on: screen), music: music, returnsOnPause: wallpaper.returnsOnPause, wanted: wanted?.id,
@@ -990,6 +1218,21 @@ final class WallpaperController {
             let stagePlan = screen.stage.update(inputs, now: now)
             apply(stagePlan, to: screen, power: plan)
             if let at = stagePlan.wakeAt { nextWake = min(nextWake ?? at, at) }
+            // A clip that loaded while hidden behind artwork reveals as soon as
+            // its verified map arrives or the delayed-reveal deadline expires.
+            if let wanted, preloadCandidate?.id != wanted.id,
+               let youtube = screen.media[wanted.id] as? YouTubeMediaView,
+               youtube.isReady, !screen.ready.contains(wanted.id),
+               youtube.ownerGeneration == generation {
+                if music == .playing, syncMode(of: youtube.candidate) == .followsSong {
+                    let key = "\(screen.id)|\(wanted.id)"
+                    if primeTasks[key] == nil {
+                        primeAndShow(youtube, candidateID: wanted.id, on: screen, generation: generation)
+                    }
+                } else {
+                    showReadyMedia(wanted.id, on: screen, generation: generation)
+                }
+            }
         }
         for (id, player) in players where player.users <= 0 {
             player.tearDown()
@@ -1015,29 +1258,33 @@ final class WallpaperController {
 
     private func apply(_ plan: WallpaperStage.Plan, to screen: WallpaperScreen, power: WallpaperPowerPlan) {
         let fade = settings.wallpaper.crossfadeDuration
+        let preloadID = (isEnabled(on: screen) && isVisible(screen) && music == .playing) ? preloadCandidate?.id : nil
+        let keep = preloadID.map { plan.keep.union([$0]) } ?? plan.keep
+        let windowUp = plan.isUp || preloadID != nil
         // Let go of what is no longer needed.
-        for (id, view) in screen.media where !plan.keep.contains(id) {
+        for (id, view) in screen.media where !keep.contains(id) {
+            primeTasks.removeValue(forKey: "\(screen.id)|\(id)")?.cancel()
             view.tearDown()
             view.removeFromSuperview()
             screen.media[id] = nil
             screen.ready.remove(id)
             if screen.front == id { screen.front = nil }
         }
-        // Create what is wanted.
-        for id in plan.keep where screen.media[id] == nil {
-            guard let candidate = candidate(id), !failed.contains(id) else { continue }
+        // Create what is wanted (and any hidden delayed-reveal preload).
+        for id in keep where screen.media[id] == nil {
+            guard let candidate = candidate(id), !coordinator.failed.contains(id) else { continue }
             guard let view = makeMedia(candidate, on: screen, power: power) else {
-                failed.insert(id)
+                _ = coordinator.markFailed(candidateID: id, isSongVideo: candidate.kind == .songVideo, everyEmbedded: false, offer: offer)
                 continue
             }
             view.alphaValue = 0
             screen.media[id] = view
             screen.window.content.host(view)
         }
-        if plan.isUp, !screen.window.isVisible {
+        if windowUp, !screen.window.isVisible {
             screen.window.alphaValue = 1
             screen.window.orderFrontRegardless()
-            screen.showMenuBarStrip()
+            if plan.isUp { screen.showMenuBarStrip() }
         }
         screen.window.content.setOpacity(plan.opacity, duration: fade)
         // The strip behind the menu bar follows every change of picture.
@@ -1066,11 +1313,12 @@ final class WallpaperController {
             view.alphaValue = 0
         }
         if let back = plan.back { screen.media[back]?.alphaValue = 1 }
+        let shouldPlay = (plan.playback == .play) || (preloadID != nil && isVisible(screen) && music == .playing && isEnabled(on: screen))
         for view in screen.media.values {
             view.apply(power)
-            view.setPlaying(plan.playback == .play)
+            view.setPlaying(shouldPlay)
         }
-        if !plan.isUp, screen.window.isVisible {
+        if !windowUp, screen.window.isVisible {
             screen.menuBarStrip.hide()
             screen.window.orderOut(nil)
         }
@@ -1079,6 +1327,7 @@ final class WallpaperController {
     private func makeMedia(_ candidate: WallpaperCandidate, on screen: WallpaperScreen, power: WallpaperPowerPlan) -> WallpaperMediaView? {
         let frame = NSRect(origin: .zero, size: screen.frame.size)
         let follows = syncMode(of: candidate) == .followsSong
+        let generation = coordinator.generation
         let view: WallpaperMediaView
         switch candidate.media {
         case .youtube(let id):
@@ -1090,7 +1339,7 @@ final class WallpaperController {
         case .stream(let url), .file(let url):
             let shared = players[candidate.id] ?? {
                 let made = SharedVideoPlayer(candidate: candidate, url: url, plan: power)
-                made.onFailure = { [weak self] failure in self?.mediaFailed(candidate.id, failure) }
+                made.onFailure = { [weak self] failure in self?.mediaFailed(candidate.id, failure, generation: generation) }
                 players[candidate.id] = made
                 if follows { made.seek(to: startPosition(lead: 0.3, duration: candidate.duration, in: candidate)) }
                 return made
@@ -1107,50 +1356,92 @@ final class WallpaperController {
             if follows { generated.seek(to: startPosition(lead: 0, duration: candidate.duration, in: candidate)) }
             view = generated
         }
+        view.ownerGeneration = generation
         view.setLoops(!follows)
         if follows { Self.log.info("The song's video follows the song (\(candidate.media.kindName))") }
         let id = candidate.id
         let screenID = screen.id
-        view.onReady = { [weak self] in self?.mediaReady(id, on: screenID) }
-        view.onFailure = { [weak self] failure in self?.mediaFailed(id, failure) }
+        view.onReady = { [weak self] in self?.mediaReady(id, on: screenID, generation: generation) }
+        view.onFailure = { [weak self] failure in self?.mediaFailed(id, failure, generation: generation) }
         return view
     }
 
-    private func mediaReady(_ id: String, on screenID: String) {
-        guard let screen = screens[screenID], let view = screen.media[id] else { return }
+    private func mediaReady(_ id: String, on screenID: String, generation: UInt64) {
+        guard generation == coordinator.generation,
+              let screen = screens[screenID], let view = screen.media[id],
+              view.ownerGeneration == generation
+        else { return }
         if let youtube = view as? YouTubeMediaView {
             // Start matching on the first playable frame, without polling
             // for a player that was previously still loading.
             hearClip(view.candidate)
+            // Keep unverified `.pending` clips hidden behind artwork until a
+            // verified map arrives or the bounded deadline expires.
+            if preloadCandidate?.id == id {
+                return
+            }
             if music == .playing, syncMode(of: view.candidate) == .followsSong {
-                Task { [weak self, weak screen] in
-                    await youtube.primeClock { [weak self] in
-                        guard let self, self.music == .playing, let snapshot = self.nowPlaying.snapshot,
-                              self.clipTasks[id] == nil else { return nil }
-                        return (self.wantedPosition(in: youtube.candidate, song: snapshot.elapsed(at: Date())), snapshot.playbackRate)
-                    }
-                    guard let screen, screen.media[id] === youtube else { return }
-                    self?.showReadyMedia(id, on: screen)
-                }
+                primeAndShow(youtube, candidateID: id, on: screen, generation: generation)
                 return
             }
         }
-        showReadyMedia(id, on: screen)
+        showReadyMedia(id, on: screen, generation: generation)
     }
 
-    private func showReadyMedia(_ id: String, on screen: WallpaperScreen) {
+    private func primeAndShow(_ youtube: YouTubeMediaView, candidateID id: String, on screen: WallpaperScreen, generation: UInt64) {
+        let key = "\(screen.id)|\(id)"
+        primeTasks.removeValue(forKey: key)?.cancel()
+        let session = coordinator.session
+        primeTasks[key] = Task { [weak self, weak screen, weak youtube] in
+            guard let self, let youtube else { return }
+            await youtube.primeClock { [weak self, weak youtube] in
+                guard let self, let youtube, !Task.isCancelled,
+                      self.coordinator.generation == generation,
+                      youtube.ownerGeneration == generation,
+                      self.music == .playing,
+                      let session,
+                      let snapshot = self.nowPlaying.snapshot,
+                      snapshot.isPositionKnown,
+                      session.matches(snapshot),
+                      self.preloadCandidate?.id != id
+                else { return nil }
+                let position = self.wantedPosition(in: youtube.candidate, song: snapshot.elapsed(at: Date()))
+                return (position, snapshot.playbackRate, VideoSync.clockSource(for: snapshot))
+            }
+            guard let screen, !Task.isCancelled,
+                  self.coordinator.generation == generation,
+                  youtube.ownerGeneration == generation,
+                  screen.media[id] === youtube,
+                  self.preloadCandidate?.id != id
+            else { return }
+            self.primeTasks[key] = nil
+            self.showReadyMedia(id, on: screen, generation: generation)
+        }
+    }
+
+    private func showReadyMedia(_ id: String, on screen: WallpaperScreen, generation: UInt64) {
+        guard generation == coordinator.generation, screen.media[id]?.ownerGeneration == generation else { return }
         screen.ready.insert(id)
         if syncMode(of: candidate(id)) == .followsSong { needsSync = true }
         refresh()
     }
 
-    private func mediaFailed(_ id: String, _ failure: WallpaperMediaFailure) {
+    private func mediaFailed(_ id: String, _ failure: WallpaperMediaFailure, generation: UInt64) {
+        guard generation == coordinator.generation || id.hasPrefix("user:") else { return }
         Self.log.info("A wallpaper candidate failed (\(id.split(separator: ":").first ?? "?")): \(failure.detail)")
-        failed.insert(id)
+        let everyEmbedded: Bool
         if case .everyVideo = failure, id.hasPrefix("youtube:") {
-            // Offline, or the embedded player refused the app: no other
-            // YouTube video will do better right now.
-            for other in offer where other.isEmbedded { failed.insert(other.id) }
+            everyEmbedded = true
+        } else {
+            everyEmbedded = false
+        }
+        let isSongVideo = candidate(id)?.kind == .songVideo
+        if let alternate = coordinator.markFailed(
+            candidateID: id, isSongVideo: isSongVideo, everyEmbedded: everyEmbedded, offer: offer
+        ), let asked = request {
+            Self.log.info("Promoting ranked alternate official video \u{201C}\(alternate.title)\u{201D}")
+            add([alternate], for: asked, generation: generation)
+            return
         }
         refresh()
     }
@@ -1169,7 +1460,7 @@ final class WallpaperController {
     }
 
     private func startPosition(lead: TimeInterval, duration: TimeInterval?, in candidate: WallpaperCandidate) -> TimeInterval {
-        guard let snapshot = nowPlaying.snapshot else { return 0 }
+        guard let snapshot = nowPlaying.snapshot, snapshot.isPositionKnown else { return 0 }
         return VideoSync.startPosition(songPosition: wantedPosition(in: candidate, song: snapshot.elapsed(at: Date())), lead: lead, videoDuration: duration)
     }
 
@@ -1181,9 +1472,10 @@ final class WallpaperController {
     /// While a following video shows and the song plays, compare the two
     /// more frequently for the direct YouTube media clock.
     private func updateSync() {
+        let generation = coordinator.generation
         let followers = screens.values.compactMap { screen -> WallpaperMediaView? in
             guard isVisible(screen), let front = screen.front, front == wanted?.id, let view = screen.media[front],
-                  syncMode(of: view.candidate) == .followsSong else { return nil }
+                  view.ownerGeneration == generation, syncMode(of: view.candidate) == .followsSong else { return nil }
             return view
         }
         let active = !followers.isEmpty && music == .playing
@@ -1208,23 +1500,63 @@ final class WallpaperController {
     }
 
     private func syncFollowingVideos() {
-        guard music == .playing else { return }
+        guard music == .playing, let session = coordinator.session,
+              let liveSnapshot = nowPlaying.snapshot, session.matches(liveSnapshot)
+        else { return }
+        let generation = coordinator.generation
         for screen in screens.values {
             guard isVisible(screen), let front = screen.front, front == wanted?.id, let view = screen.media[front],
-                  syncMode(of: view.candidate) == .followsSong else { continue }
+                  view.ownerGeneration == generation, syncMode(of: view.candidate) == .followsSong
+            else { continue }
             view.syncGeneration &+= 1
-            let generation = view.syncGeneration
+            let syncGuard = WallpaperSyncCoordinator.SyncGuard(
+                session: session, candidateID: front,
+                viewOwnerGeneration: view.ownerGeneration, syncGeneration: view.syncGeneration
+            )
             view.position { [weak self, weak view, weak screen] time, length in
-                guard let self, let view, let screen, let time, time.isFinite,
-                      view.syncGeneration == generation, screen.front == front, self.wanted?.id == front, screen.media[front] === view,
-                      self.isVisible(screen), self.music == .playing, self.syncMode(of: view.candidate) == .followsSong,
-                      let snapshot = self.nowPlaying.snapshot else { return }
+                guard let self, let view, let screen, screen.media[front] === view,
+                      self.isVisible(screen), self.syncMode(of: view.candidate) == .followsSong,
+                      syncGuard.isValid(
+                          liveGeneration: self.coordinator.generation,
+                          liveSession: self.coordinator.session,
+                          liveSnapshot: self.nowPlaying.snapshot,
+                          liveWantedID: self.wanted?.id,
+                          liveFrontID: screen.front,
+                          liveViewOwnerGeneration: view.ownerGeneration,
+                          liveSyncGeneration: view.syncGeneration,
+                          isPlaying: self.music == .playing
+                      ),
+                      let snapshot = self.nowPlaying.snapshot
+                else { return }
+
                 let now = Date()
-                let song = snapshot.elapsed(at: now)
-                let map = self.clipMaps[front] ?? self.clipGuesses[front]
-                let wanted = map?.videoPosition(song: song) ?? song
                 let youtube = view as? YouTubeMediaView
                 let precise = youtube?.sampledRate != nil
+                let clockSource = VideoSync.clockSource(for: snapshot)
+
+                guard snapshot.isPositionKnown else {
+                    // Never issue seeks when the song's position is unknown.
+                    if let youtube, precise {
+                        youtube.follow(
+                            time: time, target: nil, duration: length ?? view.candidate.duration,
+                            rate: snapshot.playbackRate, now: now, source: clockSource,
+                            buffering: youtube.isBuffering, discontinuity: false
+                        )
+                    }
+                    return
+                }
+                guard let time, time.isFinite else { return }
+
+                let song = snapshot.elapsed(at: now)
+                let map = self.clipMaps[front] ?? self.clipGuesses[front]
+                if let map, map.segments.count > 1 {
+                    let segmentIndex = map.segments.lastIndex { $0.song <= song } ?? 0
+                    if let previous = view.lastSegmentIndex, previous != segmentIndex {
+                        view.markDiscontinuity()
+                    }
+                    view.lastSegmentIndex = segmentIndex
+                }
+                let wanted = map?.videoPosition(song: song) ?? song
                 let error = time - wanted
                 let ended = map?.sharedEndSong.map { song >= $0 } ?? false
                 let stalled = view.motion.stalled(at: wanted, now: now)
@@ -1232,7 +1564,7 @@ final class WallpaperController {
                     if !view.isHeld {
                         view.isHeld = true
                         view.awaitsLanding = false
-                        youtube?.track(rate: 1)
+                        youtube?.track(rate: snapshot.playbackRate)
                         view.hold(true)
                         if abs(error) > (precise ? VideoSync.frameTolerance : VideoSync.mappedTolerance) {
                             view.seek(to: wanted)
@@ -1244,6 +1576,7 @@ final class WallpaperController {
                     view.isHeld = false
                     view.hold(false)
                     view.resetSync()
+                    view.markDiscontinuity()
                 }
                 let duration = length ?? view.candidate.duration
                 if let youtube, precise {
@@ -1258,7 +1591,13 @@ final class WallpaperController {
                         }
                         return
                     }
-                    youtube.follow(time: time, target: wanted, duration: duration, rate: snapshot.playbackRate, now: now)
+                    let discontinuity = view.consumeDiscontinuity()
+                    youtube.follow(
+                        time: time, target: wanted, duration: duration,
+                        rate: snapshot.playbackRate, now: now,
+                        source: clockSource, buffering: youtube.isBuffering,
+                        discontinuity: discontinuity
+                    )
                     return
                 }
                 if let last = view.lastJump, now.timeIntervalSince(last) < VideoSync.settleTime { return }
@@ -1307,7 +1646,7 @@ final class WallpaperController {
             next = .everyDisplayOff
         } else if !screens.values.contains(where: { isEnabled(on: $0) && isVisible($0) }) {
             next = .hidden
-        } else if wanted != nil || !pending.isEmpty || !embedChecking.isEmpty {
+        } else if wanted != nil || preloadCandidate != nil || !pending.isEmpty || !coordinator.embedChecking.isEmpty {
             next = .looking
         } else if request == nil, music == .playing {
             next = .waitingForMusic
