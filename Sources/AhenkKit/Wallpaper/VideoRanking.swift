@@ -229,6 +229,7 @@ public enum VideoRanking {
     /// joins a song's artists with its own language's "and": YouTube Music
     /// in Turkish says "A ve B".
     public static func artistNames(_ artist: String) -> [String] {
+        let artist = TrackMatching.artistCredit(artist)
         let full = TrackMatching.normalized(artist)
         guard !full.isEmpty else { return [] }
         let separators = #"\s*(?:,|&|/|;|\+|\s(?:x|feat\.?|ft\.?|featuring|with|and|ve|vs\.?)\s)\s*"#

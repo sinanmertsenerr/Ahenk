@@ -25,6 +25,22 @@ struct TrackMatchingTests {
         #expect(TrackMatching.coreTitle("(Intro)") == "intro", "never empty")
     }
 
+    @Test("Edition titles preserve meaningful takes while stripping service decorations")
+    func editionTitles() {
+        #expect(TrackMatching.editionTitle("Paper Moons (feat. Ida Vale)") == "paper moons")
+        #expect(TrackMatching.editionTitle("Paper Moons [Remastered 2011]") == "paper moons")
+        #expect(TrackMatching.editionTitle("Paper Moons - Radio Edit") == "paper moons")
+        #expect(TrackMatching.editionTitle("Paper Moons (Live)") == "paper moons live")
+        #expect(TrackMatching.editionTitle("Paper Moons - Live Version") == "paper moons live version")
+        #expect(TrackMatching.editionTitle("Paper Moons (Acoustic)") == "paper moons acoustic")
+        #expect(TrackMatching.editionTitle("Paper Moons [Remix]") == "paper moons remix")
+        #expect(TrackMatching.editionTitle("Paper Moons (Instrumental)") == "paper moons instrumental")
+        #expect(TrackMatching.editionTitle("Paper Moons (Studio Version)") == "paper moons studio version")
+        #expect(TrackMatching.editionTitle("Paper Moons (Live)") != TrackMatching.editionTitle("Paper Moons"))
+        #expect(TrackMatching.editionTitle("Paper Moons (Studio Version)") != TrackMatching.editionTitle("Paper Moons (Live)"))
+        #expect(TrackMatching.artistCredit("Nova Atlas - Topic") == "Nova Atlas")
+    }
+
     @Test("Same song by id, or by metadata when the ids differ")
     func sameSong() {
         let a = Track(id: "music:ABC", source: .appleMusic, title: "Glass Harbor", artist: "Nova Atlas", album: "Low Tide Lights", duration: 92)

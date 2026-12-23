@@ -7,7 +7,7 @@ public struct AudioClipMatch: Sendable, Equatable {
     public let offset: TimeInterval
     /// Normalized multi-band cross-correlation peak score.
     public let score: Double
-    /// Best competing peak at least 1.5 s away (detects repeated-chorus / beat aliasing).
+    /// Best competing peak outside the main spectral lobe (detects repeated-chorus / beat aliasing).
     public let rivalScore: Double
     /// Absolute difference in seconds between first-half and second-half offset estimates.
     public let splitDisagreement: TimeInterval
@@ -53,9 +53,8 @@ public enum AudioClipAligner {
     static let highFrequency = 7_500.0
     static let minimumRMS: Float = 1e-4
     static let targetRMS: Float = 0.1
-    static let minimumOverlapSeconds: TimeInterval = 4.0
+    public static let minimumOverlapSeconds: TimeInterval = 4.0
     static let minimumHalfOverlapSeconds: TimeInterval = 2.0
-    static let rivalExclusionSeconds: TimeInterval = 1.5
     /// Minimum average squared-flux energy per frame in an overlap window so
     /// silent stretches never divide by near-zero noise.
     static let minimumFrameEnergy = 0.05
@@ -71,20 +70,37 @@ public enum AudioClipAligner {
 
     /// Aligns clip mono PCM (`clipSamples` starting at `clipStart`) against song mono PCM
     /// (`songSamples` starting at `songStart`), searching lags where `videoTime - songTime`
-    /// lies inside `allowedOffsets`.
+    /// lies inside `allowedOffsets`. Retry with longer buffers if the initial
+    /// four seconds are ambiguous. Both starts are media times. For wall-clock
+    /// varispeed capture pass songPlaybackRate. Decoded media PCM is always 1x.
     public static func align(
         songSamples: [Float],
         songStart: TimeInterval,
         clipSamples: [Float],
         clipStart: TimeInterval,
         sampleRate: Double = 16_000,
-        allowedOffsets: ClosedRange<TimeInterval>
+        allowedOffsets: ClosedRange<TimeInterval>,
+        songPlaybackRate: Double = 1
     ) -> AudioClipMatch? {
-        guard sampleRate.isFinite, sampleRate >= 4_000,
+        guard (4_000...384_000).contains(sampleRate), (0.25...4).contains(songPlaybackRate),
               songStart.isFinite, clipStart.isFinite,
               allowedOffsets.lowerBound.isFinite, allowedOffsets.upperBound.isFinite,
               songSamples.count >= fftSize, clipSamples.count >= fftSize
         else { return nil }
+
+        if songPlaybackRate != 1 {
+            let count = Int(Double(songSamples.count) * songPlaybackRate)
+            let mediaSamples: [Float] = (0..<count).map { index in
+                let x = Double(index) / songPlaybackRate
+                let i = min(Int(x), songSamples.count - 1)
+                let next = min(i + 1, songSamples.count - 1)
+                return songSamples[i] + Float(x - Double(i)) * (songSamples[next] - songSamples[i])
+            }
+            return align(
+                songSamples: mediaSamples, songStart: songStart, clipSamples: clipSamples, clipStart: clipStart,
+                sampleRate: sampleRate, allowedOffsets: allowedOffsets
+            )
+        }
 
         let songRMS = vDSP.rootMeanSquare(songSamples)
         let clipRMS = vDSP.rootMeanSquare(clipSamples)
@@ -93,19 +109,20 @@ public enum AudioClipAligner {
         else { return nil }
 
         let hopSeconds = Double(hopSize) / sampleRate
-        let minOverlapFrames = Int((minimumOverlapSeconds / hopSeconds).rounded(.up))
+        // Count complete FFT windows, including the first window's width.
+        let minOverlapFrames = (Int(minimumOverlapSeconds * sampleRate) - fftSize) / hopSize + 1
         let songFrameCount = (songSamples.count - fftSize) / hopSize + 1
         let clipFrameCount = (clipSamples.count - fftSize) / hopSize + 1
         guard songFrameCount >= minOverlapFrames, clipFrameCount >= minOverlapFrames else { return nil }
 
         let baseOffset = clipStart - songStart
-        let lagLower = Int(ceil((allowedOffsets.lowerBound - baseOffset) / hopSeconds))
-        let lagUpper = Int(floor((allowedOffsets.upperBound - baseOffset) / hopSeconds))
-        let minOverlapLag = minOverlapFrames - songFrameCount
-        let maxOverlapLag = clipFrameCount - minOverlapFrames
-        let searchMin = max(lagLower, minOverlapLag)
-        let searchMax = min(lagUpper, maxOverlapLag)
-        guard searchMin <= searchMax else { return nil }
+        let lower = (allowedOffsets.lowerBound - baseOffset) / hopSeconds
+        let upper = (allowedOffsets.upperBound - baseOffset) / hopSeconds
+        let first = max(ceil(lower), Double(minOverlapFrames - songFrameCount))
+        let last = min(floor(upper), Double(clipFrameCount - minOverlapFrames))
+        guard first <= last else { return nil }
+        let searchMin = Int(first)
+        let searchMax = Int(last)
 
         guard let stft = vDSP.FFT(
             log2n: vDSP_Length(log2(Double(fftSize))),
@@ -128,18 +145,26 @@ public enum AudioClipAligner {
 
         let clipSpectra = forwardSpectra(of: clipFlux, fftLength: fftLength, fft: corrFFT)
         let lags = searchMin...searchMax
-        let fullScores = correlate(
+        // A four-second initial window may have just one eligible lag.
+        // Still check its neighbours for beat aliases using shorter overlaps,
+        // without letting a partial overlap win the alignment.
+        let rivalMinimum = minOverlapFrames * 3 / 4
+        let rivalMin = max(Int(max(ceil(lower), Double(rivalMinimum - songFrameCount))), searchMin - minOverlapFrames / 4)
+        let rivalMax = min(Int(min(floor(upper), Double(clipFrameCount - rivalMinimum))), searchMax + minOverlapFrames / 4)
+        let scores = correlate(
             song: songFlux, songRange: 0..<songFlux.frames, clip: clipFlux, clipSpectra: clipSpectra,
-            lags: lags, minOverlap: minOverlapFrames, fftLength: fftLength, fft: corrFFT
+            lags: rivalMin...rivalMax, minOverlap: rivalMinimum, fftLength: fftLength, fft: corrFFT
         )
+        let fullScores = Array(scores[(searchMin - rivalMin)...(searchMax - rivalMin)])
 
         guard let bestIdx = argMaxPositive(fullScores) else { return nil }
         let bestScore = fullScores[bestIdx]
         let refinedLag = parabolicLag(scores: fullScores, bestIndex: bestIdx, firstLag: searchMin)
         let offset = clamp(baseOffset + refinedLag * hopSeconds, to: allowedOffsets)
 
-        let exclusionFrames = Int((rivalExclusionSeconds / hopSeconds).rounded(.up))
-        let rivalScore = competingPeak(in: fullScores, excluding: bestIdx, radius: exclusionFrames)
+        // Adjacent bins describe the same peak. Even a nearby separate
+        // maximum (for example a half-second beat) is a serious rival.
+        let rivalScore = competingPeak(in: scores, excluding: bestIdx + searchMin - rivalMin, radius: 2)
 
         // A repeated beat can fool a short half-window even when the
         // recordings are identical. Require a distinct full-window peak,
@@ -219,7 +244,7 @@ public enum AudioClipAligner {
     ) -> (lag: Int, spread: Int)? {
         let start = max(0, hopSize - center)
         let end = min(song.count, clip.count - center - hopSize)
-        guard Double(end - start) >= 4 * rate else { return nil }
+        guard Double(end - start) >= 3 * rate else { return nil }
         let width = Int(rate)
         let count = vDSP_Length(width)
         var peaks: [Int] = []

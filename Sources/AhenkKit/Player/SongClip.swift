@@ -43,17 +43,19 @@ public enum SongClip {
     /// Keep the song clock until we have evidence, so the initial audio
     /// buffer also covers the start of the recording.
     public static func guess(songDuration: TimeInterval, videoDuration: TimeInterval?) -> SongClipMap? {
-        guard songDuration > 0, let videoDuration, videoDuration > 0 else { return nil }
-        return SongClipMap(offset: 0)
+        guard songDuration.isFinite, songDuration > 0, let videoDuration, videoDuration.isFinite, videoDuration > 0 else { return nil }
+        let close = VideoSync.mode(
+            isSongVideo: true, syncEnabled: true, songDuration: songDuration, videoDuration: videoDuration
+        ) == .followsSong
+        return SongClipMap(offset: 0, confidence: close ? .provisional : .pending)
     }
 
-    /// The offsets that are possible at all: the song lies inside its clip
-    /// (give or take a few seconds of silence cut from either), so it
-    /// starts no earlier than the clip and no later than the clip is
-    /// longer. `nil` when a length is not known.
+    /// Either recording may lose an intro and gain an outro, even when
+    /// lengths agree. Search every offset with enough shared audio.
     public static func possibleOffsets(songDuration: TimeInterval, videoDuration: TimeInterval?) -> ClosedRange<TimeInterval>? {
-        guard songDuration > 0, let videoDuration, videoDuration > 0 else { return nil }
-        return -4...(max(0, videoDuration - songDuration) + 4)
+        let minimum = AudioClipAligner.minimumOverlapSeconds
+        guard songDuration.isFinite, songDuration >= minimum, let videoDuration, videoDuration.isFinite, videoDuration >= minimum else { return nil }
+        return (minimum - songDuration)...(videoDuration - minimum)
     }
 
     /// The same title can identify different masters, even at the same length.
@@ -109,6 +111,17 @@ public struct SongClipMap: Codable, Equatable, Sendable {
         }
     }
 
+    public enum Confidence: String, Codable, Sendable {
+        /// Keep artwork up while aligning, subject to the caller's deadline.
+        case pending
+        /// A plausible starting position that may be shown while aligning.
+        case provisional
+        case verified
+    }
+
+    public private(set) var confidence: Confidence
+    public var isVerified: Bool { confidence == .verified }
+    public var needsDelayedReveal: Bool { confidence == .pending }
     public var segments: [Segment]
 
     /// The song runs through the clip from `offset` seconds into it.
@@ -116,7 +129,8 @@ public struct SongClipMap: Codable, Equatable, Sendable {
     /// the clip's or the song's end, whichever comes first); the clip's
     /// last frame is held after it instead of playing its own outro. `nil`
     /// (or no sensible value) is taken as unknown, and the clip runs on.
-    public init(offset: TimeInterval, sharedSeconds: TimeInterval? = nil) {
+    public init(offset: TimeInterval, sharedSeconds: TimeInterval? = nil, confidence: Confidence = .verified) {
+        self.confidence = confidence
         let known = sharedSeconds.flatMap { $0.isFinite && $0 > 0 && $0 < Self.unknownSharedSeconds ? $0 : nil }
         segments = [Segment(video: max(0, offset), song: max(0, -offset), duration: known ?? Self.unknownSharedSeconds)]
     }
@@ -130,7 +144,11 @@ public struct SongClipMap: Codable, Equatable, Sendable {
             .filter { [$0.video, $0.song, $0.duration].allSatisfy(\.isFinite) && $0.video >= 0 && $0.song >= 0 && $0.duration > 0 }
             .sorted { $0.song < $1.song }
         guard !usable.isEmpty else { return nil }
+        for (a, b) in zip(usable, usable.dropFirst()) {
+            guard a.song + a.duration <= b.song + 0.001, a.video + a.duration <= b.video + 0.001 else { return nil }
+        }
         self.segments = usable
+        confidence = .verified
     }
 
     /// What YouTube Music says about a clip, when it is about the song
@@ -141,12 +159,44 @@ public struct SongClipMap: Codable, Equatable, Sendable {
         self.init(segments: clip.segments.map { Segment(video: $0.video, song: $0.song, duration: $0.duration) })
     }
 
+    /// The bridge's "video" is the primary item queried. If that was
+    /// the playing recording, reverse both axes and validate songSeconds
+    /// against the counterpart (the wallpaper video).
+    public init?(
+        _ clip: BridgeClip, songID: String?, videoID: String,
+        songDuration: TimeInterval, videoDuration: TimeInterval? = nil
+    ) {
+        guard let other = clip.songID, BrowserSite.youtubeVideoID(other) == other,
+              BrowserSite.youtubeVideoID(clip.videoID) == clip.videoID, clip.videoID != other else { return nil }
+        let reverse = clip.videoID == songID && other == videoID
+        guard reverse || (clip.videoID == videoID && (songID == nil || other == songID)) else { return nil }
+        let expected = reverse ? videoDuration : songDuration
+        if let actual = clip.songSeconds {
+            guard actual.isFinite, actual > 0 else { return nil }
+            if let expected, expected > 0, abs(expected - actual) > max(3, expected * 0.02) { return nil }
+        }
+        let segments = clip.segments.map {
+            Segment(video: reverse ? $0.song : $0.video, song: reverse ? $0.video : $0.song, duration: $0.duration)
+        }
+        func fits(_ end: TimeInterval, _ length: TimeInterval?) -> Bool {
+            guard let length, length > 0 else { return true }
+            return end <= length + max(3, length * 0.02)
+        }
+        guard segments.allSatisfy({
+            fits($0.song + $0.duration, songDuration) && fits($0.video + $0.duration, videoDuration)
+        }) else { return nil }
+        self.init(segments: segments)
+    }
+
     /// Audio correlation measures fractions of a second. The noise floor
     /// for recognized words must never erase those offsets.
     public init(audio match: AudioClipMatch, songDuration: TimeInterval, videoDuration: TimeInterval?) {
         let songLeft = songDuration > 0 ? songDuration + min(0, match.offset) : nil
         let videoLeft = videoDuration.flatMap { $0 > 0 ? $0 - max(0, match.offset) : nil }
-        self.init(offset: match.offset, sharedSeconds: [songLeft, videoLeft].compactMap { $0 }.min())
+        self.init(
+            offset: match.offset, sharedSeconds: [songLeft, videoLeft].compactMap { $0 }.min(),
+            confidence: match.isConfident ? .verified : .pending
+        )
     }
 
     /// Where the clip is when the song is at `song`: inside a shared
@@ -155,8 +205,12 @@ public struct SongClipMap: Codable, Equatable, Sendable {
     /// after the last, the clip runs on from the stretch before.
     public func videoPosition(song: TimeInterval) -> TimeInterval {
         guard let first = segments.first else { return max(0, song) }
-        let segment = segments.last { $0.song <= song } ?? first
+        let index = segments.lastIndex { $0.song <= song } ?? 0
+        let segment = index == 0 ? first : segments[index]
         let position = max(0, segment.video + (song - segment.song))
+        // An edit can cut a stretch of the song out of the video. Hold
+        // at the next boundary instead of running past it and jumping back.
+        if index + 1 < segments.count { return min(position, segments[index + 1].video) }
         // Past the last shared stretch the clip's own outro is not the
         // song: hold its last shared frame.
         if let last = segments.last, song >= last.song + last.duration {
@@ -178,13 +232,12 @@ public struct SongClipMap: Codable, Equatable, Sendable {
 }
 
 /// Where songs fall in their clips, kept between runs (the catalog cache):
-/// a map once known is not asked for or heard again, and a clip whose map
-/// could not be told is not tried again for a few days.
+/// Only verified maps and explicit incompatibilities persist.
 public struct SongClipMaps: Sendable {
     /// What is known about one song and clip.
     public enum Known: Equatable, Sendable {
         case map(SongClipMap)
-        /// Tried, and it could not be told.
+        /// A transient result on write. On read, a confirmed incompatibility.
         case unknown
     }
 
@@ -204,9 +257,9 @@ public struct SongClipMaps: Sendable {
     }
 
     static func key(videoID: String, track: Track) -> String {
-        // Earlier entries could be based on a lyric timestamp alone.
         let recording = SongClip.recordingID(track) ?? ""
-        return "clip-map:v3:\(recording)|\(videoID)|\(TrackMatching.normalized(track.artist))|\(TrackMatching.coreTitle(track.title))|\(Int(track.duration.rounded()))"
+        let song = WallpaperSongStore.songKey(title: track.title, artist: track.artist)
+        return "clip-map:v4:\(recording)|\(videoID)|\(song)|\(track.duration.rounded())"
     }
 
     public func known(videoID: String, track: Track) -> Known? {
@@ -217,8 +270,14 @@ public struct SongClipMaps: Sendable {
     }
 
     public func remember(_ known: Known, videoID: String, track: Track) {
-        var stored = Stored(map: nil)
-        if case .map(let map) = known { stored.map = map }
-        cache.store(stored, forKey: Self.key(videoID: videoID, track: track), onDisk: true, now: clock())
+        guard !Task.isCancelled, case .map(let map) = known, map.isVerified else { return }
+        cache.store(Stored(map: map), forKey: Self.key(videoID: videoID, track: track), onDisk: true, now: clock())
+    }
+
+    /// Use only with positive evidence of incompatible recordings. A timeout,
+    /// silence or a failed correlation must leave the next attempt free to retry.
+    public func rememberIncompatible(videoID: String, track: Track) {
+        guard !Task.isCancelled, known(videoID: videoID, track: track) == nil else { return }
+        cache.store(Stored(map: nil), forKey: Self.key(videoID: videoID, track: track), onDisk: true, now: clock())
     }
 }

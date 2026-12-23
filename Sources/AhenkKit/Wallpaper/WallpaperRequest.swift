@@ -47,7 +47,7 @@ public struct WallpaperRequest: Hashable, Sendable {
     /// (YouTube Music in Video mode or a YouTube music video), as opposed to
     /// an audio/art track.
     public var isPlayingClip: Bool {
-        guard source == .youtubeMusic || source == .youtube else { return false }
+        guard tabVideoID != nil else { return false }
         return songVideoKind?.isMovingPicture ?? (source == .youtube)
     }
 
@@ -83,11 +83,12 @@ public struct WallpaperRequest: Hashable, Sendable {
         "\(artist) official music video"
     }
 
-    /// The title without bracketed decorations ("(feat. …)", "[Remastered]")
-    /// that would narrow a search.
+    /// A replacement clip still needs alignment, even in video mode.
+    public func needsAudioAlignment(videoID: String) -> Bool {
+        !isPlayingClip || tabVideoID != videoID
+    }
+
     static func plainTitle(_ title: String) -> String {
-        let stripped = title.replacingOccurrences(of: #"\s*[\(\[][^\)\]]*[\)\]]"#, with: "", options: .regularExpression)
-            .trimmingCharacters(in: .whitespaces)
-        return stripped.isEmpty ? title : stripped
+        TrackMatching.plainTitle(title)
     }
 }

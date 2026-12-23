@@ -61,26 +61,8 @@ public struct YouTubeMusicMatch: Hashable, Sendable, Codable {
     }
 }
 
-/// Pairs a song with its video the way YouTube does, instead of guessing
-/// from titles. YouTube Music's search says of every result whether it is
-/// an official music video, the label's recording (an "art track") or
-/// somebody's upload, and credits its artists one by one; a plain YouTube
-/// search says none of that, so a fan's copy named after the song used to
-/// beat the real video named after something else.
-///
-/// The rules, in order:
-/// 1. An **official music video** by the song's artists that is named
-///    after the song, or (for a song with several artists) by at least two
-///    of them and exactly as long as the song: a session or a series
-///    titles its video after itself.
-///    When that video is far from the song's length and an upload named
-///    after the song and its artists is much closer, the upload is the
-///    video (`closerUpload`).
-/// 2. Else the **label's recording** of the song (its cover as a still):
-///    the right song without a video beats another song's video.
-/// 3. Else nothing: the caller falls back to ranking a plain search.
-///
-/// No account and no key: the same public search the site's own pages use.
+/// Search metadata identifies candidates. Only a successful oEmbed check
+/// can put a candidate on the playback list. Other artist videos stay manual.
 public final class YouTubeMusicMatcher: Sendable {
     static let lifetime: TimeInterval = 30 * 86_400
     static let missLifetime: TimeInterval = 86_400
@@ -93,7 +75,6 @@ public final class YouTubeMusicMatcher: Sendable {
     private let region: @Sendable () -> String
     private let cache: CatalogCache
     private let clock: @Sendable () -> Date
-    private static let log = AhenkLogger(category: "wallpaper")
 
     public init(
         fetcher: any HTTPFetching,
@@ -107,148 +88,144 @@ public final class YouTubeMusicMatcher: Sendable {
         self.clock = clock
     }
 
-    /// The song's video (or its recording), or `nil` when YouTube Music
-    /// has neither or cannot be asked. When `forPlayingClip` is true, the
-    /// source is already playing a video clip of known length, so exact
-    /// length matches are preferred even among non-OMV uploads of the song.
+    public enum Outcome: Equatable, Sendable {
+        /// Best first. Only clip mode can include an exact-length user upload.
+        case videos([YouTubeMusicEntry])
+        case recording(YouTubeMusicEntry)
+        case notFound
+        case transportFailure
+        case unrecognizedPayload
+        case cancelled
+    }
+
+    private struct Cached: Codable {
+        let videos: [YouTubeMusicEntry]
+        let recording: YouTubeMusicEntry?
+
+        var outcome: Outcome {
+            if !videos.isEmpty { return .videos(videos) }
+            if let recording { return .recording(recording) }
+            return .notFound
+        }
+    }
+
     public func match(title: String, artist: String, duration: TimeInterval?, forPlayingClip: Bool = false) async -> YouTubeMusicEntry? {
-        let names = VideoRanking.artistNames(artist)
+        switch await rankedMatch(title: title, artist: artist, duration: duration, forPlayingClip: forPlayingClip) {
+        case .videos(let videos): return videos.first
+        case .recording(let entry): return entry
+        default: return nil
+        }
+    }
+
+    /// Try each video in order on embed/playback failure. Pass the playing
+    /// recording's stable ID when available. Partial successes are usable
+    /// immediately, but only complete searches are cached.
+    public func rankedMatch(
+        title: String, artist: String, duration: TimeInterval?, forPlayingClip: Bool = false, recordingID: String? = nil
+    ) async -> Outcome {
+        guard !Task.isCancelled else { return .cancelled }
+        let artist = TrackMatching.artistCredit(artist)
         let core = TrackMatching.coreTitle(title)
-        guard !core.isEmpty, let whole = names.first else { return nil }
+        let edition = TrackMatching.editionTitle(title)
+        guard !core.isEmpty, let whole = VideoRanking.artistNames(artist).first else { return .notFound }
         let mode = forPlayingClip ? "clip" : "song"
-        let key = "ytm-match:v6:\(mode):\(whole)|\(core)|\(Int((duration ?? 0).rounded()))"
-        if let stored = cache.value(YouTubeMusicMatch.self, forKey: key, maxAge: Self.lifetime, now: clock()) {
-            if let entry = stored.entry { return entry }
-            if cache.value(YouTubeMusicMatch.self, forKey: key, maxAge: Self.missLifetime, now: clock()) != nil { return nil }
+        let country = self.country
+        let length = duration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        let key = "ytm-match:v7:\(country)|\(mode)|\(recordingID ?? "")|\(whole)|\(edition)|\((length ?? 0).rounded())"
+        if let stored = cache.value(Cached.self, forKey: key, maxAge: Self.lifetime, now: clock()),
+           stored.outcome != .notFound || cache.value(Cached.self, forKey: key, maxAge: Self.missLifetime, now: clock()) != nil {
+            return Task.isCancelled ? .cancelled : stored.outcome
         }
+
         let query = "\(artist) \(WallpaperRequest.plainTitle(title))"
-        guard let videos = await search(query, filter: Self.videosFilter) else { return nil }
-        var effectiveArtist = artist
-        var recording: YouTubeMusicEntry?
-        var found = await pickVerifiedVideo(
-            among: videos, title: title, artist: effectiveArtist, duration: duration, forPlayingClip: forPlayingClip
-        )
-        if found == nil, let topMatch = await topConsensusVideo(
-            among: videos, query: query, title: title, artist: effectiveArtist, duration: duration
-        ) {
-            found = topMatch
-        }
-        if found == nil, !forPlayingClip, let songs = await search(query, filter: Self.songsFilter) {
-            recording = Self.recording(among: songs, title: title, artist: artist, duration: duration)
-            // The recording credits everyone on the song; a player may
-            // have named only the first artist. Look for the video again
-            // with all of them (a session's video is found by its artists).
-            if let recording, recording.artists.count > 1 {
-                effectiveArtist = recording.artists.joined(separator: ", ")
-                found = await pickVerifiedVideo(
-                    among: videos, title: title, artist: effectiveArtist, duration: duration, forPlayingClip: false
-                )
-            }
-            if found == nil { found = recording }
-        }
-        cache.store(YouTubeMusicMatch(entry: found), forKey: key, onDisk: true, now: clock())
-        return found
-    }
-
-    struct RealInfo: Sendable {
-        var title: String
-        var channel: String
-    }
-
-    /// Verifies candidate videos against their real YouTube title and channel
-    /// (oEmbed). YouTube Music files many fan lyric/TikTok/audio uploads as
-    /// `MUSIC_VIDEO_TYPE_OMV` under the song's clean name, often closer in
-    /// length to the studio track than the real official video with an intro.
-    private func pickVerifiedVideo(
-        among videos: [YouTubeMusicEntry], title: String, artist: String, duration: TimeInterval?, forPlayingClip: Bool
-    ) async -> YouTubeMusicEntry? {
-        let candidates = Self.videoCandidates(
-            among: videos, title: title, artist: artist, duration: duration, includeExactUploads: forPlayingClip
-        )
-        guard !candidates.isEmpty else { return nil }
-        let names = VideoRanking.artistNames(artist)
-        var disqualified: [YouTubeMusicEntry] = []
-        var verified: [(entry: YouTubeMusicEntry, info: RealInfo?, order: Int)] = []
-        for (order, candidate) in candidates.prefix(4).enumerated() {
-            guard !Task.isCancelled else { return nil }
-            let info = await realInfo(of: candidate.id)
-            if let info, Self.isNotTheVideo(info.title, songTitle: title) {
-                Self.log.info("YouTube's video for the song is \u{201C}\(info.title)\u{201D} (\(info.channel)); skipping")
-                disqualified.append(candidate)
-                continue
-            }
-            verified.append((candidate, info, order))
-        }
-        if let chosen = Self.bestVerified(
-            verified, title: title, names: names, duration: duration, forPlayingClip: forPlayingClip
-        ) {
-            if !forPlayingClip, chosen.kind == .officialVideo,
-               let stand = Self.closerUpload(than: chosen, among: videos, title: title, artist: artist, duration: duration) {
-                if let info = await realInfo(of: stand.id), Self.isNotTheVideo(info.title, songTitle: title) {
-                    return chosen
+        do {
+            let videos = try await search(query, filter: Self.videosFilter, country: country)
+            var checked = Set<String>()
+            var verified: [Verified] = []
+            var failure: Outcome?
+            var recording: YouTubeMusicEntry?
+            var credit = artist
+            // A recording can supply missing co-artists for a session.
+            // Never re-verify the same ID through another search path.
+            for pass in 0...1 {
+                let candidates = Self.videoCandidates(
+                    among: videos, title: title, artist: credit, duration: length, includeExactUploads: forPlayingClip
+                ).filter { checked.insert($0.id).inserted }
+                for (order, entry) in candidates.enumerated() {
+                    try Task.checkCancellation()
+                    do {
+                        guard let info = try await realInfo(of: entry.id) else { continue }
+                        guard !Self.isNotTheVideo(info.title, songTitle: title),
+                              !TrackMatching.normalized(info.channel).hasSuffix(" topic"),
+                              Self.titleMatches(core: core, in: TrackMatching.normalized(info.title)).matched
+                                || (Self.isSession(entry.title) && Self.isSession(info.title))
+                        else { continue }
+                        verified.append((entry, info, order))
+                    } catch {
+                        let problem = Self.failure(error)
+                        if problem == .cancelled { return .cancelled }
+                        failure = problem
+                    }
                 }
-                return stand
+                guard verified.isEmpty, !forPlayingClip, pass == 0 else { break }
+                let songs = try await search(query, filter: Self.songsFilter, country: country)
+                recording = Self.recording(among: songs, title: title, artist: artist, duration: length)
+                guard let recording, recording.artists.count > 1 else { break }
+                credit = recording.artists.joined(separator: ", ")
             }
-            return chosen
+            let ranked = Self.rankedVerified(
+                verified, title: title, names: VideoRanking.artistNames(credit), duration: length, forPlayingClip: forPlayingClip
+            )
+            let result = Cached(videos: ranked, recording: recording)
+            let now = clock()
+            try Task.checkCancellation()
+            if let failure { return ranked.isEmpty ? failure : result.outcome }
+            cache.store(result, forKey: key, onDisk: true, now: now)
+            return result.outcome
+        } catch {
+            return Self.failure(error)
         }
-        // Every OMV candidate was disqualified as a lyric/audio/fan edit:
-        // check whether a clean re-upload of the real video sits above it.
-        for bad in disqualified {
-            if let stand = Self.uploadAbove(bad, among: videos, title: title, artist: artist, duration: duration) {
-                if let info = await realInfo(of: stand.id), Self.isNotTheVideo(info.title, songTitle: title) { continue }
-                return stand
-            }
-        }
-        return nil
     }
 
-    /// When an official video uses a different spelling or alternate title
-    /// than the studio song (for example "B2LA" vs "BACK2LA"), YouTube Music's
-    /// unfiltered Top Result and filtered Videos #1 often agree on the exact
-    /// same official music video of the same artist and length.
-    private func topConsensusVideo(
-        among videos: [YouTubeMusicEntry], query: String, title: String, artist: String, duration: TimeInterval?
-    ) async -> YouTubeMusicEntry? {
-        guard let firstVideo = videos.first, firstVideo.kind == .officialVideo else { return nil }
-        let names = VideoRanking.artistNames(artist)
-        guard Self.sharedArtists(firstVideo, names: names) > 0,
-              !Self.isNotTheVideo(firstVideo.title, songTitle: title),
-              let song = duration, song > 30, let length = firstVideo.duration, abs(length - song) <= 10
-        else { return nil }
-        guard let top = await ask(query, filter: nil).flatMap(Self.topEntry(from:)),
-              top.kind == .officialVideo, top.id == firstVideo.id
-        else { return nil }
-        if let info = await realInfo(of: firstVideo.id), Self.isNotTheVideo(info.title, songTitle: title) {
-            Self.log.info("YouTube's top video for the song is \u{201C}\(info.title)\u{201D} (\(info.channel)); skipping")
-            return nil
-        }
-        return firstVideo
+    private enum LookupError: Error { case transport, payload }
+
+    private static func failure(_ error: Error) -> Outcome {
+        if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled { return .cancelled }
+        if case LookupError.payload = error { return .unrecognizedPayload }
+        return .transportFailure
     }
+
+    private struct RealInfo {
+        let title: String
+        let channel: String
+    }
+
+    private typealias Verified = (entry: YouTubeMusicEntry, info: RealInfo, order: Int)
 
     /// Picks the strongest oEmbed-verified candidate. For a song, genuine
     /// artist/VEVO channels and explicit official-video markers outrank
     /// third-party uploads even when a fan copy is slightly closer in length.
     /// For an already-playing clip, matching the playing video's exact length
     /// takes priority.
-    static func bestVerified(
-        _ verified: [(entry: YouTubeMusicEntry, info: RealInfo?, order: Int)],
+    private static func rankedVerified(
+        _ verified: [Verified],
         title: String, names: [String], duration: TimeInterval?, forPlayingClip: Bool
-    ) -> YouTubeMusicEntry? {
+    ) -> [YouTubeMusicEntry] {
         let core = TrackMatching.coreTitle(title)
-        var best: (entry: YouTubeMusicEntry, score: Double, order: Int)?
+        var ranked: [(entry: YouTubeMusicEntry, score: Double, order: Int)] = []
         for item in verified {
             let entry = item.entry
             let named = Self.titleMatches(core: core, in: TrackMatching.normalized(entry.title)).matched
             let diff = duration.flatMap { song in entry.duration.map { abs($0 - song) } }
-            let channel = item.info.map { VideoRanking.channelMatch($0.channel, names: names) }
-            let marker = item.info.map { VideoRanking.markerStrength(TrackMatching.normalized($0.title)) } ?? 0
-            let ownChannel = (channel?.isArtist == true) || (channel?.isVEVO == true) || (channel?.sharesName == true)
+            let channel = VideoRanking.channelMatch(item.info.channel, names: names)
+            let marker = VideoRanking.markerStrength(TrackMatching.normalized(item.info.title))
+            let ownChannel = (channel.isArtist == true) || (channel.isVEVO == true) || (channel.sharesName == true)
 
             var score = named ? 20.0 : 0.0
             if entry.kind == .officialVideo { score += 4.0 }
-            if channel?.isVEVO == true { score += 8.0 }
-            else if channel?.isArtist == true { score += 7.0 }
-            else if channel?.sharesName == true { score += 5.0 }
+            if channel.isVEVO == true { score += 8.0 }
+            else if channel.isArtist == true { score += 7.0 }
+            else if channel.sharesName == true { score += 5.0 }
             score += marker * 1.5
 
             if forPlayingClip {
@@ -271,28 +248,27 @@ public final class YouTubeMusicMatcher: Sendable {
             // Mild preference for YouTube Music's own ordering on near-ties.
             score -= Double(item.order) * 0.25
 
-            if let current = best {
-                if score > current.score || (score == current.score && item.order < current.order) {
-                    best = (entry, score, item.order)
-                }
-            } else {
-                best = (entry, score, item.order)
-            }
+            ranked.append((entry, score, item.order))
         }
-        guard var winner = best?.entry else { return nil }
-        if forPlayingClip && winner.kind == .userUpload { winner.kind = .officialVideo }
-        return winner
+        return ranked.sorted { $0.score != $1.score ? $0.score > $1.score : $0.order < $1.order }.map(\.entry)
     }
 
-    /// The upload's real title and channel on YouTube itself (its public
-    /// oEmbed answer).
-    private func realInfo(of id: String) async -> RealInfo? {
-        guard let url = URL(string: "https://www.youtube.com/oembed?format=json&url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D\(id)"),
-              let (data, status) = try? await fetcher.get(url), status == 200,
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let title = object["title"] as? String, !title.isEmpty
-        else { return nil }
-        return RealInfo(title: title, channel: (object["author_name"] as? String) ?? "")
+    /// Returns `nil` when YouTube definitively says the video cannot be embedded
+    /// (HTTP 401) or does not exist (HTTP 404); throws on transient transport or
+    /// unrecognized payload failures so callers never cache an incomplete result.
+    private func realInfo(of id: String) async throws -> RealInfo? {
+        guard let url = URL(string: "https://www.youtube.com/oembed?format=json&url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D\(id)")
+        else { throw LookupError.payload }
+        let (data, status) = try await fetcher.get(url)
+        try Task.checkCancellation()
+        if status == 401 || status == 404 { return nil }
+        guard status == 200 else { throw LookupError.transport }
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let title = object["title"] as? String, !TrackMatching.normalized(title).isEmpty,
+              let channel = object["author_name"] as? String, !TrackMatching.normalized(channel).isEmpty,
+              object["type"] == nil || object["type"] as? String == "video"
+        else { throw LookupError.payload }
+        return RealInfo(title: title, channel: channel)
     }
 
     // MARK: The rules
@@ -307,14 +283,29 @@ public final class YouTubeMusicMatcher: Sendable {
         }.count
     }
 
-    /// Another take of the song (live, a remix, an acoustic version) that
-    /// the song's own title does not announce.
+    /// Another take of the song (live, a remix, an acoustic version, etc.)
+    /// when one title announces that take and the other does not.
     static func isAnotherTake(_ videoTitle: String, songTitle: String) -> Bool {
         let song = TrackMatching.normalized(songTitle)
         let text = TrackMatching.normalized(videoTitle)
-        let takes = ["live", "canli", "konser", "concert", "remix", "akustik", "acoustic", "cover", "slowed", "sped up", "speed up",
-                     "nightcore", "karaoke", "instrumental", "beat", "reverb", "8d", "bass boosted", "mashup"]
-        return takes.contains { VideoRanking.contains(words: $0, in: text) && !VideoRanking.contains(words: $0, in: song) }
+        let takeGroups: [[String]] = [
+            ["live", "canli", "konser", "concert"],
+            ["acoustic", "akustik", "unplugged"],
+            ["remix"],
+            ["instrumental", "beat"],
+            ["karaoke"],
+            ["slowed", "reverb"],
+            ["sped up", "speed up", "nightcore"],
+            ["8d", "bass boosted"],
+            ["cover"],
+            ["mashup"],
+            ["demo"],
+        ]
+        return takeGroups.contains { group in
+            let inVideo = group.contains { VideoRanking.contains(words: $0, in: text) }
+            let inSong = group.contains { VideoRanking.contains(words: $0, in: song) }
+            return inVideo != inSong
+        }
     }
 
     /// Words of an upload that is about the song but is not its video.
@@ -329,6 +320,7 @@ public final class YouTubeMusicMatcher: Sendable {
     /// like, when the song's own title does not say so.
     public static func isNotTheVideo(_ videoTitle: String, songTitle: String) -> Bool {
         if isAnotherTake(videoTitle, songTitle: songTitle) { return true }
+        if videoTitle.range(of: #"(?i)\bofficial\s+audio\b|/\s*audio\b"#, options: .regularExpression) != nil { return true }
         let text = TrackMatching.normalized(videoTitle)
         let song = TrackMatching.normalized(songTitle)
         return extras.contains { VideoRanking.contains(words: $0, in: text) && !VideoRanking.contains(words: $0, in: song) }
@@ -345,21 +337,10 @@ public final class YouTubeMusicMatcher: Sendable {
             && !isNotTheVideo(entry.title, songTitle: title)
     }
 
-    /// With the official video ruled out: the first upload YouTube ranks
-    /// above it that is named after the song and its artists and is not
-    /// far longer than the song (a re-upload of a video whose own upload
-    /// is gone). Handed back as the song's video.
-    static func uploadAbove(
-        _ official: YouTubeMusicEntry, among entries: [YouTubeMusicEntry], title: String, artist: String, duration: TimeInterval?
-    ) -> YouTubeMusicEntry? {
-        guard let index = entries.firstIndex(where: { $0.id == official.id }) else { return nil }
-        for entry in entries.prefix(upTo: index) where entry.kind == .userUpload && isNamedVideo(entry, title: title, artist: artist) {
-            if let song = duration, let length = entry.duration, abs(length - song) > 120 { continue }
-            var stand = entry
-            stand.kind = .officialVideo
-            return stand
-        }
-        return nil
+    private static func isSession(_ title: String) -> Bool {
+        let text = TrackMatching.normalized(title)
+        return ["session", "sessions", "64 bars", "colors", "tiny desk", "freestyle", "cypher", "on the radar"]
+            .contains { VideoRanking.contains(words: $0, in: text) }
     }
 
     /// Matches the song's normalized core title against a video's normalized
@@ -459,7 +440,7 @@ public final class YouTubeMusicMatcher: Sendable {
                     accepted = difference.map { $0 <= 30 } ?? (index == 0)
                     base = 20.0
                 } else {
-                    accepted = artistCount >= 2 && shared >= 2 && (difference.map { $0 <= 6 } ?? false)
+                    accepted = isSession(entry.title) && artistCount >= 2 && shared >= 2 && (difference.map { $0 <= 6 } ?? false)
                     base = 1_000.0
                 }
                 guard accepted else { continue }
@@ -499,7 +480,7 @@ public final class YouTubeMusicMatcher: Sendable {
                 accepted = difference.map { $0 <= 30 } ?? (index == 0)
                 base = 100
             } else {
-                accepted = artistCount >= 2 && shared >= 2 && (difference.map { $0 <= 6 } ?? false)
+                accepted = isSession(entry.title) && artistCount >= 2 && shared >= 2 && (difference.map { $0 <= 6 } ?? false)
                 base = 1_000
             }
             guard accepted else { continue }
@@ -507,42 +488,7 @@ public final class YouTubeMusicMatcher: Sendable {
             let distance = base + (difference ?? 60)
             if best == nil || distance < best!.distance { best = (entry, distance) }
         }
-        if let official = best?.entry, let stand = closerUpload(than: official, among: entries, title: title, artist: artist, duration: duration) {
-            return stand
-        }
         return best?.entry
-    }
-
-    /// An official video this far from the song's length may be another
-    /// take that its title does not announce (a live cut filed under the
-    /// artists' own channel, while the real video sits on the label's).
-    static let doubtfulDifference: TimeInterval = 30
-
-    /// The upload that is the song's video after all, when YouTube's
-    /// "official" one is far from the song's length: named after the song
-    /// and its artists (two of them, or the only one), not another take or
-    /// a lyric video, within an intro's length of the song and much closer
-    /// to it than the official one, and ranked above the official one by
-    /// YouTube. It is handed back as the song's video.
-    static func closerUpload(
-        than official: YouTubeMusicEntry, among entries: [YouTubeMusicEntry], title: String, artist: String, duration: TimeInterval?
-    ) -> YouTubeMusicEntry? {
-        guard let song = duration, let officialLength = official.duration, abs(officialLength - song) > doubtfulDifference else { return nil }
-        // Only what YouTube itself ranks above its official video: the
-        // song's real video on a label's channel is the top result, while
-        // a cut-down copy with a few views (which fits a shortened release
-        // better than the real, longer video does) comes far below it.
-        let above = entries.firstIndex(of: official).map { entries.prefix(upTo: $0) } ?? []
-        for entry in above where entry.kind == .userUpload {
-            guard let length = entry.duration else { continue }
-            let difference = abs(length - song)
-            guard difference <= 25, difference + 20 <= abs(officialLength - song), isNamedVideo(entry, title: title, artist: artist)
-            else { continue }
-            var stand = entry
-            stand.kind = .officialVideo
-            return stand
-        }
-        return nil
     }
 
     /// Rule 2.
@@ -568,7 +514,7 @@ public final class YouTubeMusicMatcher: Sendable {
     public func songs(matching query: String) async -> [YouTubeMusicEntry]? {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
-        return await search(trimmed, filter: Self.songsFilter)
+        return try? await search(trimmed, filter: Self.songsFilter, country: country)
     }
 
     /// How long a typed search's answer is kept in memory: typing back to
@@ -583,17 +529,18 @@ public final class YouTubeMusicMatcher: Sendable {
     public func results(matching query: String) async -> YouTubeMusicResults? {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return YouTubeMusicResults() }
-        let key = "ytm-search:v1:\(country)|\(trimmed.lowercased())"
+        let country = self.country
+        let key = "ytm-search:v2:\(country)|\(trimmed.lowercased())"
         if let kept = cache.value(YouTubeMusicResults.self, forKey: key, maxAge: Self.typedLifetime, now: clock()) { return kept }
-        async let everything = ask(trimmed, filter: nil)
-        async let songs = search(trimmed, filter: Self.songsFilter)
-        async let videos = search(trimmed, filter: Self.videosFilter)
+        async let everything = try? ask(trimmed, filter: nil, country: country)
+        async let songs = try? search(trimmed, filter: Self.songsFilter, country: country)
+        async let videos = try? search(trimmed, filter: Self.videosFilter, country: country)
         let (top, songList, videoList) = await (everything.flatMap(Self.topEntry(from:)), songs, videos)
         guard songList != nil || videoList != nil else { return nil }
         let found = YouTubeMusicResults(top: top, songs: songList ?? [], videos: videoList ?? [])
         // Only a whole answer is kept: a list that did not come is asked
         // again with the next search.
-        if songList != nil, videoList != nil { cache.store(found, forKey: key, onDisk: false, now: clock()) }
+        if !Task.isCancelled, top != nil, songList != nil, videoList != nil { cache.store(found, forKey: key, onDisk: false, now: clock()) }
         return found
     }
 
@@ -603,27 +550,29 @@ public final class YouTubeMusicMatcher: Sendable {
         return code.count == 2 && code.allSatisfy({ $0.isASCII && $0.isLetter }) ? code : "US"
     }
 
-    private func search(_ query: String, filter: String) async -> [YouTubeMusicEntry]? {
-        await ask(query, filter: filter).flatMap(Self.entries(from:))
+    private func search(_ query: String, filter: String, country: String) async throws -> [YouTubeMusicEntry] {
+        let data = try await ask(query, filter: filter, country: country)
+        guard let entries = Self.entries(from: data) else { throw LookupError.payload }
+        return entries
     }
 
     /// The site's answer to a search, with one of its filters or none.
-    private func ask(_ query: String, filter: String?) async -> Data? {
+    private func ask(_ query: String, filter: String?, country: String) async throws -> Data {
+        try Task.checkCancellation()
         var body: [String: Any] = [
             "query": query,
             "context": ["client": ["clientName": "WEB_REMIX", "clientVersion": "1.20251103.01.00", "hl": "en", "gl": country]],
         ]
         if let filter { body["params"] = filter }
-        guard let payload = try? JSONSerialization.data(withJSONObject: body) else { return nil }
+        guard let payload = try? JSONSerialization.data(withJSONObject: body) else { throw LookupError.payload }
         var request = URLRequest(url: Self.endpoint, timeoutInterval: 10)
         request.httpMethod = "POST"
         request.httpBody = payload
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("https://music.youtube.com", forHTTPHeaderField: "Origin")
-        guard let (data, status) = try? await fetcher.send(request), status == 200 else {
-            Self.log.info("YouTube Music did not answer a search")
-            return nil
-        }
+        let (data, status) = try await fetcher.send(request)
+        try Task.checkCancellation()
+        guard status == 200 else { throw LookupError.transport }
         return data
     }
 
@@ -664,7 +613,14 @@ public final class YouTubeMusicMatcher: Sendable {
         guard let root = try? JSONSerialization.jsonObject(with: data) else { return nil }
         var items: [[String: Any]] = []
         collect("musicResponsiveListItemRenderer", in: root, into: &items)
-        return items.compactMap(entry)
+        let entries = items.compactMap(entry)
+        if !entries.isEmpty { return entries }
+        // Unknown layout, consent screens and API errors are retryable.
+        guard first("musicNoResultsRenderer", in: root) is [String: Any]
+            || (first("musicShelfRenderer", in: root) as? [String: Any])?["contents"] as? [Any] != nil
+                && ((first("musicShelfRenderer", in: root) as? [String: Any])?["contents"] as? [Any])?.isEmpty == true
+        else { return nil }
+        return []
     }
 
     private static func collect(_ key: String, in value: Any, into found: inout [[String: Any]]) {
@@ -704,7 +660,7 @@ public final class YouTubeMusicMatcher: Sendable {
     }
 
     static func entry(_ item: [String: Any]) -> YouTubeMusicEntry? {
-        guard let id = first("videoId", in: item) as? String, id.count == 11 else { return nil }
+        guard let id = first("videoId", in: item) as? String, BrowserSite.youtubeVideoID(id) == id else { return nil }
         let title = runs(ofColumn: 0, in: item).compactMap { $0["text"] as? String }.joined().trimmingCharacters(in: .whitespaces)
         guard !title.isEmpty else { return nil }
         let (artists, duration) = credits(runs(ofColumn: 1, in: item))

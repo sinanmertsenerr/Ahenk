@@ -283,4 +283,85 @@ struct AudioClipAlignerTests {
         // Allowed offsets leave less than 4 s of overlap.
         #expect(AudioClipAligner.align(songSamples: song, songStart: 0, clipSamples: song, clipStart: 0, sampleRate: Self.sampleRate, allowedOffsets: 9.5...12.0) == nil)
     }
+
+    @Test("TEXAS 106 s song vs 202 s video recovers +44.46 s offset over full bidirectional range")
+    func texasLongIntro() throws {
+        let song = makeMusic(seconds: 16, seed: 801)
+        let offset = 44.46
+        let clip = makeClip(from: song, offset: offset, clipDuration: 68)
+        let allowed = try #require(SongClip.possibleOffsets(songDuration: 106, videoDuration: 202))
+        #expect(allowed.contains(offset))
+        let match = try #require(AudioClipAligner.align(
+            songSamples: song, songStart: 0, clipSamples: clip, clipStart: 0,
+            sampleRate: Self.sampleRate, allowedOffsets: allowed
+        ))
+        #expect(match.isConfident)
+        #expect(abs(match.offset - offset) <= 0.025, "expected +44.46 s, got \(match.offset)")
+        let map = SongClipMap(audio: match, songDuration: 106, videoDuration: 202)
+        #expect(map.isVerified && !map.needsDelayedReveal)
+        #expect(abs(map.videoPosition(song: 10) - (10 + offset)) <= 0.025)
+    }
+
+    @Test("Intro-cut edit at -10.0 s aligns cleanly beyond the old -4 s floor")
+    func negativeTenSecondEdit() throws {
+        let song = makeMusic(seconds: 24, seed: 802)
+        let offset = -10.0
+        let clip = makeClip(from: song, offset: offset, clipDuration: 20)
+        let allowed = try #require(SongClip.possibleOffsets(songDuration: 186, videoDuration: 150))
+        #expect(allowed.contains(offset))
+        let match = try #require(AudioClipAligner.align(
+            songSamples: song, songStart: 0, clipSamples: clip, clipStart: 0,
+            sampleRate: Self.sampleRate, allowedOffsets: allowed
+        ))
+        #expect(match.isConfident)
+        #expect(abs(match.offset - offset) <= 0.025, "expected -10.0 s, got \(match.offset)")
+    }
+
+    @Test("Incremental 4 s overlap aligns fast without waiting for 12 s")
+    func shortFourSecondOverlap() throws {
+        let song = makeMusic(seconds: 4.5, seed: 803)
+        let clip = makeClip(from: song, offset: 6.2, clipDuration: 14)
+        let match = try #require(AudioClipAligner.align(
+            songSamples: song, songStart: 0, clipSamples: clip, clipStart: 0,
+            sampleRate: Self.sampleRate, allowedOffsets: -4...10
+        ))
+        #expect(match.isConfident)
+        #expect(abs(match.offset - 6.2) <= 0.025, "expected +6.2 s, got \(match.offset)")
+    }
+
+    @Test("Repetitive 0.8 s pattern triggers rival peak within 1.5 s and refuses false confidence")
+    func shortRepetitivePatternRejected() {
+        let bar = makeMusic(seconds: 0.8, seed: 804)
+        let song = Array((0..<8).flatMap { _ in bar })
+        let clip = Array((0..<12).flatMap { _ in bar })
+        if let match = AudioClipAligner.align(
+            songSamples: song, songStart: 0, clipSamples: clip, clipStart: 0,
+            sampleRate: Self.sampleRate, allowedOffsets: -2...4
+        ) {
+            #expect(match.rivalScore > 0.5, "0.8 s beat alias inside 1.5 s must be detected as a rival")
+            #expect(!match.isConfident, "repetitive pattern must not claim confidence")
+        }
+    }
+
+    @Test("Non-1x wall-clock playback rate aligns accurately")
+    func varispeedPlaybackRate() throws {
+        let song = makeMusic(seconds: 16, seed: 805)
+        let offset = 3.5
+        let clip = makeClip(from: song, offset: offset, clipDuration: 24)
+        let rate = 1.25
+        // Simulate wall-clock capture of song played at 1.25x speed.
+        let capturedCount = Int(Double(song.count) / rate)
+        let captured: [Float] = (0..<capturedCount).map { idx in
+            let x = Double(idx) * rate
+            let i = min(Int(x), song.count - 1)
+            let next = min(i + 1, song.count - 1)
+            return song[i] + Float(x - Double(i)) * (song[next] - song[i])
+        }
+        let match = try #require(AudioClipAligner.align(
+            songSamples: captured, songStart: 0, clipSamples: clip, clipStart: 0,
+            sampleRate: Self.sampleRate, allowedOffsets: -4...12, songPlaybackRate: rate
+        ))
+        #expect(match.isConfident)
+        #expect(abs(match.offset - offset) <= 0.035, "expected +3.5 s at 1.25x, got \(match.offset)")
+    }
 }

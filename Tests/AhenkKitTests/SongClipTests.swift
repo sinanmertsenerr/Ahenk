@@ -162,6 +162,8 @@ struct SongClipTests {
         #expect(maps.known(videoID: "ahenkMock01", track: elsewhere) == .map(SongClipMap(offset: 44.5)))
         #expect(maps.known(videoID: "ahenkMock02", track: song) == nil)
         maps.remember(.unknown, videoID: "ahenkMock02", track: song)
+        #expect(maps.known(videoID: "ahenkMock02", track: song) == nil)
+        maps.rememberIncompatible(videoID: "ahenkMock02", track: song)
         #expect(maps.known(videoID: "ahenkMock02", track: song) == .unknown)
         clock.now += 4 * 86_400
         #expect(maps.known(videoID: "ahenkMock02", track: song) == nil, "tried again")
@@ -181,10 +183,52 @@ struct SongClipTests {
         #expect(SongClip.guess(songDuration: 0, videoDuration: 231) == nil)
         #expect(SongClip.guess(songDuration: 186, videoDuration: nil) == nil)
         // The song lies inside its clip.
-        #expect(SongClip.possibleOffsets(songDuration: 186, videoDuration: 231) == -4...49)
-        #expect(SongClip.possibleOffsets(songDuration: 186, videoDuration: 186) == -4...4)
-        #expect(SongClip.possibleOffsets(songDuration: 186, videoDuration: 150) == -4...4)
+        #expect(SongClip.possibleOffsets(songDuration: 186, videoDuration: 231) == -182...227)
+        #expect(SongClip.possibleOffsets(songDuration: 186, videoDuration: 186) == -182...182)
+        #expect(SongClip.possibleOffsets(songDuration: 186, videoDuration: 150) == -182...146)
         #expect(SongClip.possibleOffsets(songDuration: 0, videoDuration: 150) == nil)
+        // Confidence distinguishes provisional close-length guesses from large-gap pending clips (e.g. TEXAS 106 s vs 202 s).
+        let closeGuess = SongClip.guess(songDuration: 186, videoDuration: 188)
+        #expect(closeGuess?.confidence == .provisional && closeGuess?.isVerified == false && closeGuess?.needsDelayedReveal == false)
+        let texasGuess = SongClip.guess(songDuration: 106, videoDuration: 202)
+        #expect(texasGuess?.confidence == .pending && texasGuess?.isVerified == false && texasGuess?.needsDelayedReveal == true)
+    }
+
+    @Test("Validated counterpart and reversed bridge segment maps check IDs, durations and bounds")
+    func counterpartAndReversedBridgeClip() throws {
+        let forward = BridgeClip(
+            videoID: "ahenkVid001", songID: "ahenkSng001", songSeconds: 106,
+            segments: [.init(video: 44.46, song: 0, duration: 106)]
+        )
+        let mapped = try #require(SongClipMap(forward, songID: "ahenkSng001", videoID: "ahenkVid001", songDuration: 106, videoDuration: 202))
+        #expect(mapped.isVerified && abs(mapped.videoPosition(song: 10) - 54.46) < 0.001)
+        // Wrong counterpart is rejected.
+        #expect(SongClipMap(forward, songID: "otherSng001", videoID: "ahenkVid001", songDuration: 106, videoDuration: 202) == nil)
+        // Self-pair is rejected.
+        let selfPair = BridgeClip(videoID: "ahenkVid001", songID: "ahenkVid001", songSeconds: 106, segments: [.init(video: 0, song: 0, duration: 106)])
+        #expect(SongClipMap(selfPair, songID: "ahenkVid001", videoID: "ahenkVid001", songDuration: 106, videoDuration: 106) == nil)
+        // Reversed clip (bridge queried the playing song ID and paired it with the wallpaper video):
+        let reversed = BridgeClip(
+            videoID: "ahenkSng001", songID: "ahenkVid001", songSeconds: 202,
+            segments: [.init(video: 0, song: 44.46, duration: 106)]
+        )
+        let reversedMap = try #require(SongClipMap(reversed, songID: "ahenkSng001", videoID: "ahenkVid001", songDuration: 106, videoDuration: 202))
+        #expect(abs(reversedMap.videoPosition(song: 10) - 54.46) < 0.001)
+        // Out-of-bounds segment exceeding video duration is rejected.
+        let overflow = BridgeClip(
+            videoID: "ahenkVid001", songID: "ahenkSng001", songSeconds: 106,
+            segments: [.init(video: 150, song: 0, duration: 106)]
+        )
+        #expect(SongClipMap(overflow, songID: "ahenkSng001", videoID: "ahenkVid001", songDuration: 106, videoDuration: 202) == nil)
+        // Edition separation in clip map cache & no caching of unverified maps.
+        let maps = SongClipMaps(cache: CatalogCache(directory: nil))
+        let studio = Track(id: "sp:1", source: .spotify, title: "Glass Harbor (Studio Version)", artist: "Nova Atlas", duration: 200)
+        let live = Track(id: "sp:2", source: .spotify, title: "Glass Harbor (Live)", artist: "Nova Atlas", duration: 200)
+        maps.remember(.map(SongClipMap(offset: 0, confidence: .provisional)), videoID: "ahenkVid001", track: studio)
+        #expect(maps.known(videoID: "ahenkVid001", track: studio) == nil, "provisional map is never persisted")
+        maps.remember(.map(SongClipMap(offset: 12)), videoID: "ahenkVid001", track: studio)
+        #expect(maps.known(videoID: "ahenkVid001", track: studio) == .map(SongClipMap(offset: 12)))
+        #expect(maps.known(videoID: "ahenkVid001", track: live) == nil, "live edition does not inherit studio clip map")
     }
 
     @Test("A refrain heard at another of its turns does not speak for an offset the lengths rule out")

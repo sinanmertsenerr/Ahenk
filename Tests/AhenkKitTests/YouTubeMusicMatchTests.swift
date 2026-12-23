@@ -67,7 +67,7 @@ struct YouTubeMusicMatchTests {
         #expect(YouTubeMusicMatcher.seconds("1:02:03") == 3723 && YouTubeMusicMatcher.seconds("views") == nil)
     }
 
-    @Test("An official video far from the song's length gives way to the song's video on the label's channel")
+    @Test("A closer upload cannot replace an OMV or acquire its provenance")
     func closerUpload() {
         let entries = [
             YouTubeMusicEntry(id: "lab00000001", title: "Kaya X Deniz X Mira - Last Light", artists: ["North Records"], duration: 262, kind: .userUpload),
@@ -75,7 +75,7 @@ struct YouTubeMusicMatchTests {
             YouTubeMusicEntry(id: "lyr00000001", title: "Kaya X Deniz X Mira - Last Light LYRICS", artists: ["someone"], duration: 262, kind: .userUpload),
         ]
         let found = YouTubeMusicMatcher.officialVideo(among: entries, title: "Last Light", artist: "Mira, Kaya, Deniz", duration: 245)
-        #expect(found?.id == "lab00000001")
+        #expect(found?.id == "omv00000001")
         #expect(found?.kind == .officialVideo)
         // Close enough in length: YouTube's word stands.
         #expect(YouTubeMusicMatcher.officialVideo(among: entries, title: "Last Light", artist: "Mira, Kaya, Deniz", duration: 280)?.id == "omv00000001")
@@ -91,7 +91,7 @@ struct YouTubeMusicMatchTests {
         #expect(YouTubeMusicMatcher.officialVideo(among: weak, title: "Last Light", artist: "Mira, Kaya, Deniz", duration: 245)?.id == "omv00000001")
     }
 
-    @Test("An official video that is a lyric video by its real title gives way to the video's re-upload above it")
+    @Test("Re-uploads above a disqualified OMV remain user uploads")
     func uploadAbove() {
         let official = YouTubeMusicEntry(id: "omv00000003", title: "Amber (feat. Deniz & Kaya)", artists: ["Mira", "Ada"], duration: 285, kind: .officialVideo)
         let entries = [
@@ -105,11 +105,8 @@ struct YouTubeMusicMatchTests {
         #expect(YouTubeMusicMatcher.isNotTheVideo("tiktok | Mira - Amber (Lyrics) (432Hz)", songTitle: "Amber"))
         #expect(!YouTubeMusicMatcher.isNotTheVideo("Mira - Amber (Official Lyric Video)", songTitle: "Amber (Official Lyric Video)"))
         #expect(!YouTubeMusicMatcher.isNotTheVideo("Mira - Amber (Official Video)", songTitle: "Amber"))
-        let found = YouTubeMusicMatcher.uploadAbove(official, among: entries, title: "Amber", artist: "Mira, Ada, Deniz, Kaya", duration: 229)
-        #expect(found?.id == "reu00000001")
-        #expect(found?.kind == .officialVideo)
-        // Nothing above it: nothing to hand back.
-        #expect(YouTubeMusicMatcher.uploadAbove(official, among: Array(entries.dropFirst(2)), title: "Amber", artist: "Mira, Ada, Deniz, Kaya", duration: 229) == nil)
+        let candidates = YouTubeMusicMatcher.videoCandidates(among: entries, title: "Amber", artist: "Mira, Ada, Deniz, Kaya", duration: 229)
+        #expect(candidates == [official])
     }
 
     private func searchResponse(_ items: [(id: String, title: String, artists: [String], duration: String, type: String)]) -> String {
@@ -213,7 +210,7 @@ struct YouTubeMusicMatchTests {
         #expect(!YouTubeMusicMatcher.titleMatches(core: "b2la", in: "nova barista official music video").matched)
     }
 
-    @Test("Top result and Videos #1 consensus matches an official clip with an alternate title of the same length")
+    @Test("Consensus on another song by the same artist is not a match")
     func topResultConsensusForAlternateTitle() async throws {
         // Song titled "Signal" (154 s) whose official video has a completely
         // different title "Harbor Lights" (153 s), confirmed as both YTM's
@@ -236,12 +233,143 @@ struct YouTubeMusicMatchTests {
             "v%3Dalt00000001": (#"{"title":"Nova - Harbor Lights (Official Video)","author_name":"Nova"}"#, 200),
         ])
         let matcher = YouTubeMusicMatcher(fetcher: fetcher, region: { "TR" })
-        let matched = try #require(await matcher.match(title: "Signal", artist: "Nova", duration: 154))
-        #expect(matched.id == "alt00000001")
-        #expect(matched.kind == .officialVideo)
+        #expect(await matcher.match(title: "Signal", artist: "Nova", duration: 154) == nil)
 
         // When the duration differs by > 10 s (another song), consensus rejects it.
         let far = await matcher.match(title: "Signal", artist: "Nova", duration: 185)
         #expect(far == nil)
+    }
+}
+
+extension YouTubeMusicMatchTests {
+    private func omvs(_ title: String, ids: [String]) -> String {
+        searchResponse(ids.map { ($0, title, ["Nova"], "2:00", "MUSIC_VIDEO_TYPE_OMV") })
+    }
+
+    @Test("Last Breath and Ice Cold audio-only OMVs cannot be played", arguments: ["Last Breath", "Ice Cold"])
+    func audioOnly(title: String) async {
+        let ids = ["mKeqZ_AcL_A", "ice00000002", "ice00000003"]
+        let fetcher = TableFetcher([
+            "youtubei/v1/search": (omvs(title, ids: ids), 200),
+            ids[0]: (#"{"title":"Nova - \#(title) (Official Audio)","author_name":"Nova"}"#, 200),
+            ids[1]: (#"{"title":"Nova - \#(title) / Audio","author_name":"Nova"}"#, 200),
+            ids[2]: (#"{"title":"Nova - \#(title)","author_name":"Nova - Topic"}"#, 200),
+        ])
+        let matcher = YouTubeMusicMatcher(fetcher: fetcher, region: { "TR" })
+        #expect(await matcher.rankedMatch(title: title, artist: "Nova", duration: 120) == .notFound)
+        let count = fetcher.requests.count
+        #expect(count == 5)
+        #expect(await matcher.match(title: title, artist: "Nova", duration: 120) == nil)
+        #expect(fetcher.requests.count == count)
+    }
+
+    @Test("A failed verification cannot authorize a clip or cache a miss")
+    func verificationFailure() async {
+        let id = "mKeqZ_AcL_A"
+        let fetcher = TableFetcher(["youtubei/v1/search": (omvs("Last Breath", ids: [id]), 200)])
+        let matcher = YouTubeMusicMatcher(fetcher: fetcher, region: { "US" })
+        func result() async -> YouTubeMusicMatcher.Outcome {
+            await matcher.rankedMatch(title: "Last Breath", artist: "Nova", duration: 120)
+        }
+        #expect(await result() == .transportFailure)
+        fetcher.set(id, "", status: 503)
+        #expect(await result() == .transportFailure)
+        fetcher.set(id, #"{"author_name":"Nova"}"#)
+        #expect(await result() == .unrecognizedPayload)
+        fetcher.set(id, #"{"title":"Last Breath","author_name":"Nova","type":"photo"}"#)
+        #expect(await result() == .unrecognizedPayload)
+        fetcher.set(id, #"{"title":"Last Breath (Official Video)","author_name":"Nova"}"#)
+        #expect(await matcher.match(title: "Last Breath", artist: "Nova", duration: 120)?.id == id)
+    }
+
+    @Test("Verified alternates survive a blocked first embed and partial results are retried")
+    func alternates() async {
+        let ids = (1...7).map { "vid0000000\($0)" }
+        let fetcher = TableFetcher(["youtubei/v1/search": (omvs("Ice Cold", ids: ids + [ids[5]]), 200)])
+        let valid = #"{"title":"Ice Cold (Official Video)","author_name":"Nova"}"#
+        for id in ids.prefix(4) { fetcher.set(id, #"{"title":"Ice Cold / Audio","author_name":"Nova"}"#) }
+        fetcher.set(ids[4], valid)
+        fetcher.set(ids[5], valid)
+        let matcher = YouTubeMusicMatcher(fetcher: fetcher, region: { "US" })
+        func ranked() async -> [String] {
+            let result = await matcher.rankedMatch(title: "Ice Cold", artist: "Nova", duration: 120)
+            guard case .videos(let videos) = result else { Issue.record("Expected verified OMVs"); return [] }
+            #expect(videos.allSatisfy { $0.kind == .officialVideo })
+            return videos.map(\.id)
+        }
+        let first = await ranked()
+        #expect(first == Array(ids[4...5]))
+        let blocked = Set([ids[4]])
+        #expect(first.first { !blocked.contains($0) } == ids[5])
+        #expect(fetcher.requests.count == 8)
+        fetcher.set(ids[6], valid)
+        #expect(await ranked() == Array(ids[4...]))
+        #expect(await ranked() == Array(ids[4...]))
+        #expect(fetcher.requests.count == 16)
+    }
+
+    @Test("Malformed 200s and transport failures retry. Region, edition and recording separate cached answers")
+    func cacheIdentity() async {
+        let id = "vid00000001"
+        let search = "youtubei/v1/search"
+        let fetcher = TableFetcher()
+        let cache = CatalogCache(directory: nil)
+        func result(_ title: String = "Ice Cold", region: String = "US", recording: String = "1") async -> YouTubeMusicMatcher.Outcome {
+            let matcher = YouTubeMusicMatcher(fetcher: fetcher, region: { region }, cache: cache)
+            return await matcher.rankedMatch(title: title, artist: "Nova", duration: 120, recordingID: recording)
+        }
+        #expect(await result() == .transportFailure)
+        for json in ["{}", "[]", #"{"contents":[]}"#, #"{"error":{"message":"no consent"}}"#] {
+            fetcher.set(search, json)
+            #expect(await result() == .unrecognizedPayload)
+        }
+        fetcher.set(search, omvs("Ice Cold", ids: [id]))
+        fetcher.set(id, #"{"title":"Ice Cold (Official Video)","author_name":"Nova"}"#)
+        let hit = await result()
+        guard case .videos = hit else { Issue.record("expected success"); return }
+        fetcher.set(search, "{}")
+        #expect(await result("Ice Cold [HD]") == hit)
+        #expect(await result("Ice Cold (Live)") == .unrecognizedPayload)
+        #expect(await result(region: "TR") == .unrecognizedPayload)
+        #expect(await result(recording: "2") == .unrecognizedPayload)
+    }
+
+    private struct CancellingFetcher: HTTPFetching {
+        let search: String
+        func get(_ url: URL) async throws -> (data: Data, status: Int) {
+            if url.path.contains("oembed") {
+                withUnsafeCurrentTask { $0?.cancel() }
+                return (Data(#"{"title":"Ice Cold (Official Video)","author_name":"Nova"}"#.utf8), 200)
+            }
+            return (Data(search.utf8), 200)
+        }
+    }
+
+    @Test("Cancellation during verification cannot write a positive or negative result")
+    func cancelledVerification() async {
+        let cache = CatalogCache(directory: nil)
+        let fetcher = CancellingFetcher(search: omvs("Ice Cold", ids: ["vid00000001"]))
+        let matcher = YouTubeMusicMatcher(fetcher: fetcher, region: { "US" }, cache: cache)
+        let pending = Task { await matcher.rankedMatch(title: "Ice Cold", artist: "Nova", duration: 120) }
+        #expect(await pending.value == .cancelled)
+        let retry = YouTubeMusicMatcher(fetcher: TableFetcher(), region: { "US" }, cache: cache)
+        #expect(await retry.rankedMatch(title: "Ice Cold", artist: "Nova", duration: 120) == .transportFailure)
+    }
+
+    @Test("A closer user upload keeps its provenance, even in clip mode")
+    func uploadProvenance() async {
+        let search = searchResponse([
+            ("fan00000001", "Nova - Ice Cold", ["Some Fan"], "2:00", "MUSIC_VIDEO_TYPE_UGC"),
+            ("omv00000001", "Ice Cold", ["Nova"], "3:00", "MUSIC_VIDEO_TYPE_OMV"),
+        ])
+        let fetcher = TableFetcher([
+            "youtubei/v1/search": (search, 200),
+            "omv00000001": (#"{"title":"Ice Cold (Official Video)","author_name":"Nova"}"#, 200),
+        ])
+        let matcher = YouTubeMusicMatcher(fetcher: fetcher, region: { "TR" })
+        #expect(await matcher.match(title: "Ice Cold", artist: "Nova", duration: 120)?.id == "omv00000001")
+        fetcher.set("fan00000001", #"{"title":"Nova - Ice Cold","author_name":"Some Fan"}"#)
+        let clip = await matcher.match(title: "Ice Cold", artist: "Nova", duration: 120, forPlayingClip: true)
+        #expect(clip?.id == "fan00000001" && clip?.kind == .userUpload)
     }
 }

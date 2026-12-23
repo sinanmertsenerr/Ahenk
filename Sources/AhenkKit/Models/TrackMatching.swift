@@ -28,7 +28,9 @@ public enum TrackMatching {
     }
 
     /// The title without decorations that differ between services:
-    /// "(feat. …)", "[Remastered 2011]", "- Radio Edit", "- 2015 Remaster".
+    /// "(feat. …)", "[Remastered 2011]", "- Radio Edit", "- 2015 Remaster",
+    /// "- Live Version". Use `editionTitle(_:)` when different editions must
+    /// stay distinct (picks, match caches, clip alignment maps).
     public static func coreTitle(_ title: String) -> String {
         var text = title
         // Bracketed parts: "(feat. X)", "[Live]", "(Remastered)".
@@ -42,6 +44,48 @@ public enum TrackMatching {
         text = text.replacingOccurrences(of: featured, with: "", options: [.regularExpression, .caseInsensitive])
         let core = normalized(text)
         return core.isEmpty ? normalized(title) : core
+    }
+
+    /// Normalized title that strips disposable service decorations while
+    /// preserving meaningful edition identifiers (live, acoustic, remix,
+    /// instrumental, studio, demo, etc.).
+    public static func editionTitle(_ title: String) -> String {
+        normalized(plainTitle(title))
+    }
+
+    public static func artistCredit(_ artist: String) -> String {
+        artist.replacingOccurrences(of: #"\s+[-–—]\s*Topic\s*$"#, with: "", options: [.regularExpression, .caseInsensitive])
+    }
+
+    private static let decorations = try! NSRegularExpression(pattern: #"\s*[\(\[]([^\)\]]*)[\)\]]"#)
+    public static func plainTitle(_ title: String) -> String {
+        let text = NSMutableString(string: title)
+        let matches = decorations.matches(in: title, range: NSRange(location: 0, length: text.length))
+        for match in matches.reversed() {
+            let part = text.substring(with: match.range(at: 1))
+            let folded = normalized(part)
+            let isFeature = folded.hasPrefix("feat ") || folded.hasPrefix("ft ") || folded.hasPrefix("featuring ")
+            let keep = isEdition(part) && !isFeature
+            text.replaceCharacters(in: match.range, with: keep ? " " + part : "")
+        }
+        var result = (text as String).replacingOccurrences(
+            of: #"\s+(feat\.?|ft\.?|featuring)\s+.*?(?=\s+[-–—]\s+|$)"#, with: "", options: [.regularExpression, .caseInsensitive]
+        )
+        if let range = result.range(
+            of: #"\s+[-–—]\s+[^–—-]*\b(remaster(ed)?|edit|version|mix|mono|stereo|bonus|official audio|hd|topic)\b[^–—-]*$"#,
+            options: [.regularExpression, .caseInsensitive]
+        ), !isEdition(String(result[range])) {
+            result.removeSubrange(range)
+        }
+        result = result.trimmingCharacters(in: .whitespacesAndNewlines)
+        return result.isEmpty ? title : result
+    }
+
+    private static func isEdition(_ text: String) -> Bool {
+        normalized(text).range(
+            of: #"\b(live|canli|concert|konser|acoustic|akustik|unplugged|remix|instrumental|slowed|sped up|speed up|studio|demo|nightcore|karaoke|reverb|cover|mashup)\b"#,
+            options: .regularExpression
+        ) != nil
     }
 
     /// A stable identifier built from the metadata, for sources that do not

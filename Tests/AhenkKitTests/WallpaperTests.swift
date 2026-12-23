@@ -330,11 +330,11 @@ struct VideoSyncTests {
         #expect(correction(-0.07, at: 0.5) == nil)
         #expect(correction(-0.07, at: 0.51) == nil)
         #expect(correction(-0.07, at: 0.75) == nil)
-        #expect(correction(-0.07, at: 1) == 20.42)
+        #expect(correction(-0.07, at: 1) == nil)
         #expect(correction(-0.35, at: 1.25) == nil)
         #expect(correction(0.12, at: 1.5) == nil)
         #expect(correction(0.12, at: 1.75) == nil)
-        #expect(correction(0.12, at: 2.0) == 20.42)
+        #expect(correction(0.12, at: 2.0) == nil)
         #expect(correction(0.12, at: 2.5) == nil)
         #expect(correction(0.01, at: 2.75) == nil)
         #expect(correction(-8.2, at: 3) == 20.42)
@@ -365,8 +365,11 @@ struct VideoSyncTests {
         #expect(seek(10.42, 10.25, 0.25) == nil)
         // The first seek landed 120 ms ahead. Allow 300 ms next time.
         #expect(seek(10.87, 10.75, 0.75) == nil)
-        let next = try #require(seek(11.12, 11, 1))
-        #expect(abs(next - 11.30) < 0.001)
+        #expect(seek(11.12, 11, 1) == nil)
+        var learned = clock
+        let next = learned.action(time: 11.12, target: 30, duration: 199, rate: 1, now: now.addingTimeInterval(1), discontinuity: true)
+        guard case .seek(let position) = next else { Issue.record("expected a seek"); return }
+        #expect(abs(position - 30.30) < 0.001)
         #expect(seek(11.75, 11.75, 1.75) == nil)
         #expect(seek(12, 198.8, 2) == 198.9)
     }
@@ -616,6 +619,18 @@ struct WallpaperRequestTests {
         #expect(WallpaperRequest.follows(snapshot(.spotify, id: "x", kind: nil)))
         #expect(!WallpaperRequest.follows(snapshot(.youtube, id: "x", kind: nil, content: .video)))
         #expect(!WallpaperRequest.follows(snapshot(.spotify, id: "x", kind: nil, content: .podcast)))
+        // Inferred video mode without a usable watch ID must NOT disable audio alignment.
+        let inferredYouTube = WallpaperRequest(snapshot: snapshot(.youtube, id: "mr:12345", kind: nil))
+        #expect(!inferredYouTube.isPlayingClip)
+        #expect(inferredYouTube.needsAudioAlignment(videoID: "ahenkMockV1"))
+        let inferredYTM = WallpaperRequest(snapshot: snapshot(.youtubeMusic, id: "mr:12345", kind: .officialVideo))
+        #expect(!inferredYTM.isPlayingClip)
+        #expect(inferredYTM.needsAudioAlignment(videoID: "ahenkMockV1"))
+        // Real video mode skips alignment only for the same watch ID; a replacement clip still aligns.
+        let playingVideo = WallpaperRequest(snapshot: snapshot(.youtubeMusic, id: "https://music.youtube.com/watch?v=ahenkMockV2", kind: .officialVideo))
+        #expect(playingVideo.isPlayingClip)
+        #expect(!playingVideo.needsAudioAlignment(videoID: "ahenkMockV2"))
+        #expect(playingVideo.needsAudioAlignment(videoID: "ahenkMockV3"))
     }
 }
 

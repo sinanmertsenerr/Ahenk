@@ -28,62 +28,118 @@ public enum VideoSync {
 
     public static let clockInterval: TimeInterval = 0.25
     public static let frameTolerance: TimeInterval = 0.04
-    // A single 24/25 fps frame plus clock jitter is cheaper to leave
-    // alone than to stall the renderer for another seek.
-    private static let seekTolerance: TimeInterval = 0.06
+    public enum ClockSource: Equatable, Hashable, Sendable {
+        case bridge
+        case mediaRemote
+    }
 
-    /// Changing WebKit playback rate itself stalls playback. Use the
-    /// song's rate, and seek only on sustained drift or a discontinuity.
+    public enum Action: Equatable, Sendable {
+        /// Leave the last command in effect.
+        case none
+        /// Absolute decoder rate, including the return to the song rate.
+        case setRate(Double)
+        /// Restore the song rate and seek to this compensated position.
+        case seek(TimeInterval)
+    }
+
+    /// One tracker per decoder. Pass the song's nominal rate on every
+    /// sample, never the temporary rate applied to the muted video.
     public struct Tracking: Sendable {
         private var drift: (positive: Bool, since: Date)?
         private var lastCorrection: Date?
         private var attempts = 0
-        // With muted audio running, WebKit typically resumes about 420 ms
-        // after an in-buffer seek. Learn this player's actual delay once
-        // frames are moving again. This is independent of the song offset.
+        private var settledSince: Date?
         private var lead = 0.42
         private var landing: (target: Double, rate: Double)?
+        private var appliedRate: Double?
+        private var lastObservation: Date?
 
         public init() {}
 
+        /// Compatibility for seek-only decoders.
         public mutating func correction(
             time: TimeInterval, target: TimeInterval, duration: TimeInterval?, rate: Double, now: Date
         ) -> TimeInterval? {
-            guard time.isFinite, target.isFinite, rate.isFinite, rate > 0,
-                  duration.map({ target < $0 - 0.1 }) ?? true else { return nil }
+            if case .seek(let position) = action(time: time, target: target, duration: duration, rate: rate, now: now) {
+                return position
+            }
+            return nil
+        }
+
+        /// Pass nil for an unknown position. Signal a user seek or a new
+        /// segment once with discontinuity, even during retry backoff.
+        public mutating func action(
+            time: TimeInterval?, target: TimeInterval?, duration: TimeInterval?, rate: Double, now: Date,
+            source: ClockSource = .bridge, buffering: Bool = false, discontinuity: Bool = false
+        ) -> Action {
+            guard !buffering, let time, time.isFinite, time >= 0,
+                  let target, target.isFinite, target >= 0, rate.isFinite, rate > 0,
+                  duration.map({ target < $0 - 0.1 }) ?? true else {
+                drift = nil
+                landing = nil
+                settledSince = nil
+                return .none
+            }
             let error = time - target
+            let distance = abs(error)
+            let coarse = source == .mediaRemote
+            let deadband = coarse ? 0.30 : 0.075
+            if let lastObservation, now.timeIntervalSince(lastObservation) > 1.5 {
+                drift = nil
+                settledSince = nil
+            }
+            lastObservation = now
+            if discontinuity {
+                attempts = 0
+                landing = nil
+                lastCorrection = nil
+            }
             if let landing, let lastCorrection {
                 let age = now.timeIntervalSince(lastCorrection)
-                guard age >= 0.55 else { return nil }
+                guard age >= 0.55 else { return .none }
                 self.landing = nil
-                if age < 1.2, rate == landing.rate,
-                   abs(target - landing.target - age * rate) < 0.08,
-                   abs(error) > seekTolerance {
+                if !coarse, age < 1.5, rate == landing.rate, distance < 0.75,
+                   abs(target - landing.target - age * rate) < 0.08 {
                     lead = min(0.75, max(0, lead - error / rate))
                 }
             }
-            if abs(error) <= seekTolerance {
+            if distance <= deadband {
                 drift = nil
-                attempts = 0
-                return nil
+                if settledSince == nil { settledSince = now }
+                if let settledSince, now.timeIntervalSince(settledSince) >= 1 { attempts = 0 }
+                return restoreRate(rate)
             }
-            // Timer ticks and immediate refreshes can coincide. Demand
-            // persistence in wall time, not a count of callbacks. Large
-            // seeks and scene changes still move the picture immediately.
-            if drift?.positive != (error > 0) { drift = (error > 0, now) }
-            if abs(error) < 0.25, let drift {
-                let patience = abs(error) < 0.1 ? 0.45 : 0.18
-                guard now.timeIntervalSince(drift.since) >= patience else { return nil }
+            settledSince = nil
+            if discontinuity || distance >= (coarse ? 1.8 : 1.5) {
+                drift = nil
+                guard attempts < 3 else { return restoreRate(rate) }
+                if let lastCorrection, now.timeIntervalSince(lastCorrection) < (attempts == 1 ? 2 : 6) {
+                    return restoreRate(rate)
+                }
+                lastCorrection = now
+                attempts += 1
+                landing = (target, rate)
+                appliedRate = nil
+                let position = target + lead * rate
+                return .seek(duration.map { min(position, $0 - 0.1) } ?? position)
             }
-            // Bound retries on a struggling decoder. A new seek or map
-            // resets the tracker, bypassing the cooldown.
-            if let lastCorrection, now.timeIntervalSince(lastCorrection) < (attempts >= 2 ? 3 : 0.55) { return nil }
-            drift = nil
-            lastCorrection = now
-            attempts += 1
-            landing = (target, rate)
-            let position = max(0, target + lead * rate)
-            return duration.map { min(position, max(0, $0 - 0.1)) } ?? position
+            // Count elapsed time, not callbacks. Coarse clocks must agree
+            // across more than one MediaRemote reporting interval.
+            if drift?.positive != (error > 0) {
+                drift = (error > 0, now)
+                return restoreRate(rate)
+            }
+            guard let drift, now.timeIntervalSince(drift.since) >= (coarse ? 1 : 0.5) else { return .none }
+            let desired = rate * (1 - min(0.05, max(-0.05, error / 6)))
+            if let appliedRate, abs(desired - appliedRate) < 0.005 { return .none }
+            appliedRate = desired
+            return .setRate(desired)
+        }
+
+        private mutating func restoreRate(_ rate: Double) -> Action {
+            guard appliedRate != nil else { return .none }
+            appliedRate = nil
+            return .setRate(rate)
         }
     }
 

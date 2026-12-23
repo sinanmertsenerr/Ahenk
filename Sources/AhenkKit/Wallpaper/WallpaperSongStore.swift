@@ -46,9 +46,9 @@ public final class WallpaperSongStore: Sendable {
         state = OSAllocatedUnfairLock(initialState: loaded)
     }
 
-    /// The key of a song: its artist and core title, normalized.
+    /// The key of a song: its artist and edition-preserving title, normalized.
     public static func songKey(title: String, artist: String) -> String {
-        TrackMatching.normalized(artist) + "|" + TrackMatching.coreTitle(title)
+        TrackMatching.normalized(TrackMatching.artistCredit(artist)) + "|" + TrackMatching.editionTitle(title)
     }
 
     public func pick(forSong key: String) -> String? {
