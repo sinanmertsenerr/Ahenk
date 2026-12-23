@@ -98,22 +98,26 @@
     const duration = Number(player.getDuration && player.getDuration());
     const data = (player.getVideoData && player.getVideoData()) || {};
     const details = ytResponse()?.videoDetails || {};
-    const videoId = C.youtubeVideoId(data.video_id) || C.youtubeVideoId(details.videoId);
+    const dataVideoId = C.youtubeVideoId(data.video_id);
     const responseId = C.youtubeVideoId(details.videoId);
+    const videoId = dataVideoId || responseId;
     const length = Number(details.lengthSeconds);
     const idMismatch = !ytIsAd() && !!(videoId && responseId && responseId !== videoId);
-    const durationMismatch = !ytIsAd() && length > 0 && duration > 0 && !details.isLiveContent && Math.abs(length - duration) > 2;
+    const durationMismatch = !ytIsAd() && !idMismatch && length > 0 && duration > 0 && !details.isLiveContent && Math.abs(length - duration) > 2;
+    const liveDataReady = !!(dataVideoId && data.title && Number.isFinite(duration) && duration > 0);
     return {
       position: Number(player.getCurrentTime && player.getCurrentTime()),
       duration: Number.isFinite(duration) && duration > 0 ? duration : undefined,
       playing: state === 1,
       buffering: state === 3,
       videoId,
-      title: data.title || details.title,
-      author: data.author || details.author,
+      title: data.title || (!idMismatch ? details.title : ''),
+      author: data.author || (!idMismatch ? details.author : ''),
       // During a transition the response (including musicVideoType)
       // and the timeline can belong to different recordings.
       idMismatch,
+      durationMismatch,
+      liveDataReady,
       transitioning: idMismatch || durationMismatch,
       known: state !== -1 && state !== 5,
     };
@@ -227,6 +231,9 @@
     kind() {
       if (ytIsAd()) return 'advertisement';
       const details = (ytResponse() || {}).videoDetails || {};
+      const current = ytVideoID();
+      const responseId = C.youtubeVideoId(details.videoId);
+      if (current && responseId && responseId !== current) return 'music';
       if (/PODCAST/i.test(String(details.musicVideoType || ''))) return 'podcast';
       return 'music';
     },
@@ -388,18 +395,21 @@
     show: ytShow('youtube', 'ytd-app'),
     kind() {
       const response = ytResponse() || {};
-      const micro = (response.microformat || {}).playerMicroformatRenderer || {};
       const details = response.videoDetails || {};
+      const current = ytVideoID();
+      const responseId = C.youtubeVideoId(details.videoId);
+      const stale = !!(current && responseId && responseId !== current);
+      const micro = stale ? {} : ((response.microformat || {}).playerMicroformatRenderer || {});
       const player = ytPlayer();
       const data = player && player.getVideoData ? player.getVideoData() : {};
       const genre = attribute($('meta[itemprop="genre"]'), 'content');
       return C.youtubeKind({
         isAd: ytIsAd(),
-        isLive: !!details.isLiveContent,
+        isLive: stale ? false : !!details.isLiveContent,
         category: micro.category || genre,
-        musicVideoType: details.musicVideoType,
-        author: data.author || details.author,
-        title: data.title || details.title,
+        musicVideoType: stale ? undefined : details.musicVideoType,
+        author: data.author || (stale ? '' : details.author),
+        title: data.title || (stale ? '' : details.title),
       });
     },
     musicVideoType() {

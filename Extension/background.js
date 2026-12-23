@@ -496,7 +496,7 @@ async function bringForward(tabId) {
  *  moved on from where it started; without a look into the page, what the
  *  page reports. */
 async function soundRuns(tabId) {
-  const look = await inPage(tabId, () => Array.from(document.querySelectorAll('video, audio')).some((media) => !media.paused && media.readyState >= 3 && media.currentTime > 0.25));
+  const look = await inPage(tabId, () => Array.from(document.querySelectorAll('video, audio')).some((media) => !media.paused && media.readyState >= 2 && media.currentTime > 0.25));
   if (look) return look.value === true;
   const tab = tabs.get(tabId);
   return !!(tab && tab.state && tab.state.state === 'playing' && Date.now() - (tab.soundAskedAt || 0) > 3000);

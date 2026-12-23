@@ -52,13 +52,13 @@ public enum VideoSync {
         return .mediaRemote
     }
 
-    /// Clamps a decoder micro-slew rate safely within ±5% of the song's nominal
+    /// Clamps a decoder micro-slew rate safely within ±12% of the song's nominal
     /// rate and within valid HTMLMediaElement bounds (`0.25...4.0`).
     public static func clampedPlaybackRate(_ desired: Double, nominal: Double) -> Double {
         let base = nominal.isFinite && nominal > 0 ? min(4.0, max(0.25, nominal)) : 1.0
         guard desired.isFinite, desired > 0 else { return base }
-        let low = max(0.25, base * 0.95)
-        let high = min(4.0, base * 1.05)
+        let low = max(0.25, base * 0.88)
+        let high = min(4.0, base * 1.12)
         return min(high, max(low, desired))
     }
 
@@ -118,8 +118,9 @@ public enum VideoSync {
             )
             switch action {
             case .none:
-                if appliedRate == nil, let sampledRate, abs(sampledRate - base) > 0.005 {
-                    return .setRate(base)
+                let wantedRate = appliedRate ?? base
+                if let sampledRate, abs(sampledRate - wantedRate) > 0.005 {
+                    return .setRate(wantedRate)
                 }
                 return .none
             case .setRate(let desired):
@@ -137,14 +138,23 @@ public enum VideoSync {
     /// One tracker per decoder. Pass the song's nominal rate on every
     /// sample, never the temporary rate applied to the muted video.
     public struct Tracking: Sendable {
+        private struct Landing: Sendable {
+            let target: Double
+            let rate: Double
+            let fromDistance: Double
+            let fromDiscontinuity: Bool
+        }
+
         private var drift: (positive: Bool, since: Date)?
         private var lastCorrection: Date?
         private var attempts = 0
         private var settledSince: Date?
-        private var lead = 0.42
-        private var landing: (target: Double, rate: Double)?
+        private var lead = 0.18
+        private var landing: Landing?
         private var appliedRate: Double?
         private var lastObservation: Date?
+        private var rapidSettleUntil: Date?
+        private var rapidSnapped = false
 
         public init() {}
 
@@ -168,15 +178,22 @@ public enum VideoSync {
                   let target, target.isFinite, target >= 0, rate.isFinite, rate > 0,
                   duration.map({ target < $0 - 0.1 }) ?? true else {
                 drift = nil
-                landing = nil
                 settledSince = nil
+                if target == nil || !(target?.isFinite ?? false) {
+                    landing = nil
+                }
                 return .none
             }
             let error = time - target
             let distance = abs(error)
             let coarse = source == .mediaRemote
-            let deadband = coarse ? 0.30 : 0.075
-            if let lastObservation, now.timeIntervalSince(lastObservation) > 1.5 {
+            let deadband = coarse ? 0.14 : 0.06
+            let hardSeekThreshold = coarse ? 0.45 : 0.35
+            let rapidSettleThreshold = coarse ? 0.22 : 0.14
+            if lastObservation == nil {
+                rapidSettleUntil = now.addingTimeInterval(2.5)
+                rapidSnapped = false
+            } else if let lastObservation, now.timeIntervalSince(lastObservation) > 1.5 {
                 drift = nil
                 settledSince = nil
             }
@@ -185,32 +202,52 @@ public enum VideoSync {
                 attempts = 0
                 landing = nil
                 lastCorrection = nil
+                rapidSettleUntil = now.addingTimeInterval(2.5)
+                rapidSnapped = false
             }
+            var postSeekRapidSnap = false
             if let landing, let lastCorrection {
                 let age = now.timeIntervalSince(lastCorrection)
-                guard age >= 0.55 else { return .none }
+                guard age >= 0.45 else { return .none }
                 self.landing = nil
-                if !coarse, age < 1.5, rate == landing.rate, distance < 0.75,
-                   abs(target - landing.target - age * rate) < 0.08 {
-                    lead = min(0.75, max(0, lead - error / rate))
+                if age < 1.5, rate == landing.rate, distance < 0.75 {
+                    let targetDrift = abs(target - landing.target - age * rate)
+                    if !coarse, targetDrift < 0.08 {
+                        lead = min(0.60, max(0, lead - error / rate))
+                    } else if coarse, targetDrift < 0.25, distance > 0.10 {
+                        // Bounded damped calibration so MediaRemote never stays
+                        // stuck ahead or behind after a landing overshoot.
+                        lead = min(0.45, max(0, lead - (error / rate) * 0.6))
+                    }
+                }
+                let wasBigSeek = landing.fromDiscontinuity || landing.fromDistance + 1e-9 >= hardSeekThreshold
+                let madeProgress = landing.fromDistance >= 0.5
+                    ? distance < landing.fromDistance * 0.5
+                    : distance < landing.fromDistance - 0.05
+                if wasBigSeek, madeProgress, !rapidSnapped,
+                   let rapidSettleUntil, now <= rapidSettleUntil,
+                   distance + 1e-9 >= rapidSettleThreshold {
+                    postSeekRapidSnap = true
                 }
             }
-            if distance <= deadband {
+            if distance <= deadband + 1e-9 {
                 drift = nil
                 if settledSince == nil { settledSince = now }
                 if let settledSince, now.timeIntervalSince(settledSince) >= 1 { attempts = 0 }
                 return restoreRate(rate)
             }
             settledSince = nil
-            if discontinuity || distance >= (coarse ? 1.8 : 1.5) {
+            if discontinuity || postSeekRapidSnap || distance + 1e-9 >= hardSeekThreshold {
                 drift = nil
                 guard attempts < 3 else { return restoreRate(rate) }
-                if let lastCorrection, now.timeIntervalSince(lastCorrection) < (attempts == 1 ? 2 : 6) {
+                if !postSeekRapidSnap,
+                   let lastCorrection, now.timeIntervalSince(lastCorrection) < (attempts == 1 ? 2 : 6) {
                     return restoreRate(rate)
                 }
+                if postSeekRapidSnap { rapidSnapped = true }
                 lastCorrection = now
                 attempts += 1
-                landing = (target, rate)
+                landing = Landing(target: target, rate: rate, fromDistance: distance, fromDiscontinuity: discontinuity)
                 appliedRate = nil
                 let position = target + lead * rate
                 return .seek(duration.map { min(position, $0 - 0.1) } ?? position)
@@ -221,8 +258,8 @@ public enum VideoSync {
                 drift = (error > 0, now)
                 return restoreRate(rate)
             }
-            guard let drift, now.timeIntervalSince(drift.since) >= (coarse ? 1 : 0.5) else { return .none }
-            let desired = rate * (1 - min(0.05, max(-0.05, error / 6)))
+            guard let drift, now.timeIntervalSince(drift.since) + 1e-9 >= (coarse ? 0.55 : 0.25) else { return .none }
+            let desired = rate * (1 - min(0.12, max(-0.12, error / 1.8)))
             if let appliedRate, abs(desired - appliedRate) < 0.005 { return .none }
             appliedRate = desired
             return .setRate(desired)

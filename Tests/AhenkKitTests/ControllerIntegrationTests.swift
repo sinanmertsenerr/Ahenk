@@ -738,17 +738,18 @@ struct ControllerIntegrationTests {
         #expect(VideoSync.clockSource(for: safariWebAppSnap) == .mediaRemote)
         #expect(VideoSync.clockSource(for: spotifySnap) == .mediaRemote)
 
-        // Clamping stays safely within ±5% of nominal.
-        #expect(VideoSync.clampedPlaybackRate(1.5, nominal: 1.0) == 1.05)
-        #expect(VideoSync.clampedPlaybackRate(0.5, nominal: 1.0) == 0.95)
-        #expect(abs(VideoSync.clampedPlaybackRate(1.5, nominal: 1.2) - 1.26) < 0.0001)
+        // Clamping stays safely within ±12% of nominal.
+        #expect(VideoSync.clampedPlaybackRate(1.5, nominal: 1.0) == 1.12)
+        #expect(VideoSync.clampedPlaybackRate(0.5, nominal: 1.0) == 0.88)
+        #expect(abs(VideoSync.clampedPlaybackRate(1.5, nominal: 1.2) - 1.344) < 0.0001)
 
-        // 1. Sustained minor drift (-0.25 s) on bridge clock converges via smooth `.setRate` with ZERO hard seeks!
+        // 1. Sustained minor drift (-0.25 s) on bridge clock converges quickly via smooth `.setRate` with ZERO hard seeks!
         var driver = VideoSync.ClockDriver()
         var videoPos = 20.0 - 0.25
         var decoderRate = 1.0
         var rateChanges = 0
         var seeks = 0
+        var convergedAt: Double?
         for step in 0..<(40 * 4) {
             let elapsed = Double(step) * 0.25
             let target = 20.0 + elapsed
@@ -762,17 +763,35 @@ struct ControllerIntegrationTests {
             case .none:
                 break
             case .setRate(let r):
-                #expect((0.95...1.05).contains(r))
+                #expect((0.88...1.12).contains(r))
                 decoderRate = r
                 if abs(r - 1.0) > 0.001 { rateChanges += 1 }
             case .seek:
                 seeks += 1
             }
+            if convergedAt == nil, abs(videoPos - target) <= 0.06, decoderRate == 1.0 {
+                convergedAt = elapsed
+            }
         }
         #expect(seeks == 0 && driver.corrections == 0, "minor drift must converge smoothly via micro-slew")
         #expect(rateChanges > 0)
+        #expect(convergedAt != nil && convergedAt! <= 3.0, "250 ms drift should converge within ~3 s via ±12% slew")
         #expect(decoderRate == 1.0, "nominal rate must be restored once converged inside deadband")
-        #expect(abs(videoPos - (20.0 + 39.75)) <= 0.08)
+        #expect(abs(videoPos - (20.0 + 39.75)) <= 0.06)
+
+        // 1b. If the embedded player silently resets playbackRate back to 1.0 mid-slew, ClockDriver re-applies the active slew.
+        var resetDriver = VideoSync.ClockDriver()
+        _ = resetDriver.step(time: 10.0 - 0.22, target: 10.0, duration: 210, rate: 1.0, sampledRate: 1.0, now: t0, source: .bridge)
+        guard case .setRate(let slewed) = resetDriver.step(
+            time: 10.25 - 0.22, target: 10.25, duration: 210, rate: 1.0, sampledRate: 1.0, now: t0 + 0.25, source: .bridge
+        ), slewed > 1.05 else {
+            Issue.record("expected initial micro-slew rate > 1.05")
+            return
+        }
+        let reasserted = resetDriver.step(
+            time: 10.50 - 0.22, target: 10.50, duration: 210, rate: 1.0, sampledRate: 1.0, now: t0 + 0.50, source: .bridge
+        )
+        #expect(reasserted == .setRate(slewed), "must re-assert micro-slew if YouTube resets video.playbackRate back to 1.0")
 
         // 2. Discontinuity during buffering is preserved and triggers a hard seek on the first non-buffering frame.
         driver.markDiscontinuity()

@@ -65,8 +65,10 @@
   /** The element that plays (or played last). */
   function activeElement() {
     const elements = mediaElements();
-    const playing = elements.filter((element) => !element.paused && !element.ended && element.readyState >= 3);
+    const playing = elements.filter((element) => !element.paused && !element.ended && element.readyState >= 2);
     if (playing.length) return playing[playing.length - 1];
+    const loaded = elements.filter((element) => !element.paused && !element.ended && element.readyState > 0);
+    if (loaded.length) return loaded[loaded.length - 1];
     const waiting = elements.find((element) => !element.paused && !element.ended);
     if (waiting) return waiting;
     const used = hooks.state.media.slice().reverse().find((element) => element.currentSrc || element.src);
@@ -93,6 +95,7 @@
 
   let previousVideo = null;
   let transitionSince = 0;
+  let transitionTrackId = null;
   let transitioning = false;
 
   function read() {
@@ -108,13 +111,23 @@
     let own = profile.meta ? call(() => profile.meta(), null) : null;
     if (isYouTube) {
       if (timing?.transitioning) {
-        if (!transitionSince) transitionSince = now;
-        if (timing.idMismatch || !timing.playing || now - transitionSince < 2000) {
+        if (!transitionSince || (trackId && transitionTrackId !== trackId)) {
+          transitionSince = now;
+          transitionTrackId = trackId || null;
+        }
+        // Keep transition suppression strictly bounded: on YouTube Music SPA,
+        // getPlayerResponse().videoDetails.videoId can lag or stay stale
+        // indefinitely relative to live getVideoData(). Once getVideoData() +
+        // live duration are playing (or the brief 800 ms grace expires), report
+        // the live track while musicVideoType() safely omits the stale type.
+        const liveReady = timing.idMismatch && timing.liveDataReady && timing.playing;
+        if (!liveReady && now - transitionSince < 800) {
           transitioning = true;
           return null;
         }
       } else {
         transitionSince = 0;
+        transitionTrackId = null;
       }
       // The bar and MediaSession update independently of the player. Never
       // fill a new player's album, artwork or artist from the previous song.
@@ -127,8 +140,11 @@
         if (session && C.normalize(session.title) === C.normalize(previousVideo.title)) session = null;
         if (!title && own && C.normalize(own.title) === C.normalize(previousVideo.title)) own = null;
         if (!session && !own) {
-          if (!transitionSince) transitionSince = now;
-          if (now - transitionSince < 2000) transitioning = true;
+          if (!transitionSince || transitionTrackId !== trackId) {
+            transitionSince = now;
+            transitionTrackId = trackId;
+          }
+          if (now - transitionSince < 800) transitioning = true;
         }
       }
     }
@@ -149,7 +165,7 @@
     if (element) playing = !element.paused && !element.ended;
     else if (sessionState === 'playing' || sessionState === 'paused') playing = sessionState === 'playing';
     else playing = !!(timing && timing.playing);
-    const stalled = timing?.buffering || (element && (element.readyState < 3 || element.seeking));
+    const stalled = !!(timing?.buffering || (element && (element.readyState < 2 || element.seeking)));
     if (stalled) playing = false;
     // Where it is: YouTube's player API; else the site's setPositionState()
     // for this song; else the element when it holds just this song; else
@@ -258,7 +274,10 @@
     const state = read();
     const now = Date.now();
     if (!state) {
-      if (transitioning) return;
+      if (transitioning) {
+        schedule();
+        return;
+      }
       if (reported) post({ kind: 'gone' });
       reported = false;
       last = null;
@@ -281,10 +300,11 @@
     clearTimeout(timer);
     if (retired) return;
     const playing = last && last.state === 'playing';
+    const delay = transitioning ? 250 : playing ? 1000 : document.hidden ? 5000 : 2000;
     timer = setTimeout(() => {
       report(false);
       schedule();
-    }, playing ? 1000 : document.hidden ? 5000 : 2000);
+    }, delay);
   }
 
   let pending = false;

@@ -39,6 +39,7 @@ final class YouTubeMediaView: WallpaperMediaView {
     private var wantsPlaying = false
     private var videoFrame: WKFrameInfo?
     private(set) var sampledRate: Double?
+    private var lastSentRate: (rate: Double, at: ContinuousClock.Instant)?
     var corrections: Int { clockDriver.corrections }
     private var clockDriver = VideoSync.ClockDriver()
     private var lastPlayerState: YouTubeEmbed.PlayerState?
@@ -443,6 +444,7 @@ final class YouTubeMediaView: WallpaperMediaView {
 
     override func resetSync() {
         super.resetSync()
+        lastSentRate = nil
         clockDriver.reset(restoringRate: clockDriver.nominalRate)
     }
 
@@ -575,7 +577,11 @@ final class YouTubeMediaView: WallpaperMediaView {
         let began = ContinuousClock.now
         var aligned = 0
         var snappedInitial = false
-        while isLoaded, wantsPlaying, !loops, !Task.isCancelled, began.duration(to: .now) < .milliseconds(1050) {
+        var snappedSecond = false
+        var firstSnapAt: ContinuousClock.Instant?
+        while isLoaded, wantsPlaying, !loops, !Task.isCancelled {
+            let budget: Duration = snappedInitial ? .milliseconds(1500) : .milliseconds(1050)
+            if began.duration(to: .now) >= budget { return }
             if target() == nil {
                 if began.duration(to: .now) >= .milliseconds(700) { return }
                 try? await Task.sleep(for: .milliseconds(25))
@@ -586,18 +592,40 @@ final class YouTubeMediaView: WallpaperMediaView {
             }
             guard isLoaded, wantsPlaying, !loops, !Task.isCancelled, let current = target() else { return }
             if let time, sampledRate != nil {
-                let needsInitialSnap = !snappedInitial && abs(time - current.position) > 0.15
+                let error = abs(time - current.position)
+                let needsInitialSnap = !snappedInitial && error > 0.15
                 if needsInitialSnap { snappedInitial = true }
-                follow(
+                let command = follow(
                     time: time, target: current.position, duration: lastDuration,
                     rate: current.rate, now: Date(), source: current.source,
                     buffering: isBuffering, discontinuity: needsInitialSnap
                 )
-                let settleTolerance = current.source == .mediaRemote ? 0.25 : VideoSync.frameTolerance
-                aligned = abs(time - current.position) <= settleTolerance ? aligned + 1 : 0
+                var didSeek = false
+                if case .seek = command {
+                    didSeek = true
+                    if firstSnapAt == nil {
+                        firstSnapAt = .now
+                        snappedInitial = true
+                    } else {
+                        snappedSecond = true
+                    }
+                } else if snappedInitial, !snappedSecond, !isBuffering,
+                          let snapAt = firstSnapAt, snapAt.duration(to: .now) >= .milliseconds(450),
+                          error > 0.14 {
+                    snappedSecond = true
+                    let retry = follow(
+                        time: time, target: current.position, duration: lastDuration,
+                        rate: current.rate, now: Date(), source: current.source,
+                        buffering: false, discontinuity: true
+                    )
+                    if case .seek = retry { didSeek = true }
+                }
+                let settleTolerance = current.source == .mediaRemote ? 0.12 : 0.06
+                aligned = (!didSeek && error <= settleTolerance) ? aligned + 1 : 0
                 if aligned >= 2 { return }
             } else if let time, !snappedInitial, abs(time - current.position) > 0.5 {
                 snappedInitial = true
+                firstSnapAt = .now
                 seek(to: current.position)
                 aligned = 0
             } else {
@@ -642,15 +670,20 @@ final class YouTubeMediaView: WallpaperMediaView {
         return command
     }
 
-    /// Clamps playback rate safely around `nominal` (within ±5%) and applies
+    /// Clamps playback rate safely around `nominal` (within ±12%) and applies
     /// it only to the muted wallpaper video element.
     func setPlaybackRate(_ rate: Double, nominal: Double) {
         guard let videoFrame, rate.isFinite, rate > 0 else { return }
         let clamped = VideoSync.clampedPlaybackRate(rate, nominal: nominal)
-        if let sampledRate, abs(clamped - sampledRate) <= 0.002 { return }
+        let now = ContinuousClock.now
+        if let lastSentRate, abs(clamped - lastSentRate.rate) <= 0.002,
+           lastSentRate.at.duration(to: now) < .milliseconds(200),
+           let sampledRate, abs(clamped - sampledRate) <= 0.002 {
+            return
+        }
         let script = "if (window.ahenkVideo) window.ahenkVideo.playbackRate = \(String(format: "%.4f", clamped))"
         webView?.evaluateJavaScript(script, in: videoFrame, in: .page, completionHandler: nil)
-        self.sampledRate = clamped
+        lastSentRate = (clamped, now)
     }
 
     /// Only the muted wallpaper changes speed, never the song tab.
@@ -667,6 +700,7 @@ final class YouTubeMediaView: WallpaperMediaView {
         lastPlayerState = nil
         isVideoElementBuffering = false
         sampledRate = nil
+        lastSentRate = nil
         settle?.cancel()
         timeout?.cancel()
         for continuation in soundAnswers.values { continuation.resume(returning: .failed("the player is gone")) }

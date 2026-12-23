@@ -66,7 +66,7 @@ struct VideoSyncAndMatchResilienceTests {
             case .none:
                 break
             case .setRate(let r):
-                #expect((0.95...1.05).contains(r), "micro-slew rate must stay bounded within ±5%")
+                #expect((0.88...1.12).contains(r), "micro-slew rate must stay bounded within ±12%")
                 if abs(r - 1.0) > 0.001 { slewAdjustments += 1 }
                 appliedRate = r
             case .seek:
@@ -75,21 +75,194 @@ struct VideoSyncAndMatchResilienceTests {
         }
         #expect(slewSeeks == 0, "minor drift must converge via micro-slew without hard seeks")
         #expect(slewAdjustments > 0, "minor drift should trigger bounded micro-slew")
-        #expect(abs(videoPos - (10.0 + 59.75)) <= 0.08, "micro-slew should converge inside deadband")
+        #expect(abs(videoPos - (10.0 + 59.75)) <= 0.06, "micro-slew should converge inside 60 ms deadband")
         #expect(appliedRate == 1.0, "nominal rate should be restored once inside deadband")
 
-        // 3. MediaRemote clock (-270 ms / +236 ms) stays quietly inside its 300 ms deadband: 0 seeks, 0 rate changes.
-        var mr = VideoSync.Tracking()
+        // 3. MediaRemote clock (-270 ms / +236 ms) never hard-seeks over 60 s (bounded micro-slew only),
+        //    and jitter inside MediaRemote's 140 ms deadband stays completely silent (0 seeks, 0 rate changes).
+        var mrOsc = VideoSync.Tracking()
+        var mrOscSeeks = 0
         for step in 0..<(60 * 4) {
             let elapsed = Double(step) * 0.25
             let error = (step % 8 < 4) ? -0.270 : 0.236
             let target = 10.0 + elapsed
-            let action = mr.action(
+            let action = mrOsc.action(
                 time: target + error, target: target, duration: 210, rate: 1.0,
                 now: start.addingTimeInterval(elapsed), source: .mediaRemote
             )
-            #expect(action == .none)
+            if case .seek = action { mrOscSeeks += 1 }
+            if case .setRate(let r) = action {
+                #expect((0.88...1.12).contains(r))
+            }
         }
+        #expect(mrOscSeeks == 0, "MediaRemote oscillating -270/+236 ms drift must never hard-seek")
+
+        var mrQuiet = VideoSync.Tracking()
+        for step in 0..<(60 * 4) {
+            let elapsed = Double(step) * 0.25
+            let error = (step % 8 < 4) ? -0.120 : 0.110
+            let target = 10.0 + elapsed
+            let action = mrQuiet.action(
+                time: target + error, target: target, duration: 210, rate: 1.0,
+                now: start.addingTimeInterval(elapsed), source: .mediaRemote
+            )
+            #expect(action == .none, "MediaRemote jitter inside 140 ms deadband must remain quiet")
+        }
+    }
+
+    @Test("Fast lock-on from a 44 s offset settles within 80 ms without overshooting +300 ms ahead")
+    func fastLockOnFrom44SecondOffsetSettlesWithoutOvershoot() {
+        let t0 = Date(timeIntervalSinceReferenceDate: 900_000_000)
+
+        // 1. Fast Apple Silicon decoder (~160 ms seek latency) on both bridge and MediaRemote:
+        //    initial lead = 0.18 lands within 20 ms immediately (never +300 ms ahead!).
+        for source in [VideoSync.ClockSource.bridge, .mediaRemote] {
+            var tracker = VideoSync.Tracking()
+            guard case .seek(let firstTarget) = tracker.action(
+                time: 0.0, target: 44.0, duration: 210, rate: 1.0, now: t0, source: source, discontinuity: true
+            ) else {
+                Issue.record("expected initial seek from 44 s offset on \(source)")
+                return
+            }
+            #expect(abs(firstTarget - 44.18) < 0.001, "initial lead must be 0.18 s, not 0.42 s")
+
+            // Buffering frames while seeking must NOT wipe landing state.
+            #expect(tracker.action(time: nil, target: 44.10, duration: 210, rate: 1.0, now: t0 + 0.10, source: source, buffering: true) == .none)
+
+            // Decoder completes seek in 160 ms -> video is at firstTarget at t0 + 0.16, so at t0 + 0.50 it is at 44.52.
+            let landedVideo = firstTarget + (0.50 - 0.16)
+            let songTarget = 44.50
+            #expect(abs(landedVideo - songTarget) < 0.08, "must settle within < 80 ms without +300 ms overshoot")
+            let followUp = tracker.action(time: landedVideo, target: songTarget, duration: 210, rate: 1.0, now: t0 + 0.50, source: source)
+            #expect(followUp == .none, "settled within deadband needs no second seek")
+        }
+
+        // 2. Slower cold first seek that lands 300 ms off (+0.30 s ahead on MediaRemote, -0.30 s behind on bridge):
+        //    calibrates lead AND triggers post-seek rapid settle immediately (not 15 s crawl!).
+        var bridgeSlow = VideoSync.Tracking()
+        guard case .seek = bridgeSlow.action(
+            time: 0.0, target: 44.0, duration: 210, rate: 1.0, now: t0, source: .bridge, discontinuity: true
+        ) else {
+            Issue.record("expected initial seek on bridge")
+            return
+        }
+        // Buffering at t + 0.20, then landed 300 ms behind at t + 0.50.
+        #expect(bridgeSlow.action(time: nil, target: 44.20, duration: 210, rate: 1.0, now: t0 + 0.20, source: .bridge, buffering: true) == .none)
+        guard case .seek(let polishPos) = bridgeSlow.action(
+            time: 44.20, target: 44.50, duration: 210, rate: 1.0, now: t0 + 0.50, source: .bridge
+        ) else {
+            Issue.record("expected immediate post-seek rapid snap for 300 ms residual on bridge")
+            return
+        }
+        // Calibrated lead = 0.18 - (-0.30) = 0.48 -> polish seeks to 44.50 + 0.48 = 44.98.
+        #expect(abs(polishPos - 44.98) < 0.001)
+
+        var mrOvershoot = VideoSync.Tracking()
+        guard case .seek = mrOvershoot.action(
+            time: 0.0, target: 44.0, duration: 210, rate: 1.0, now: t0, source: .mediaRemote, discontinuity: true
+        ) else {
+            Issue.record("expected initial seek on MediaRemote")
+            return
+        }
+        // Landed 300 ms AHEAD at t + 0.50 -> calibrates MediaRemote lead down to 0.0 and snaps back immediately!
+        guard case .seek(let mrPolish) = mrOvershoot.action(
+            time: 44.80, target: 44.50, duration: 210, rate: 1.0, now: t0 + 0.50, source: .mediaRemote
+        ) else {
+            Issue.record("expected immediate post-seek rapid snap for +300 ms overshoot on MediaRemote")
+            return
+        }
+        #expect(abs(mrPolish - 44.50) < 0.001, "calibrated MediaRemote lead must drop to 0 after +300 ms overshoot")
+    }
+
+    @Test("A 450 ms error snaps immediately via seek on both bridge and MediaRemote clocks")
+    func errorOf450MsSnapsViaSeekOnBothClocks() {
+        let t0 = Date(timeIntervalSinceReferenceDate: 900_000_000)
+
+        for source in [VideoSync.ClockSource.bridge, .mediaRemote] {
+            for delta in [-0.45, 0.45] {
+                var tracker = VideoSync.Tracking()
+                let action = tracker.action(
+                    time: 50.0 + delta, target: 50.0, duration: 210, rate: 1.0, now: t0, source: source
+                )
+                guard case .seek = action else {
+                    Issue.record("expected immediate .seek for \(delta) s error on \(source), got \(action)")
+                    return
+                }
+            }
+        }
+
+        // 350 ms snaps immediately on bridge, while staying in micro-slew tier on MediaRemote (< 450 ms).
+        var bridge = VideoSync.Tracking()
+        guard case .seek = bridge.action(time: 50.35, target: 50.0, duration: 210, rate: 1.0, now: t0, source: .bridge) else {
+            Issue.record("expected immediate .seek for 350 ms error on bridge")
+            return
+        }
+        var mr = VideoSync.Tracking()
+        #expect(mr.action(time: 50.35, target: 50.0, duration: 210, rate: 1.0, now: t0, source: .mediaRemote) == .none)
+        guard case .setRate(let rate) = mr.action(
+            time: 50.95, target: 50.60, duration: 210, rate: 1.0, now: t0 + 0.60, source: .mediaRemote
+        ) else {
+            Issue.record("expected micro-slew .setRate for 350 ms error on MediaRemote")
+            return
+        }
+        #expect(rate < 1.0 && rate >= 0.88)
+    }
+
+    @Test("Small 150-250 ms steady-state drift converges smoothly in ~2 s via ±12% slew with zero seeks")
+    func smallSteadyStateDriftConvergesFastViaSlew() {
+        let t0 = Date(timeIntervalSinceReferenceDate: 900_000_000)
+
+        // Bridge clock: -200 ms drift converges inside 60 ms deadband in <= 2.5 s with 0 seeks.
+        var bridge = VideoSync.Tracking()
+        var videoPos = 30.0 - 0.200
+        var rate = 1.0
+        var seeks = 0
+        var settledAt: Double?
+        for step in 0..<24 {
+            let elapsed = Double(step) * 0.25
+            let target = 30.0 + elapsed
+            if step > 0 { videoPos += 0.25 * rate }
+            switch bridge.action(time: videoPos, target: target, duration: 210, rate: 1.0, now: t0 + elapsed, source: .bridge) {
+            case .none:
+                break
+            case .setRate(let r):
+                #expect((0.88...1.12).contains(r))
+                rate = r
+            case .seek:
+                seeks += 1
+            }
+            if settledAt == nil, abs(videoPos - target) <= 0.06, rate == 1.0 {
+                settledAt = elapsed
+            }
+        }
+        #expect(seeks == 0)
+        #expect(settledAt != nil && settledAt! <= 2.5, "200 ms bridge drift should converge within 2.5 s (actual: \(String(describing: settledAt)))")
+
+        // MediaRemote clock: +240 ms drift converges inside 140 ms deadband in <= 2.25 s with 0 seeks.
+        var mr = VideoSync.Tracking()
+        var mrPos = 30.0 + 0.240
+        var mrRate = 1.0
+        var mrSeeks = 0
+        var mrSettledAt: Double?
+        for step in 0..<24 {
+            let elapsed = Double(step) * 0.25
+            let target = 30.0 + elapsed
+            if step > 0 { mrPos += 0.25 * mrRate }
+            switch mr.action(time: mrPos, target: target, duration: 210, rate: 1.0, now: t0 + elapsed, source: .mediaRemote) {
+            case .none:
+                break
+            case .setRate(let r):
+                #expect((0.88...1.12).contains(r))
+                mrRate = r
+            case .seek:
+                mrSeeks += 1
+            }
+            if mrSettledAt == nil, abs(mrPos - target) <= 0.14, mrRate == 1.0 {
+                mrSettledAt = elapsed
+            }
+        }
+        #expect(mrSeeks == 0)
+        #expect(mrSettledAt != nil && mrSettledAt! <= 2.25, "240 ms MediaRemote drift should converge within 2.25 s (actual: \(String(describing: mrSettledAt)))")
     }
 
     @Test("VideoSync requires known position, caps repeated unsuccessful seeks, and resets on discontinuity")

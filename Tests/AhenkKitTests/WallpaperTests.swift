@@ -326,18 +326,18 @@ struct VideoSyncTests {
             clock.correction(time: 20 + error, target: 20, duration: 199, rate: 1, now: now.addingTimeInterval(elapsed))
         }
         #expect(correction(0.03, at: 0) == nil)
-        #expect(correction(0.075, at: 0.25) == nil)
+        #expect(correction(0.06, at: 0.25) == nil)
         #expect(correction(-0.07, at: 0.5) == nil)
         #expect(correction(-0.07, at: 0.51) == nil)
         #expect(correction(-0.07, at: 0.75) == nil)
         #expect(correction(-0.07, at: 1) == nil)
-        #expect(correction(-0.35, at: 1.25) == nil)
+        #expect(correction(-0.30, at: 1.25) == nil, "sub-350 ms drift slews instead of seeking")
         #expect(correction(0.12, at: 1.5) == nil)
         #expect(correction(0.12, at: 1.75) == nil)
         #expect(correction(0.12, at: 2.0) == nil)
         #expect(correction(0.12, at: 2.5) == nil)
         #expect(correction(0.01, at: 2.75) == nil)
-        #expect(correction(-8.2, at: 3) == 20.42)
+        #expect(correction(-8.2, at: 3) == 20.18)
     }
 
     @Test("A frame of drift after startup does not trigger a visible seek")
@@ -361,17 +361,17 @@ struct VideoSyncTests {
         func seek(_ time: Double, _ target: Double, _ age: Double) -> Double? {
             clock.correction(time: time, target: target, duration: 199, rate: 1, now: now.addingTimeInterval(age))
         }
-        #expect(seek(8, 10, 0) == 10.42)
-        #expect(seek(10.42, 10.25, 0.25) == nil)
-        // The first seek landed 120 ms ahead. Allow 300 ms next time.
+        #expect(seek(8, 10, 0) == 10.18)
+        #expect(seek(10.18, 10.25, 0.25) == nil)
+        // The first seek landed 120 ms ahead. Allow 60 ms next time.
         #expect(seek(10.87, 10.75, 0.75) == nil)
         #expect(seek(11.12, 11, 1) == nil)
         var learned = clock
         let next = learned.action(time: 11.12, target: 30, duration: 199, rate: 1, now: now.addingTimeInterval(1), discontinuity: true)
         guard case .seek(let position) = next else { Issue.record("expected a seek"); return }
-        #expect(abs(position - 30.30) < 0.001)
+        #expect(abs(position - 30.06) < 0.001)
         #expect(seek(11.75, 11.75, 1.75) == nil)
-        #expect(seek(12, 198.8, 2) == 198.9)
+        #expect(seek(12, 198.88, 2) == 198.9)
     }
 
     @Test("An immediate map refresh cannot masquerade as a stalled song")
