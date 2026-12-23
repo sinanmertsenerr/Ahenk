@@ -361,4 +361,198 @@ struct BridgeServerTests {
         try await webAppClient.send(.result(BridgeResult(id: autoPlayReq.id, ok: true, outcome: .started)))
         #expect(await autoPick == .started)
     }
+
+    @Test("Session-scoped request IDs are unique across server restarts and never restart at r1")
+    func sessionScopedRequestIDs() async throws {
+        var receivedIDs: [String] = []
+        for _ in 0..<2 {
+            let server = makeServer(base: base())
+            server.start()
+            defer { server.stop() }
+            let client = BridgeLoopbackClient(port: try await port(of: server), origin: BridgeLoopbackClient.extensionOrigin)
+            defer { client.close() }
+            _ = try await client.greet(profile: "restart")
+            try await client.send(.tabs([BridgeTab(
+                tabID: 7, site: "youtubeMusic", title: "Harbor Lights", artist: "North Garden",
+                sampledAt: Date().timeIntervalSince1970 * 1000, state: .playing, capabilities: [.playPause, .volume]
+            )]))
+            try await waitFor { server.currentTabs.count == 1 }
+            async let ok = server.send(.pause, toTab: "restart/7")
+            guard case .command(let cmd) = try await client.receive() else { Issue.record("no command"); return }
+            receivedIDs.append(cmd.id)
+            try await client.send(.result(BridgeResult(id: cmd.id, ok: true)))
+            #expect(await ok)
+        }
+        #expect(receivedIDs.count == 2)
+        #expect(receivedIDs[0] != receivedIDs[1])
+        #expect(!receivedIDs.contains("r1"))
+        #expect(receivedIDs[0].hasSuffix("-1") && receivedIDs[1].hasSuffix("-1"))
+    }
+
+    @Test("Simultaneous Search and Search Web App with identical numeric tab IDs stay isolated")
+    func identicalTabIDIsolation() async throws {
+        let webAppID = "com.officecommun.search.webapp.9B7E1C44-2D8F-4A12-8C31-5E9F0A7B2C11"
+        let server = makeServer(base: base(), identify: { _, _, hello in
+            if hello.profile == "webapp" {
+                return BridgeBrowserProcess(processIdentifier: 801, bundleIdentifier: webAppID)
+            }
+            return BridgeBrowserProcess(processIdentifier: 351, bundleIdentifier: KnownApps.search)
+        })
+        server.start()
+        defer { server.stop() }
+        let port = try await port(of: server)
+
+        let searchClient = BridgeLoopbackClient(port: port, origin: BridgeLoopbackClient.extensionOrigin)
+        let webAppClient = BridgeLoopbackClient(port: port, origin: BridgeLoopbackClient.extensionOrigin)
+        defer { searchClient.close(); webAppClient.close() }
+        _ = try await searchClient.greet(profile: "search", browser: "Search")
+        _ = try await webAppClient.greet(profile: "webapp", browser: "Search")
+
+        let nowMs = Date().timeIntervalSince1970 * 1000
+        try await searchClient.send(.tabs([BridgeTab(
+            tabID: 42, site: "youtubeMusic", title: "Regular Search Song", artist: "Quiet Skies",
+            sampledAt: nowMs, state: .playing, capabilities: [.volume, .clip]
+        )]))
+        try await webAppClient.send(.tabs([BridgeTab(
+            tabID: 42, site: "youtubeMusic", title: "Web App Song", artist: "North Garden",
+            sampledAt: nowMs, state: .playing, capabilities: [.volume, .clip]
+        )]))
+        try await waitFor { server.currentTabs.count == 2 }
+
+        let ytm = YouTubeMusicPlayback(bundleIdentifiers: [webAppID])
+        let activeSearch = PlayerID(source: .youtubeMusic, bundleIdentifier: KnownApps.search, instance: "search/42")
+        let searchRouter = BridgePlaybackRouter(server: server, activePlayer: { activeSearch }, access: { site, intent in
+            ytm.allowedBridgeBundles(for: site, intent: intent, active: activeSearch, pinned: false)
+        })
+        #expect(searchRouter.clipTab?.tabID == "search/42")
+        async let searchClip = searchRouter.clipResult(ofVideo: "YTmusic_Id1")
+        guard case .request(let req1) = try await searchClient.receive() else { Issue.record("expected clip on regular Search"); return }
+        #expect(req1.kind == .clip && req1.tabID == 42)
+        try await searchClient.send(.result(BridgeResult(
+            id: req1.id, ok: true, tabID: 42,
+            clip: BridgeClip(videoID: "YTmusic_Id1", songID: "SongAudio01", segments: [BridgeClip.Segment(video: 10, song: 0, duration: 180)])
+        )))
+        #expect((try? (await searchClip).get())?.songID == "SongAudio01")
+
+        let activeWebApp = PlayerID(source: .youtubeMusic, bundleIdentifier: webAppID, instance: "webapp/42")
+        let webAppRouter = BridgePlaybackRouter(server: server, activePlayer: { activeWebApp }, access: { site, intent in
+            ytm.allowedBridgeBundles(for: site, intent: intent, active: activeWebApp, pinned: false)
+        })
+        #expect(webAppRouter.clipTab?.tabID == "webapp/42")
+        async let appClip = webAppRouter.clipResult(ofVideo: "YTmusic_Id2")
+        guard case .request(let req2) = try await webAppClient.receive() else { Issue.record("expected clip on Search Web App"); return }
+        #expect(req2.kind == .clip && req2.tabID == 42)
+        try await webAppClient.send(.result(BridgeResult(
+            id: req2.id, ok: true, tabID: 42,
+            clip: BridgeClip(videoID: "YTmusic_Id2", songID: "SongAudio02", direction: .counterpart, songVideoType: "MUSIC_VIDEO_TYPE_ATV", segments: [BridgeClip.Segment(video: 20, song: 0, duration: 180)])
+        )))
+        let got = try (await appClip).get()
+        #expect(got.songID == "SongAudio02" && got.direction == .counterpart && got.songVideoType == "MUSIC_VIDEO_TYPE_ATV")
+    }
+
+    @Test("clipResult preserves explicit failure reasons for Stage 2 retry lifecycle")
+    func clipFailureOutcomes() async throws {
+        let webAppID = "com.officecommun.search.webapp.9B7E1C44-2D8F-4A12-8C31-5E9F0A7B2C11"
+        let server = makeServer(base: base(), identify: { _, _, _ in
+            BridgeBrowserProcess(processIdentifier: 801, bundleIdentifier: webAppID)
+        })
+        server.start()
+        defer { server.stop() }
+        let port = try await port(of: server)
+
+        let ytm = YouTubeMusicPlayback(bundleIdentifiers: [webAppID])
+        let router = BridgePlaybackRouter(server: server, access: { site, intent in
+            ytm.allowedBridgeBundles(for: site, intent: intent, active: nil, pinned: true)
+        })
+
+        // Invalid video ID & disconnected before any browser connects.
+        #expect(await router.clipResult(ofVideo: "short") == .failure(.rejected("invalid-video-id")))
+        #expect(await router.clipResult(ofVideo: "YTmusic_Id1") == .failure(.disconnected))
+
+        // Denied access (e.g., Safari Web App only).
+        let safariOnly = YouTubeMusicPlayback(bundleIdentifiers: ["com.apple.Safari.WebApp.ED5C1DEE-C38C-4AAA-B6AC-01B760144108"])
+        let deniedRouter = BridgePlaybackRouter(server: server, access: { site, intent in
+            safariOnly.allowedBridgeBundles(for: site, intent: intent, active: nil, pinned: true)
+        })
+        #expect(await deniedRouter.clipResult(ofVideo: "YTmusic_Id1") == .failure(.noCapability))
+
+        let client = BridgeLoopbackClient(port: port, origin: BridgeLoopbackClient.extensionOrigin)
+        defer { client.close() }
+        _ = try await client.greet(profile: "webapp", browser: "Search")
+        try await waitFor { server.connectedBrowsers.first?.bundleIdentifier == webAppID }
+
+        // Connected with no YTM tab -> tabMissing.
+        #expect(await router.clipResult(ofVideo: "YTmusic_Id1") == .failure(.tabMissing))
+
+        // Connected with YTM tab lacking .clip capability -> noCapability.
+        let nowMs = Date().timeIntervalSince1970 * 1000
+        try await client.send(.tabs([BridgeTab(
+            tabID: 42, site: "youtubeMusic", title: "Lake Aurora", artist: "North Garden",
+            sampledAt: nowMs, state: .playing, capabilities: [.playPause]
+        )]))
+        try await waitFor { server.currentTabs.count == 1 }
+        #expect(await router.clipResult(ofVideo: "YTmusic_Id1") == .failure(.noCapability))
+
+        // Add .clip capability and verify each extension-reported failure reason.
+        try await client.send(.tabs([BridgeTab(
+            tabID: 42, site: "youtubeMusic", title: "Lake Aurora", artist: "North Garden",
+            sampledAt: nowMs, state: .playing, capabilities: [.playPause, .clip]
+        )]))
+        try await waitFor { server.currentTabs.first?.bridgeCapabilities.contains(.clip) == true }
+
+        let cases: [(BridgeResult, BridgeFailure)] = [
+            (BridgeResult(id: "", ok: false, outcome: .failed, error: "tab-missing"), .tabMissing),
+            (BridgeResult(id: "", ok: false, outcome: .failed, error: "no-capability"), .noCapability),
+            (BridgeResult(id: "", ok: false, outcome: .notFound), .noPairing),
+            (BridgeResult(id: "", ok: false, outcome: .failed, error: "invalid-pairing-response"), .rejected("invalid-pairing-response")),
+            (BridgeResult(id: "", ok: true, tabID: 99, clip: BridgeClip(videoID: "YTmusic_Id1", songID: "SongAudio01", segments: [BridgeClip.Segment(video: 1, song: 0, duration: 10)])), .invalidResponse),
+            (BridgeResult(id: "", ok: true, tabID: 42, clip: BridgeClip(videoID: "YTmusic_Id1", songID: "YTmusic_Id1", segments: [BridgeClip.Segment(video: 1, song: 0, duration: 10)])), .invalidResponse),
+        ]
+        for (reply, expected) in cases {
+            async let result = router.clipResult(ofVideo: "YTmusic_Id1")
+            guard case .request(let req) = try await client.receive() else { Issue.record("expected clip request"); return }
+            var wire = reply
+            wire.id = req.id
+            try await client.send(.result(wire))
+            #expect(await result == .failure(expected))
+        }
+    }
+
+    @Test("heldSoundResult checks track identity and survives profile reconnect without stale connection IDs")
+    func heldSoundReconnectAndTrackGuard() async throws {
+        let server = makeServer(base: base())
+        server.start()
+        defer { server.stop() }
+        let port = try await port(of: server)
+
+        let first = BridgeLoopbackClient(port: port, origin: BridgeLoopbackClient.extensionOrigin)
+        defer { first.close() }
+        _ = try await first.greet(profile: "sound-prof")
+        let nowMs = Date().timeIntervalSince1970 * 1000
+        try await first.send(.tabs([BridgeTab(
+            tabID: 8, site: "youtubeMusic", title: "Lake Aurora", artist: "North Garden",
+            sampledAt: nowMs, state: .playing, trackID: "YTmusic_Id1", capabilities: [.sound, .volume]
+        )]))
+        try await waitFor { server.currentTabs.count == 1 }
+        let report = try #require(server.currentTabs.first)
+
+        // Mismatched trackID is rejected before sending over the socket.
+        #expect(await server.heldSoundResult(inTab: "sound-prof/8", trackID: "https://music.youtube.com/watch?v=OtherTrack1", from: 0, seconds: 8) == .failure(.tabMissing))
+
+        // Reconnect from the same profile: carried-over tab immediately reflects the new connection ID.
+        let second = BridgeLoopbackClient(port: port, origin: BridgeLoopbackClient.extensionOrigin)
+        defer { second.close() }
+        _ = try await second.greet(profile: "sound-prof")
+        try await waitFor { server.currentTabs.first?.connectionID != report.connectionID }
+
+        let router = BridgePlaybackRouter(server: server)
+        #expect(router.hasVolume(on: .youtubeMusic), "carried-over tab stays usable right after reconnect")
+
+        async let sound = server.heldSoundResult(inTab: "sound-prof/8", trackID: report.snapshot.track.id, from: 5, seconds: 10)
+        guard case .request(let req) = try await second.receive() else { Issue.record("expected sound request on new connection"); return }
+        #expect(req.kind == .sound && req.tabID == 8 && req.from == 5 && req.seconds == 10)
+        try await second.send(.result(BridgeResult(id: req.id, ok: true, tabID: 8, sound: BridgeSound(heldFrom: 0, heldUntil: 20))))
+        let reply = try (await sound).get()
+        #expect(reply.ok && reply.sound?.heldUntil == 20)
+    }
 }

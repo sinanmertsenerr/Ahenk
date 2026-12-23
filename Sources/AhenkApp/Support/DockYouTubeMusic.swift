@@ -17,10 +17,10 @@ enum DockYouTubeMusic {
     // The brief duplicate check must not retain a user's search text.
     private static var recent: (fingerprint: Int, pid: pid_t, until: ContinuousClock.Instant)?
 
-    static var bundleIdentifiers: Set<String> { Set(installations().map(\.identifier)) }
-    static var bridgeCapableBundleIdentifiers: Set<String> {
-        Set(installations().filter { $0.kind == .searchWebApp }.map(\.identifier))
+    static func playback(refresh: Bool = false) -> YouTubeMusicPlayback {
+        YouTubeMusicPlayback(installations: installations(refresh: refresh))
     }
+
     /// Verified identifiers ordered with Search Web Apps before Safari Web Apps.
     static var preferredBundleIdentifiers: [String] {
         let apps = installations()
@@ -28,14 +28,12 @@ enum DockYouTubeMusic {
         let safari = apps.filter { $0.kind == .safariWebApp }.map(\.identifier).sorted()
         return search + safari
     }
-    static var isInstalled: Bool { !installations().isEmpty }
-
-    static func refreshInstallation() -> Bool { !installations(refresh: true).isEmpty }
 
     /// Reading the source picker or every Now Playing frame must not enumerate
     /// Applications. Refresh lazily, and verify the chosen copy again on open.
     private static func installations(refresh: Bool = false) -> [Installation] {
         if !refresh, let cache, ContinuousClock.now < cache.expires { return cache.apps }
+        if refresh { cache = nil }
         let apps = discover(in: roots, registered: registered)
         cache = (apps, .now.advanced(by: .seconds(60)))
         return apps
@@ -79,7 +77,9 @@ enum DockYouTubeMusic {
     }
 
     private static func deliver(_ target: URL?, activate: Bool) async -> Bool {
-        let apps = installations(refresh: cache?.apps.isEmpty == true)
+        // A Dock app can be replaced while another verified copy remains.
+        // Resolve the destination afresh even on a positive cache hit.
+        let apps = installations(refresh: true)
         guard !apps.isEmpty else { return false }
         let running = apps.flatMap { NSRunningApplication.runningApplications(withBundleIdentifier: $0.identifier) }
         func instance(_ app: Installation) -> NSRunningApplication? {
@@ -107,7 +107,7 @@ enum DockYouTubeMusic {
             } ?? false
             if target == nil || duplicate {
                 if !activate || app.isActive || app.activate(options: []) { return true }
-                if duplicate { return false }
+                if duplicate { cache = nil; return false }
             }
         }
         let config = NSWorkspace.OpenConfiguration()
@@ -123,7 +123,11 @@ enum DockYouTubeMusic {
             } else {
                 app = try await NSWorkspace.shared.openApplication(at: chosen.url, configuration: config)
             }
-            guard app.bundleIdentifier == chosen.identifier else { return false }
+            guard app.bundleIdentifier == chosen.identifier,
+                  app.bundleURL?.standardizedFileURL.path == chosen.url.standardizedFileURL.path else {
+                cache = nil
+                return false
+            }
             if let target {
                 recent = (target.hashValue, app.processIdentifier, .now.advanced(by: .seconds(1)))
             }

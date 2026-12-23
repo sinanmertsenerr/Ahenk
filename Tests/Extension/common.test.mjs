@@ -174,6 +174,8 @@ test('what is worth telling Ahenk', () => {
   const later = (changes) => Object.assign({}, base, { position: 31, sampledAt: t + 1000 }, changes);
   assert.equal(C.noticeableChange(null, base, t), true);
   assert.equal(C.noticeableChange(base, later({}), t + 1000), false, 'only time went on');
+  assert.equal(C.noticeableChange(base, later({ position: 31.3 }), t + 1000), false, 'small jitter stays quiet');
+  assert.equal(C.noticeableChange(base, later({ position: 31.7 }), t + 1000), true, 'drift over 0.5 s is reported');
   assert.equal(C.noticeableChange(base, later({ position: 60 }), t + 1000), true, 'a seek');
   assert.equal(C.noticeableChange(base, later({ title: 'Quiet Engines' }), t + 1000), true);
   assert.equal(C.noticeableChange(base, later({ state: 'paused' }), t + 1000), true);
@@ -321,4 +323,86 @@ test("YouTube Music's pairing of a video with its song is read from its answer",
   assert.equal(C.clipSegments(null, 'ahenkMock0V'), null);
   assert.equal(P.result('r1', true, { clip: { videoId: 'ahenkMock0V', segments: [] } }).clip, undefined);
   assert.ok(P.CAPABILITIES.includes('clip'));
+});
+
+test('clipSegments examines all counterparts, prefers typed ATV, and handles reversed segment maps', () => {
+  const typed = (videoId, length, musicVideoType) => ({
+    playlistPanelVideoRenderer: {
+      videoId,
+      lengthText: { runs: [{ text: length }] },
+      ...(musicVideoType ? {
+        navigationEndpoint: {
+          watchEndpoint: {
+            watchEndpointMusicSupportedConfigs: {
+              watchEndpointMusicConfig: { musicVideoType },
+            },
+          },
+        },
+      } : {}),
+    },
+  });
+
+  // Multiple counterparts: first has no segmentMap, second is untyped, third is explicitly ATV.
+  const multi = {
+    contents: [{
+      playlistPanelVideoWrapperRenderer: {
+        primaryRenderer: typed('ahenkMock0V', '4:22', 'MUSIC_VIDEO_TYPE_OMV'),
+        counterpart: [
+          { counterpartRenderer: typed('ahenkMock0X', '3:30', 'MUSIC_VIDEO_TYPE_UGC') },
+          {
+            counterpartRenderer: typed('ahenkMock02', '3:34'),
+            segmentMap: { segment: [{ primaryVideoStartTimeMilliseconds: '10000', counterpartVideoStartTimeMilliseconds: '0', durationMilliseconds: '60000' }] },
+          },
+          {
+            counterpartRenderer: typed('ahenkMock01', '3:34', 'MUSIC_VIDEO_TYPE_ATV'),
+            segmentMap: { segment: [{ primaryVideoStartTimeMilliseconds: '41000', counterpartVideoStartTimeMilliseconds: '613', durationMilliseconds: '120000' }] },
+          },
+        ],
+      },
+    }],
+  };
+  assert.deepEqual(C.clipSegments(multi, 'ahenkMock0V'), {
+    videoId: 'ahenkMock0V',
+    songId: 'ahenkMock01',
+    songSeconds: 214,
+    songVideoType: 'MUSIC_VIDEO_TYPE_ATV',
+    segments: [{ video: 41, song: 0.613, duration: 120 }],
+  });
+
+  // Reversed wrapper: primary is ATV song, counterpart[1] is the requested OMV video.
+  const reversed = {
+    contents: [{
+      playlistPanelVideoWrapperRenderer: {
+        primaryRenderer: typed('ahenkMock01', '3:34', 'MUSIC_VIDEO_TYPE_ATV'),
+        counterpart: [
+          {
+            counterpartRenderer: typed('ahenkMock0W', '4:00', 'MUSIC_VIDEO_TYPE_OMV'),
+            segmentMap: { segment: [{ primaryVideoStartTimeMilliseconds: '0', counterpartVideoStartTimeMilliseconds: '5000', durationMilliseconds: '90000' }] },
+          },
+          {
+            counterpartRenderer: typed('ahenkMock0V', '4:22', 'MUSIC_VIDEO_TYPE_OMV'),
+            segmentMap: { segment: [
+              { primaryVideoStartTimeMilliseconds: '613', counterpartVideoStartTimeMilliseconds: '41000', durationMilliseconds: '120000' },
+              { primaryVideoStartTimeMilliseconds: '120613', counterpartVideoStartTimeMilliseconds: '175500', durationMilliseconds: '93000' },
+            ] },
+          },
+        ],
+      },
+    }],
+  };
+  const clip = C.clipSegments(reversed, 'ahenkMock0V');
+  assert.deepEqual(clip, {
+    videoId: 'ahenkMock0V',
+    songId: 'ahenkMock01',
+    songSeconds: 214,
+    direction: 'counterpart',
+    songVideoType: 'MUSIC_VIDEO_TYPE_ATV',
+    segments: [
+      { video: 41, song: 0.613, duration: 120 },
+      { video: 175.5, song: 120.613, duration: 93 },
+    ],
+  });
+  assert.deepEqual(P.result('r15', true, { tabId: 41, clip }).clip, clip);
+  // Requesting the ATV song ID itself must never pair as a music video.
+  assert.equal(C.clipSegments(reversed, 'ahenkMock01'), null);
 });

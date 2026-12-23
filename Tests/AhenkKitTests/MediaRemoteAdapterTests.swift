@@ -101,6 +101,29 @@ struct MediaRemoteAdapterTests {
         #expect(reader.runningProcessCount == 0)
     }
 
+    @Test("Owner changes precede metadata and rediscovery remaps the held WebKit report without the bridge")
+    func rawOwnerChanges() async throws {
+        let search = "com.officecommun.search.webapp.9B7E1C44-2D8F-4A12-8C31-5E9F0A7B2C11"
+        let ownerOnly = #"{"type":"data","payload":{"bundleIdentifier":"com.apple.WebKit.GPU","parentApplicationBundleIdentifier":"\#(search)"}}"#
+        let owners = Recorder<String>()
+        let reader = adapter("printf '%s\\n' '\(ownerOnly)' '\(ownerOnly)' '\(Self.dockLine)'; exec sleep 30")
+        let provider = MediaRemoteProvider(adapter: reader, resolver: {
+            SourceResolver(youtubeMusic: .init(bundleIdentifiers: Set(owners.values)))
+        })
+        let changes = provider.ownerUpdates()
+        let snapshots = provider.snapshots()
+        provider.start()
+        defer { provider.stop() }
+        #expect(await collect(changes, count: 3) == [nil, search, Self.dockOwner])
+        let first = await collect(snapshots, count: 2)
+        let raw = try #require(first.last ?? nil)
+        #expect(raw.bundleIdentifier == Self.dockOwner && raw.track.source != .youtubeMusic)
+        owners.append(Self.dockOwner)
+        provider.refreshMapping()
+        let remapped = await collect(provider.snapshots(), count: 1)
+        #expect((remapped.first ?? nil)?.track.source == .youtubeMusic)
+    }
+
     @Test("Provider commands need a song that supports them")
     func providerCommands() async {
         let scratch = ScratchDirectory()

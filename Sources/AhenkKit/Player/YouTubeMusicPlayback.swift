@@ -23,7 +23,9 @@ public struct YouTubeMusicPlayback: Sendable, Hashable {
         public func allows(bundleIdentifier: String?) -> Bool {
             switch self {
             case .denied: false
-            case .anyBrowser: true
+            case .anyBrowser:
+                // Standalone apps require an explicit, verified grant.
+                bundleIdentifier.map { !$0.hasPrefix(searchWebAppPrefix) && !$0.hasPrefix(safariWebAppPrefix) } ?? true
             case .only(let bundles): bundleIdentifier.map(bundles.contains) ?? false
             }
         }
@@ -44,15 +46,23 @@ public struct YouTubeMusicPlayback: Sendable, Hashable {
         }
     }
 
+    public init(installations: [YouTubeMusicWebApp.Installation]) {
+        self.init(
+            bundleIdentifiers: Set(installations.map(\.identifier)),
+            bridgeBundleIdentifiers: Set(installations.filter { $0.kind == .searchWebApp }.map(\.identifier))
+        )
+    }
+
     public static func isSafariWebAppIdentifier(_ bundleID: String) -> Bool {
-        bundleID.hasPrefix(safariWebAppPrefix) && bundleID.count > safariWebAppPrefix.count
+        bundleID.hasPrefix(safariWebAppPrefix) && UUID(uuidString: String(bundleID.dropFirst(safariWebAppPrefix.count))) != nil
     }
 
     public static func isSearchWebAppIdentifier(_ bundleID: String) -> Bool {
-        bundleID.hasPrefix(searchWebAppPrefix) && bundleID.count > searchWebAppPrefix.count
+        bundleID.hasPrefix(searchWebAppPrefix) && UUID(uuidString: String(bundleID.dropFirst(searchWebAppPrefix.count))) != nil
     }
 
-    private static func isValidBundleIdentifier(_ bundleID: String) -> Bool {
+    /// A discovery hint only. Ownership requires a verified installation.
+    public static func isValidBundleIdentifier(_ bundleID: String) -> Bool {
         isSafariWebAppIdentifier(bundleID) || isSearchWebAppIdentifier(bundleID)
     }
 
@@ -95,9 +105,9 @@ public struct YouTubeMusicPlayback: Sendable, Hashable {
             return id
         }()
 
+        if intent == .captions, activeIsOwned, activeBridgeBundle == nil { return .denied }
         if intent == .captions, pinned || activeIsOwned {
             if let activeBridgeBundle { return .only([activeBridgeBundle]) }
-            if activeIsOwned && !pinned { return .denied }
             return hasBridgeCapableApp ? .only(bridgeBundleIdentifiers) : .denied
         }
 

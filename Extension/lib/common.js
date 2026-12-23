@@ -383,7 +383,7 @@
     // A seek: the position is not where playback would have taken it.
     if (typeof next.position === 'number' && typeof previous.position === 'number') {
       const elapsed = previous.state === 'playing' ? ((now || next.sampledAt) - previous.sampledAt) / 1000 * (previous.rate || 1) : 0;
-      if (Math.abs(previous.position + elapsed - next.position) > 1.5) return true;
+      if (Math.abs(previous.position + elapsed - next.position) > 0.5) return true;
     } else if ((typeof next.position === 'number') !== (typeof previous.position === 'number')) {
       return true;
     }
@@ -418,37 +418,53 @@
    * or a listener the site does not offer the switch to).
    */
   function clipSegments(response, videoId) {
-    const clock = (text) => {
-      const parts = String(text || '').trim().split(':').map(Number);
-      if (parts.length < 2 || parts.length > 3 || parts.some((part) => !Number.isFinite(part) || part < 0)) return undefined;
-      return parts.reduce((total, part) => total * 60 + part, 0);
-    };
+    if (!videoId || youtubeVideoId(videoId) !== videoId) return null;
     const seconds = (value) => {
+      if (typeof value !== 'number' && !(typeof value === 'string' && /^\d+$/.test(value))) return null;
       const number = Number(value);
-      return Number.isFinite(number) && number >= 0 ? number / 1000 : null;
+      return Number.isSafeInteger(number) && number >= 0 ? number / 1000 : null;
     };
+    const type = (item) => musicVideoType(item.navigationEndpoint?.watchEndpoint
+      ?.watchEndpointMusicSupportedConfigs?.watchEndpointMusicConfig || item);
     let found = null;
     let visited = 0;
     (function walk(node) {
-      if (found || !node || typeof node !== 'object' || (visited += 1) > 200000) return;
+      if (!node || typeof node !== 'object' || (visited += 1) > 200000) return;
       const wrapper = node.playlistPanelVideoWrapperRenderer;
-      if (wrapper && typeof wrapper === 'object') {
-        const primary = wrapper.primaryRenderer && wrapper.primaryRenderer.playlistPanelVideoRenderer;
-        const pair = Array.isArray(wrapper.counterpart) ? wrapper.counterpart[0] : null;
-        const other = pair && pair.counterpartRenderer && pair.counterpartRenderer.playlistPanelVideoRenderer;
-        const listed = pair && pair.segmentMap && Array.isArray(pair.segmentMap.segment) ? pair.segmentMap.segment : null;
-        if (primary && other && listed && primary.videoId === videoId && youtubeVideoId(other.videoId) === other.videoId) {
-          const segments = listed
-            .map((segment) => ({
-              video: seconds(segment.primaryVideoStartTimeMilliseconds),
-              song: seconds(segment.counterpartVideoStartTimeMilliseconds),
-              duration: seconds(segment.durationMilliseconds),
-            }))
-            .filter((segment) => segment.video !== null && segment.song !== null && segment.duration > 0)
-            .slice(0, 64);
-          const length = other.lengthText && Array.isArray(other.lengthText.runs) && other.lengthText.runs[0] ? clock(other.lengthText.runs[0].text) : undefined;
-          if (segments.length) found = { videoId, songId: other.videoId, songSeconds: length, segments };
-          return;
+      const primary = wrapper?.primaryRenderer?.playlistPanelVideoRenderer;
+      if (primary && Array.isArray(wrapper.counterpart)) {
+        for (const pair of wrapper.counterpart) {
+          const other = pair?.counterpartRenderer?.playlistPanelVideoRenderer;
+          const listed = pair?.segmentMap?.segment;
+          if (!other || !Array.isArray(listed) || primary.videoId === other.videoId) continue;
+          const reversed = other.videoId === videoId;
+          if (!reversed && primary.videoId !== videoId) continue;
+          const song = reversed ? primary : other;
+          const video = reversed ? other : primary;
+          if (!song.videoId || youtubeVideoId(song.videoId) !== song.videoId) continue;
+          const videoType = type(video);
+          const songType = type(song);
+          if (videoType === 'MUSIC_VIDEO_TYPE_ATV' || (songType && songType !== 'MUSIC_VIDEO_TYPE_ATV')) continue;
+          // Only reverse a wrapper when at least one side carries explicit type evidence
+          // that primary is the audio track or counterpart is a non-ATV video.
+          if (reversed && songType !== 'MUSIC_VIDEO_TYPE_ATV' && !videoType) continue;
+          const segments = [];
+          for (const segment of listed) {
+            const a = seconds(segment?.primaryVideoStartTimeMilliseconds);
+            const b = seconds(segment?.counterpartVideoStartTimeMilliseconds);
+            const duration = seconds(segment?.durationMilliseconds);
+            if (a === null || b === null || !duration) continue;
+            segments.push({ video: reversed ? b : a, song: reversed ? a : b, duration });
+            if (segments.length === 64) break;
+          }
+          if (!segments.length) continue;
+          const songSeconds = parseClock(song.lengthText?.runs?.[0]?.text || song.lengthText?.simpleText) || undefined;
+          // Prefer an explicitly identified audio track to an untyped pair.
+          if (!found || (!found.songVideoType && songType)) {
+            found = { videoId, songId: song.videoId, songSeconds, segments };
+            if (reversed) found.direction = 'counterpart';
+            if (songType) found.songVideoType = songType;
+          }
         }
       }
       if (Array.isArray(node)) for (const child of node) walk(child);

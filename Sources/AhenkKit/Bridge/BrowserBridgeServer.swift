@@ -2,6 +2,12 @@ import Foundation
 import Network
 import os
 
+/// Only an explicit negative pairing answer is a cacheable miss.
+public enum BridgeFailure: Error, Equatable, Sendable {
+    case disconnected, timedOut, tabMissing, noCapability, noPairing, invalidResponse
+    case rejected(String)
+}
+
 /// The local WebSocket server the Ahenk browser extension connects to.
 ///
 /// - Listens on 127.0.0.1 only, on the first free port of a small fixed
@@ -69,8 +75,9 @@ public final class BrowserBridgeServer: BrowserBridge, @unchecked Sendable {
     private var connections: [Int: NWConnection] = [:]
     private var clientPorts: [Int: UInt16] = [:]
     private var nextConnectionID = 1
+    private let requestSession = UUID().uuidString
     private var nextRequestID = 1
-    private var pending: [String: (connection: Int, continuation: CheckedContinuation<BridgeResult?, Never>)] = [:]
+    private var pending: [String: (connection: Int, continuation: CheckedContinuation<Result<BridgeResult, BridgeFailure>, Never>)] = [:]
     private var timer: DispatchSourceTimer?
     private var timerDeadline: Date?
     private var tabContinuations: [UUID: AsyncStream<[BrowserTabReport]>.Continuation] = [:]
@@ -195,13 +202,14 @@ public final class BrowserBridgeServer: BrowserBridge, @unchecked Sendable {
         }
         connections = [:]
         clientPorts = [:]
-        for (_, entry) in pending { entry.continuation.resume(returning: nil) }
+        for (_, entry) in pending { entry.continuation.resume(returning: .failure(.disconnected)) }
         pending = [:]
         timer?.cancel()
         timer = nil
         timerDeadline = nil
         setStatus(newStatus)
         publishTabs()
+        publishSummaries()
     }
 
     // MARK: Connections
@@ -280,7 +288,7 @@ public final class BrowserBridgeServer: BrowserBridge, @unchecked Sendable {
         clientPorts[id] = nil
         for (key, entry) in pending where entry.connection == id {
             pending[key] = nil
-            entry.continuation.resume(returning: nil)
+            entry.continuation.resume(returning: .failure(.disconnected))
         }
         apply(registry.closed(id))
         Self.log.info("Bridge: a browser disconnected (\(connections.count) still connected)")
@@ -311,7 +319,7 @@ public final class BrowserBridgeServer: BrowserBridge, @unchecked Sendable {
             case .result(let result, let id):
                 if let entry = pending[result.id], entry.connection == id {
                     pending[result.id] = nil
-                    entry.continuation.resume(returning: result)
+                    entry.continuation.resume(returning: .success(result))
                 }
             }
         }
@@ -469,32 +477,43 @@ public final class BrowserBridgeServer: BrowserBridge, @unchecked Sendable {
     /// start the browser refuses its page is not answered as done).
     public func send(_ command: PlaybackCommand, toTab tabKey: String) async -> Bool {
         let starts = command == .play || command == .togglePlayPause
-        let timeout = starts ? max(configuration.commandTimeout, Self.wakeTimeout) : configuration.commandTimeout
+        let commandTimeout = queue.sync { configuration.commandTimeout }
+        let timeout = starts ? max(commandTimeout, Self.wakeTimeout) : commandTimeout
         let result = await perform(timeout: timeout) { id -> (Int, BridgeOutbound)? in
             guard let (connection, tabID) = self.registry.locate(tabKey: tabKey) else { return nil }
             return (connection, .command(BridgeCommand(id: id, tabID: tabID, playback: command)))
         }
-        return result?.ok == true
+        return (try? result.get())?.ok == true
     }
 
     /// Asks a tab to play at `rate` times the song's own speed (the sound
     /// effects' speed presets). False when the tab is gone, has no media
     /// element to speed up, or its extension is too old to know the command.
     public func setRate(_ rate: Double, forTab tabKey: String) async -> Bool {
-        let result = await perform(timeout: configuration.commandTimeout) { id -> (Int, BridgeOutbound)? in
+        let result = await perform(timeout: queue.sync { configuration.commandTimeout }) { id -> (Int, BridgeOutbound)? in
             guard let (connection, tabID) = self.registry.locate(tabKey: tabKey) else { return nil }
             return (connection, .command(BridgeCommand(id: id, tabID: tabID, rate: rate)))
         }
-        return result?.ok == true
+        return (try? result.get())?.ok == true
     }
 
     /// Asks a tab for `seconds` of the sound its player holds for the song
     /// it plays, from `from` seconds of it (`BridgeRequest.Kind.sound`).
     /// `nil`: the tab is gone, plays another song, or did not answer.
     public func heldSound(inTab tabKey: String, from: Double, seconds: Double, timeout: TimeInterval = 8) async -> BridgeResult? {
+        try? await heldSoundResult(inTab: tabKey, from: from, seconds: seconds, timeout: timeout).get()
+    }
+
+    /// A reply (including the extension's own error) or a transport failure.
+    /// Supply the snapshot's track ID to reject a song change before dispatch.
+    public func heldSoundResult(
+        inTab tabKey: String, trackID: String? = nil, from: Double, seconds: Double, timeout: TimeInterval = 8
+    ) async -> Result<BridgeResult, BridgeFailure> {
         await perform(timeout: timeout) { id -> (Int, BridgeOutbound)? in
             guard let (connection, tabID) = self.registry.locate(tabKey: tabKey),
                   let report = self.lastReports.first(where: { $0.tabID == tabKey }),
+                  report.connectionID == connection, report.browserTabID == tabID,
+                  trackID == nil || report.snapshot.track.id == trackID,
                   let site = BrowserSite(source: report.site), let track = report.siteTrackID
             else { return nil }
             let song = BridgeSong(title: report.title, artist: report.artist, trackID: track)
@@ -505,26 +524,35 @@ public final class BrowserBridgeServer: BrowserBridge, @unchecked Sendable {
     /// Sends a request to one connection and waits for its answer (`nil`:
     /// no answer in time, or the connection went away).
     public func request(_ make: @escaping @Sendable (String) -> BridgeRequest, on connection: Int, timeout: TimeInterval) async -> BridgeResult? {
-        await perform(timeout: timeout) { id in
-            guard self.connections[connection] != nil else { return nil }
+        try? await requestResult(make, on: connection, timeout: timeout).get()
+    }
+
+    public func requestResult(
+        _ make: @escaping @Sendable (String) -> BridgeRequest, on connection: Int, timeout: TimeInterval
+    ) async -> Result<BridgeResult, BridgeFailure> {
+        await perform(timeout: timeout, missing: .disconnected) { id in
+            guard self.registry.connections[connection]?.isGreeted == true else { return nil }
             return (connection, .request(make(id)))
         }
     }
 
-    private func perform(timeout: TimeInterval, _ build: @escaping @Sendable (String) -> (Int, BridgeOutbound)?) async -> BridgeResult? {
-        await withCheckedContinuation { (continuation: CheckedContinuation<BridgeResult?, Never>) in
+    private func perform(
+        timeout: TimeInterval, missing: BridgeFailure = .tabMissing,
+        _ build: @escaping @Sendable (String) -> (Int, BridgeOutbound)?
+    ) async -> Result<BridgeResult, BridgeFailure> {
+        await withCheckedContinuation { continuation in
             queue.async {
-                let id = "r\(self.nextRequestID)"
+                let id = "\(self.requestSession)-\(self.nextRequestID)"
                 self.nextRequestID += 1
                 guard let (connection, message) = build(id) else {
-                    continuation.resume(returning: nil)
+                    continuation.resume(returning: .failure(missing))
                     return
                 }
                 self.pending[id] = (connection, continuation)
                 self.send(message, to: connection)
                 self.queue.asyncAfter(deadline: .now() + timeout) {
                     guard let entry = self.pending.removeValue(forKey: id) else { return }
-                    entry.continuation.resume(returning: nil)
+                    entry.continuation.resume(returning: .failure(.timedOut))
                 }
             }
         }

@@ -103,6 +103,14 @@ final class NowPlayingServices {
     @ObservationIgnored private var observers: [AnyObject] = []
     @ObservationIgnored private var activation: NSObjectProtocol?
     @ObservationIgnored private var isStarted = false
+    @ObservationIgnored private var discovery: Task<Void, Never>?
+    @ObservationIgnored private var pendingOwners: [String: Int] = [:]
+    @ObservationIgnored private var clipConnection: Int?
+    @ObservationIgnored private var clipInstance: String?
+    @ObservationIgnored private var webAppConnections: Set<Int> = []
+    /// Retry a pending pairing when its tab becomes capable or a verified
+    /// Search Web App connects again. Install with a weak capture.
+    @ObservationIgnored var onClipBridgeAvailable: (@MainActor () -> Void)?
     @ObservationIgnored private let log = AhenkLogger(category: "now-playing")
 
     /// System Settings › Privacy & Security › Automation.
@@ -144,7 +152,7 @@ final class NowPlayingServices {
         self.bridgeServer = bridgeServer
         self.siteLyrics = siteLyrics
         self.browserPlayback = bridgeServer.map { server in
-            BridgePlaybackRouter(server: server, access: { source, intent in
+            BridgePlaybackRouter(server: server, activePlayer: { hub.currentState.activeID }, access: { source, intent in
                 guard source == .youtubeMusic || intent == .captions else { return .anyBrowser }
                 let configuration = hub.configuration
                 return configuration.youtubeMusic.allowedBridgeBundles(
@@ -161,10 +169,7 @@ final class NowPlayingServices {
     /// Every real source. `features` is the audio engine's store.
     static func live(settings: AppSettings, features: any AudioFeatureSource, local: (any LocalPlaybackEngine)? = nil) -> NowPlayingServices {
         let resolver = ResolverBox()
-        let youtubeMusic = YouTubeMusicPlayback(
-            bundleIdentifiers: DockYouTubeMusic.bundleIdentifiers,
-            bridgeBundleIdentifiers: DockYouTubeMusic.bridgeCapableBundleIdentifiers
-        )
+        let youtubeMusic = DockYouTubeMusic.playback(refresh: true)
         resolver.update(SourceResolver(youtubeMusic: youtubeMusic))
         let mediaRemote = AdapterLocator.invocation().map { invocation in
             MediaRemoteProvider(adapter: MediaRemoteAdapter(invocation: invocation), resolver: { resolver.resolver })
@@ -347,11 +352,7 @@ final class NowPlayingServices {
     /// Ahenk becomes active or the user asks to play in YouTube Music.
     func refreshYouTubeMusic(force: Bool = false) {
         guard !isDemo else { return }
-        if force { _ = DockYouTubeMusic.refreshInstallation() }
-        let target = YouTubeMusicPlayback(
-            bundleIdentifiers: DockYouTubeMusic.bundleIdentifiers,
-            bridgeBundleIdentifiers: DockYouTubeMusic.bridgeCapableBundleIdentifiers
-        )
+        let target = DockYouTubeMusic.playback(refresh: force)
         guard target != youtubeMusic else { return }
         var next = hub.configuration
         next.youtubeMusic = target
@@ -359,6 +360,49 @@ final class NowPlayingServices {
         resolver.update(SourceResolver(additionalBrowsers: installedBrowsers, youtubeMusic: target))
         hub.setConfiguration(next)
         mediaRemote?.refreshMapping()
+        updateClipAvailability()
+    }
+
+    /// Coalesce reports from Workspace, the adapter and the socket. A
+    /// newly created app can precede LaunchServices registration. Retry
+    /// only unresolved owners, twice, without polling unrelated apps.
+    private func rediscover(_ bundle: String?, running: Bool? = nil) {
+        guard isStarted, let bundle, YouTubeMusicPlayback.isValidBundleIdentifier(bundle),
+              running != nil || !youtubeMusic.owns(bundle) else { return }
+        if running == false {
+            pendingOwners[bundle] = 0
+        } else if pendingOwners[bundle] == nil || pendingOwners[bundle] == 0 {
+            pendingOwners[bundle] = 2
+        }
+        guard discovery == nil else { return }
+        discovery = Task { [weak self] in
+            var delay = Duration.milliseconds(100)
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: delay) } catch { return }
+                guard let self, self.isStarted, !Task.isCancelled else { return }
+                self.refreshYouTubeMusic(force: true)
+                self.pendingOwners = self.pendingOwners.filter { id, remaining in
+                    remaining > 0 && !self.youtubeMusic.owns(id)
+                }.mapValues { $0 - 1 }
+                if self.pendingOwners.isEmpty {
+                    self.discovery = nil
+                    return
+                }
+                delay = .milliseconds(650)
+            }
+        }
+    }
+
+    private func updateClipAvailability() {
+        guard isStarted, let router = browserPlayback as? BridgePlaybackRouter else { return }
+        let tab = router.clipTab
+        let connections = Set(browsers.filter { youtubeMusic.isBridgeCapable($0.bundleIdentifier) }.map(\.id))
+        let available = tab != nil && (clipInstance != tab?.tabID || clipConnection != tab?.connectionID)
+        let connected = !connections.isSubset(of: webAppConnections)
+        clipInstance = tab?.tabID
+        clipConnection = tab?.connectionID
+        webAppConnections = connections
+        if available || connected { onClipBridgeAvailable?() }
     }
 
     // MARK: Lifecycle
@@ -382,7 +426,9 @@ final class NowPlayingServices {
         let store = recentlyPlayed
         tasks.append(Task { [weak self] in
             for await state in hub.states() {
+                let changed = self?.state.activeID != state.activeID
                 self?.state = state
+                if changed { self?.updateClipAvailability() }
             }
         })
         tasks.append(Task.detached(priority: .utility) {
@@ -400,7 +446,19 @@ final class NowPlayingServices {
                 for await status in spotify.statusUpdates() { self?.statuses[.spotify] = status }
             })
         }
+        if let presence {
+            let changes = presence.changes()
+            tasks.append(Task { [weak self] in
+                for await change in changes {
+                    self?.rediscover(change.bundleIdentifier, running: change.isRunning)
+                }
+            })
+        }
         if let mediaRemote {
+            let owners = mediaRemote.ownerUpdates()
+            tasks.append(Task { [weak self] in
+                for await owner in owners { self?.rediscover(owner) }
+            })
             tasks.append(Task { [weak self] in
                 for await health in mediaRemote.healthUpdates() { self?.adapterHealth = health }
             })
@@ -433,7 +491,7 @@ final class NowPlayingServices {
                 forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.refreshYouTubeMusic()
+                    self?.refreshYouTubeMusic(force: true)
                     self?.refreshPermissions()
                 }
             }
@@ -445,6 +503,13 @@ final class NowPlayingServices {
     func stop() {
         guard isStarted else { return }
         isStarted = false
+        discovery?.cancel()
+        discovery = nil
+        pendingOwners = [:]
+        webAppConnections = []
+        browsers = []
+        clipConnection = nil
+        clipInstance = nil
         tasks.forEach { $0.cancel() }
         tasks = []
         observers = []
@@ -467,7 +532,16 @@ final class NowPlayingServices {
             for await status in server.statusUpdates() { self?.bridgeStatus = status }
         })
         tasks.append(Task { [weak self] in
-            for await browsers in server.summaries() { self?.browsers = browsers }
+            for await browsers in server.summaries() {
+                guard let self, !Task.isCancelled else { return }
+                for browser in browsers where browser.bundleIdentifier != nil {
+                    if !self.browsers.contains(where: { $0.id == browser.id && $0.bundleIdentifier == browser.bundleIdentifier }) {
+                        self.rediscover(browser.bundleIdentifier)
+                    }
+                }
+                self.browsers = browsers
+                self.updateClipAvailability()
+            }
         })
         tasks.append(Task.detached(priority: .utility) {
             for await (tabKey, lyrics) in server.lyricsUpdates() { siteLyrics?.store(lyrics, tabKey: tabKey) }

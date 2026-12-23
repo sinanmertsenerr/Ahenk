@@ -282,7 +282,9 @@ public struct HubCore: Sendable {
         for provider in shadowing {
             let priority = priorities[provider] ?? 0
             for snapshot in reports[provider] ?? [] {
-                guard let app = snapshot.bundleIdentifier else { continue }
+                let player = PlayerID(snapshot: snapshot)
+                guard let app = snapshot.bundleIdentifier, configuration.accepts(player),
+                      !configuration.ignoredSources.contains(player.source) else { continue }
                 var entry = shadows[app] ?? (priority, [])
                 entry.priority = max(entry.priority, priority)
                 entry.snapshots.append(snapshot)
@@ -301,8 +303,26 @@ public struct HubCore: Sendable {
             let priority = priorities[provider] ?? 0
             visible[provider] = snapshots.filter { snapshot in
                 guard let app = snapshot.bundleIdentifier, let shadow = shadows[app], priority < shadow.priority else { return true }
+                // Older extensions refresh a playing clock every 30 s.
+                // A newer system sample must not be hidden indefinitely by
+                // a frozen tab, even when its title never changed.
+                let eligible = shadow.snapshots.filter { tab in
+                    if case .pinned(let source) = configuration.selection,
+                       snapshot.track.source == source, tab.track.source != source { return false }
+                    return !snapshot.isPlaying || (tab.isPlaying && snapshot.timestamp.timeIntervalSince(tab.timestamp) <= 40)
+                }
+                guard !eligible.isEmpty else { return true }
                 if snapshot.track.title.trimmingCharacters(in: .whitespaces).isEmpty { return false }
-                if shadow.snapshots.contains(where: { Self.describesSameSong(snapshot, $0) }) { return false }
+                // A paused tab or a different recording is positive evidence
+                // against a match. Do not even apply the song-change grace.
+                let matches = eligible.filter { Self.describesSameSong(snapshot, $0) }
+                if !matches.isEmpty {
+                    return !matches.contains { tab in
+                        let a = snapshot.track.duration, b = tab.track.duration
+                        return a <= 0 || b <= 0 || abs(a - b) <= 3
+                    }
+                }
+                if shadow.snapshots.contains(where: { Self.describesSameSong(snapshot, $0) }) { return true }
                 let track = snapshot.track
                 let key = "\(provider)|\(app)|" + TrackMatching.metadataKey(title: track.title, artist: track.artist, album: "")
                 let since = unmatchedSince[key] ?? now

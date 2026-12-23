@@ -34,6 +34,8 @@ public final class MediaRemoteProvider: NowPlayingProvider, Sendable {
     private struct State: Sendable {
         var current: NowPlayingSnapshot?
         var lastPayload: AdapterPayload?
+        var owner: String?
+        var ownerContinuations: [UUID: AsyncStream<String?>.Continuation] = [:]
         var artworkAspect: (data: Data, ratio: Double?)?
         var health: AdapterHealth = .stopped
         var continuations: [UUID: AsyncStream<NowPlayingSnapshot?>.Continuation] = [:]
@@ -114,15 +116,37 @@ public final class MediaRemoteProvider: NowPlayingProvider, Sendable {
 
     /// Maps the last payload again (after new browsers were found).
     public func refreshMapping() {
-        guard let payload = state.withLock({ $0.lastPayload }) else { return }
-        apply(payload)
+        apply(nil, remap: true)
     }
 
-    private func apply(_ payload: AdapterPayload?) {
+    /// The raw session owner, including WebKit's parent, even before a
+    /// title arrives. A bundle here is a hint to verify, never proof.
+    public func ownerUpdates() -> AsyncStream<String?> {
+        let key = UUID()
+        let (stream, continuation) = AsyncStream<String?>.makeStream(bufferingPolicy: .bufferingNewest(8))
+        state.withLock {
+            $0.ownerContinuations[key] = continuation
+            continuation.yield($0.owner)
+        }
+        continuation.onTermination = { [weak self] _ in
+            self?.state.withLock { _ = $0.ownerContinuations.removeValue(forKey: key) }
+        }
+        return stream
+    }
+
+    private func apply(_ incoming: AdapterPayload?, remap: Bool = false) {
         let now = clock()
-        let resolver = self.resolver()
-        let (changed, continuations) = state.withLock { state -> (NowPlayingSnapshot??, [AsyncStream<NowPlayingSnapshot?>.Continuation]) in
-            state.lastPayload = payload
+        state.withLock { state in
+            // A remap must never overwrite a newer stream event.
+            if !remap { state.lastPayload = incoming }
+            let payload = state.lastPayload
+            let direct = payload?.bundleIdentifier
+            let owner = direct.map(YouTubeMusicPlayback.isValidBundleIdentifier) == true ? direct : payload?.ownerBundleIdentifier
+            if owner != state.owner {
+                state.owner = owner
+                for continuation in state.ownerContinuations.values { continuation.yield(owner) }
+            }
+            let resolver = self.resolver()
             var ratio: Double?
             if let data = payload?.artworkData {
                 if let cached = state.artworkAspect, cached.data == data {
@@ -139,12 +163,10 @@ public final class MediaRemoteProvider: NowPlayingProvider, Sendable {
             case let (old?, new?): isDifferent = new.differsNoticeably(from: old, at: now)
             default: isDifferent = true
             }
-            guard isDifferent else { return (nil, []) }
+            guard isDifferent else { return }
             state.current = snapshot
-            return (.some(snapshot), Array(state.continuations.values))
+            for continuation in state.continuations.values { continuation.yield(snapshot) }
         }
-        guard let changed else { return }
-        for continuation in continuations { continuation.yield(changed) }
     }
 
     private func setHealth(_ health: AdapterHealth) {

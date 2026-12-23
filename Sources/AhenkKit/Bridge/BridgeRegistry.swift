@@ -226,6 +226,9 @@ public struct BridgeRegistry: Sendable {
             connection.browser = stale.browser
             connection.isIdentified = stale.isIdentified
             effects.append(.close(stale.id, reason: "replaced by a new connection from the same browser"))
+            if stale.isIdentified, !stale.tabs.isEmpty {
+                effects.append(.tabsChanged)
+            }
         }
         connections[id] = connection
         effects.append(.identify(id))

@@ -169,6 +169,7 @@ function opened(socket, port, welcome) {
     }
     send(P.ping());
   }, every);
+  for (const tab of tabs.values()) throughRelay(tab, { kind: 'resync', newSession: true });
   send(P.tabs(reportedTabs()));
 }
 
@@ -210,8 +211,7 @@ function closed(socket) {
   bridge.socket = null;
   bridge.status = 'idle';
   bridge.port = null;
-  // Nobody waits for an answer any more, and the Ahenk that comes counts
-  // its messages from the start again.
+  // Nobody waits for answers from the old session.
   owed.clear();
   for (const job of jobs.values()) clearTimeout(job.timer);
   jobs.clear();
@@ -273,7 +273,7 @@ function fromApp(message) {
 
 function forwardCommand(message) {
   if (!tabs.has(message.tabId)) {
-    send(P.result(message.id, false, { error: 'no such tab' }));
+    send(P.result(message.id, false, { error: 'tab-missing' }));
     return;
   }
   owed.add(message.id);
@@ -403,7 +403,7 @@ async function handOver(tabId, message, woken) {
     return;
   }
   note(`${describe(message)}: tab ${tabId} could not be reached`);
-  if (message.kind === 'command') fromPage({ kind: 'result', id: message.id, ok: false, error: 'no such tab' });
+  if (message.kind === 'command') fromPage({ kind: 'result', id: message.id, ok: false, error: 'tab-missing' });
   else {
     const job = jobs.get(message.id);
     if (job) job.waiting = true;
@@ -496,7 +496,7 @@ async function bringForward(tabId) {
  *  moved on from where it started; without a look into the page, what the
  *  page reports. */
 async function soundRuns(tabId) {
-  const look = await inPage(tabId, () => Array.from(document.querySelectorAll('video, audio')).some((media) => !media.paused && media.readyState >= 2 && media.currentTime > 0.25));
+  const look = await inPage(tabId, () => Array.from(document.querySelectorAll('video, audio')).some((media) => !media.paused && media.readyState >= 3 && media.currentTime > 0.25));
   if (look) return look.value === true;
   const tab = tabs.get(tabId);
   return !!(tab && tab.state && tab.state.state === 'playing' && Date.now() - (tab.soundAskedAt || 0) > 3000);
@@ -547,7 +547,12 @@ function bestTab(site) {
 
 async function startJob(message) {
   const request = { request: message.request, site: message.site, song: message.song, playlistId: message.playlistId, playlistUrl: message.playlistUrl, index: message.index, volume: message.volume, from: message.from, seconds: message.seconds, videoId: message.videoId };
-  let tabId = Number.isInteger(message.tabId) && tabs.has(message.tabId) ? message.tabId : bestTab(message.site);
+  const specified = message.tabId != null;
+  const tabId = specified ? message.tabId : bestTab(message.site);
+  if (specified && (!Number.isInteger(tabId) || tabs.get(tabId)?.site !== message.site)) {
+    send(P.result(message.id, false, { outcome: 'failed', error: 'tab-missing' }));
+    return;
+  }
   const job = { id: message.id, request, tabId, phase: 1, waiting: false, timer: null };
   jobs.set(job.id, job);
   job.timer = setTimeout(() => finishJob(job.id, { ok: false, outcome: 'failed', error: 'timed out' }), JOB_TIMEOUT);
@@ -624,8 +629,8 @@ async function quietTab(site) {
 
 function dispatchJob(job) {
   const tab = tabs.get(job.tabId);
-  if (!tab || !tab.port) {
-    job.waiting = true;
+  if (!tab || tab.site !== job.request.site || !tab.port) {
+    finishJob(job.id, { ok: false, outcome: 'failed', error: 'tab-missing' });
     return;
   }
   job.waiting = false;
@@ -654,13 +659,13 @@ function wireState(tabId, tab) {
 
 function removeTab(tabId) {
   for (const job of Array.from(jobs.values())) {
-    if (job.tabId === tabId) finishJob(job.id, { ok: false, outcome: 'failed', error: 'the tab closed' });
+    if (job.tabId === tabId) finishJob(job.id, { ok: false, outcome: 'failed', error: 'tab-missing' });
   }
   const waiting = waking.get(tabId);
   if (waiting) {
     clearTimeout(waiting.timer);
     waking.delete(tabId);
-    fromPage({ kind: 'result', id: waiting.message.id, ok: false, error: 'the tab closed' });
+    fromPage({ kind: 'result', id: waiting.message.id, ok: false, error: 'tab-missing' });
   }
   const tab = tabs.get(tabId);
   if (!tab) return;

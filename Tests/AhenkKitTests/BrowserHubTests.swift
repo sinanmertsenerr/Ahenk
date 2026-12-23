@@ -48,6 +48,42 @@ struct BrowserHubTests {
         #expect(hub.state.players.count == 1)
     }
 
+    @Test("A playing system clock survives paused, frozen, ignored or different-length tabs immediately")
+    func cannotShadowPlaying() {
+        let song = "Harbor Lights"
+        let system = guess(song)
+        let id = PlayerID(snapshot: system)
+        for stale in [tab("p/1", song, playing: false), tab("p/2", "Other", playing: false), tab("p/3", song, at: t0 - 90)] {
+            var hub = core()
+            hub.ingest([stale], from: "browser", now: t0)
+            hub.ingest([system], from: "mediaremote", now: t0 + 1)
+            #expect(hub.state.activeID == id)
+        }
+        var hub = core(.init(ignoredSources: [.youtubeMusic]))
+        hub.ingest([tab("p/1", song)], from: "browser", now: t0)
+        hub.ingest([system], from: "mediaremote", now: t0)
+        #expect(hub.state.activeID == id)
+        hub.setConfiguration(.init(), now: t0)
+        var version = system
+        version.track.duration = 190
+        hub.ingest([version], from: "mediaremote", now: t0 + 1)
+        #expect(hub.state.activeID == id)
+        version.track.duration = 212
+        hub.ingest([version], from: "mediaremote", now: t0 + 2)
+        #expect(hub.state.players.map(\.id.instance) == ["p/1"])
+    }
+
+    @Test("A Safari tab cannot shadow a pinned Safari Dock player")
+    func ineligibleTab() {
+        let bundle = "com.apple.Safari.WebApp.ED5C1DEE-C38C-4AAA-B6AC-01B760144108"
+        var hub = core(.init(selection: .pinned(.youtubeMusic), youtubeMusic: .init(bundleIdentifiers: [bundle])))
+        var system = guess("Harbor Lights", browser: bundle)
+        system.track.source = .youtubeMusic
+        hub.ingest([tab("p/1", "Harbor Lights", browser: bundle)], from: "browser", now: t0)
+        hub.ingest([system], from: "mediaremote", now: t0)
+        #expect(hub.state.activeID == PlayerID(snapshot: system))
+    }
+
     @Test("Another browser's player is never hidden")
     func otherBrowser() {
         var hub = core()
@@ -59,13 +95,13 @@ struct BrowserHubTests {
     @Test("A different song in the same browser shows up after a grace (a site the extension does not know)")
     func unmatchedGuess() {
         var hub = core(HubConfiguration(conflictDelay: 3))
-        hub.ingest([tab("p/1", "Velvet Harbor Lights", playing: false)], from: "browser", now: t0)
+        hub.ingest([tab("p/1", "Velvet Harbor Lights")], from: "browser", now: t0)
         hub.ingest([guess("Lecture on tides", artist: "Open Course")], from: "mediaremote", now: t0 + 1)
         #expect(hub.state.players.count == 1, "hidden while the two sides may still be catching up")
         #expect(hub.nextDeadline == t0 + 1 + HubCore.shadowGrace)
         hub.tick(now: t0 + 1 + HubCore.shadowGrace)
         #expect(hub.state.players.count == 2)
-        #expect(hub.state.activeID?.source == .otherApp, "it plays; the paused tab does not")
+        #expect(hub.state.activeID?.source == .otherApp, "the newly confirmed player started most recently")
         hub.tick(now: t0 + 30)
         #expect(hub.state.players.count == 2, "stays visible")
         #expect(hub.nextDeadline == nil, "nothing left to wait for (no busy timer)")

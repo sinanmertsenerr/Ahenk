@@ -24,8 +24,15 @@ public enum BrowserPlaybackPolicy {
     /// one that started most recently… or simply the first reported); else
     /// the one the user looked at last (the selected tab of a window first);
     /// else any.
-    public static func tab(for site: MusicSource, among tabs: [BrowserTabReport]) -> BrowserTabReport? {
-        let candidates = tabs.filter { $0.site == site && $0.browserTabID != nil && $0.connectionID != nil }
+    public static func tab(
+        for site: MusicSource, among tabs: [BrowserTabReport], active: PlayerID? = nil
+    ) -> BrowserTabReport? {
+        let candidates = tabs.filter { tab in
+            guard tab.site == site, tab.browserTabID != nil, tab.connectionID != nil else { return false }
+            guard let active, active.source == site else { return true }
+            if let bundle = active.bundleIdentifier, bundle != tab.browserBundleIdentifier { return false }
+            return active.instance == nil || active.instance == tab.tabID
+        }
         if let playing = candidates.filter(\.isPlaying).max(by: { $0.sampledAt < $1.sampledAt }) { return playing }
         return candidates.max { a, b in
             if a.isActiveTab != b.isActiveTab { return !a.isActiveTab }
@@ -39,13 +46,16 @@ public enum BrowserPlaybackPolicy {
     /// Where to ask for `site`. Without a tab of the site, the browser the
     /// user used last opens one: the connection with the most recently
     /// active tab of any site, else the newest connection.
-    public static func route(for site: MusicSource, tabs: [BrowserTabReport], connections: [Int]) -> Route {
+    public static func route(
+        for site: MusicSource, tabs: [BrowserTabReport], connections: [Int], active: PlayerID? = nil
+    ) -> Route {
         guard !connections.isEmpty else { return .noExtension }
-        if let tab = tab(for: site, among: tabs), let connection = tab.connectionID, let tabID = tab.browserTabID {
+        let connected = tabs.filter { $0.connectionID.map(connections.contains) == true }
+        if let tab = tab(for: site, among: connected, active: active), let connection = tab.connectionID, let tabID = tab.browserTabID {
             return .tab(connection: connection, tabID: tabID)
         }
-        let recent = tabs
-            .filter { $0.connectionID.map(connections.contains) ?? false }
+        if active?.source == site, active?.instance != nil { return .noExtension }
+        let recent = connected
             .max { ($0.lastActive ?? $0.sampledAt) < ($1.lastActive ?? $1.sampledAt) }
         return .newTab(connection: recent?.connectionID ?? connections.max() ?? connections[0])
     }

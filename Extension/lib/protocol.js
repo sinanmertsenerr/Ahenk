@@ -153,7 +153,11 @@
       .filter((segment) => segment.video !== undefined && segment.song !== undefined && segment.duration > 0)
       .slice(0, 64);
     if (!segments.length || !str(value.videoId, 20)) return undefined;
-    return compact({ videoId: str(value.videoId, 20), songId: str(value.songId, 20), songSeconds: finite(value.songSeconds, 0), segments });
+    return compact({
+      videoId: str(value.videoId, 20), songId: str(value.songId, 20), songSeconds: finite(value.songSeconds, 0), segments,
+      direction: ['primary', 'counterpart'].includes(value.direction) ? value.direction : undefined,
+      songVideoType: value.songVideoType === 'MUSIC_VIDEO_TYPE_ATV' ? value.songVideoType : undefined,
+    });
   }
 
   /** A video's captions as lines of words (`{start, end, text, words}`),

@@ -96,10 +96,25 @@
     if (!player) return null;
     const state = player.getPlayerState();
     const duration = Number(player.getDuration && player.getDuration());
+    const data = (player.getVideoData && player.getVideoData()) || {};
+    const details = ytResponse()?.videoDetails || {};
+    const videoId = C.youtubeVideoId(data.video_id) || C.youtubeVideoId(details.videoId);
+    const responseId = C.youtubeVideoId(details.videoId);
+    const length = Number(details.lengthSeconds);
+    const idMismatch = !ytIsAd() && !!(videoId && responseId && responseId !== videoId);
+    const durationMismatch = !ytIsAd() && length > 0 && duration > 0 && !details.isLiveContent && Math.abs(length - duration) > 2;
     return {
       position: Number(player.getCurrentTime && player.getCurrentTime()),
       duration: Number.isFinite(duration) && duration > 0 ? duration : undefined,
-      playing: state === 1 || state === 3,
+      playing: state === 1,
+      buffering: state === 3,
+      videoId,
+      title: data.title || details.title,
+      author: data.author || details.author,
+      // During a transition the response (including musicVideoType)
+      // and the timeline can belong to different recordings.
+      idMismatch,
+      transitioning: idMismatch || durationMismatch,
       known: state !== -1 && state !== 5,
     };
   }
@@ -189,7 +204,8 @@
      *  on the page changes and nothing plays. */
     async clip(videoId) {
       const manager = this.network();
-      if (!manager || C.youtubeVideoId(videoId) !== videoId) return null;
+      if (!manager) throw new Error('no-capability');
+      if (!videoId || C.youtubeVideoId(videoId) !== videoId) throw new Error('invalid-video-id');
       const answer = await manager.fetch('/next', {
         videoId,
         playlistId: 'RDAMVM' + videoId,
@@ -198,6 +214,7 @@
         tunerSettingValue: 'AUTOMIX_SETTING_NORMAL',
         watchEndpointMusicSupportedConfigs: { watchEndpointMusicConfig: { hasPersistentPlaylistPanel: true, musicVideoType: 'MUSIC_VIDEO_TYPE_OMV' } },
       });
+      if (!answer || answer.error || !answer.contents) throw new Error('invalid-pairing-response');
       return C.clipSegments(answer, videoId);
     },
     /** Player data (including caption tracks) for any video `videoId`, asked
@@ -216,6 +233,9 @@
     musicVideoType() {
       if (ytIsAd()) return undefined;
       const details = (ytResponse() || {}).videoDetails || {};
+      const current = ytVideoID();
+      const responseId = C.youtubeVideoId(details.videoId);
+      if (current && responseId && responseId !== current) return undefined;
       return C.musicVideoType({ musicVideoType: details.musicVideoType });
     },
     likeRenderer() {
@@ -385,6 +405,9 @@
     musicVideoType() {
       if (ytIsAd()) return undefined;
       const details = (ytResponse() || {}).videoDetails || {};
+      const current = ytVideoID();
+      const responseId = C.youtubeVideoId(details.videoId);
+      if (current && responseId && responseId !== current) return undefined;
       const player = ytPlayer();
       const data = player && player.getVideoData ? player.getVideoData() : {};
       return C.musicVideoType({ musicVideoType: details.musicVideoType, author: data.author || details.author });

@@ -328,11 +328,9 @@ extension AdapterPayload {
     static func inferredYouTubeMusicVideoKind(
         title: String, album: String, artworkAspectRatio: Double?, mediaType: String?
     ) -> SongVideoKind? {
-        if !album.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .artTrack }
         if let mediaType, mediaType.localizedCaseInsensitiveContains("video") { return .officialVideo }
         if let ratio = artworkAspectRatio, ratio.isFinite, ratio > 0 {
             if ratio > 1.25 { return .officialVideo }
-            if abs(ratio - 1) <= 0.15 { return .artTrack }
         }
         let lower = " " + TrackMatching.normalized(title) + " "
         let markers = [
@@ -340,6 +338,8 @@ extension AdapterPayload {
             "official lyric video", "lyric video", "official clip", "resmi klip", "resmi video",
         ]
         if markers.contains(where: { lower.contains(" " + $0 + " ") }) { return .officialVideo }
+        if !album.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .artTrack }
+        if let ratio = artworkAspectRatio, abs(ratio - 1) <= 0.15 { return .artTrack }
         return nil
     }
 

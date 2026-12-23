@@ -555,21 +555,33 @@ public struct BridgeClip: Codable, Equatable, Sendable {
     /// and that song's length when the site said it.
     public var songID: String?
     public var songSeconds: Double?
+    /// Which renderer identified the requested video. Segment clocks
+    /// are already normalized to video/song order in either direction.
+    public enum Direction: String, Codable, Sendable { case primary, counterpart }
+    public var direction: Direction?
+    public var songVideoType: String?
     public var segments: [Segment]
 
-    public init(videoID: String, songID: String? = nil, songSeconds: Double? = nil, segments: [Segment]) {
+    public init(
+        videoID: String, songID: String? = nil, songSeconds: Double? = nil,
+        direction: Direction? = nil, songVideoType: String? = nil, segments: [Segment]
+    ) {
         self.videoID = videoID
         self.songID = songID
         self.songSeconds = songSeconds
+        self.direction = direction
+        self.songVideoType = songVideoType
         self.segments = segments
     }
 
-    enum CodingKeys: String, CodingKey { case videoID = "videoId", songID = "songId", songSeconds, segments }
+    enum CodingKeys: String, CodingKey { case videoID = "videoId", songID = "songId", songSeconds, segments, direction, songVideoType }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         videoID = c.lenient(.videoID, "")
         songID = c.lenientOptional(.songID)
+        direction = c.lenientOptional(.direction)
+        songVideoType = c.lenientOptional(.songVideoType)
         songSeconds = (c.lenientOptional(.songSeconds) as Double?).flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
         segments = c.lenientArray(.segments, []).filter { segment in
             [segment.video, segment.song, segment.duration].allSatisfy(\.isFinite) && segment.video >= 0 && segment.song >= 0 && segment.duration > 0

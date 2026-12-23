@@ -110,6 +110,33 @@ struct YouTubeMusicPlaybackTests {
         #expect(typed.contentKind == .music && typed.songVideoKind == .officialVideo && typed.isMusicVideo)
     }
 
+    @Test("Video evidence takes precedence over an album and square artwork")
+    func videoAlbum() {
+        var payload = AdapterPayload(bundleIdentifier: appID, title: title, artist: artist, album: "Still Water")
+        #expect(payload.snapshot(resolver: resolver, artworkAspectRatio: 1.78, now: now)?.songVideoKind == .officialVideo)
+        payload.mediaType = "Video"
+        #expect(payload.snapshot(resolver: resolver, artworkAspectRatio: 1, now: now)?.songVideoKind == .officialVideo)
+        payload.mediaType = nil
+        payload.title = "\(title) (Official Video)"
+        #expect(payload.snapshot(resolver: resolver, artworkAspectRatio: 1, now: now)?.songVideoKind == .officialVideo)
+    }
+
+    @Test("Discovery replaces both owner sets in one snapshot, including a migration while registration is pending")
+    func migration() {
+        let url = URL(fileURLWithPath: "/Applications/Music.app")
+        let safari = YouTubeMusicWebApp.Installation(url: url, identifier: appID)
+        let search = YouTubeMusicWebApp.Installation(url: url, identifier: searchAppID, kind: .searchWebApp)
+        var current = YouTubeMusicPlayback(installations: [safari])
+        #expect(current.bundleIdentifiers == [appID] && current.bridgeBundleIdentifiers.isEmpty)
+        current = YouTubeMusicPlayback(installations: [])
+        #expect(!current.installed && !current.hasBridgeCapableApp)
+        current = YouTubeMusicPlayback(installations: [search])
+        #expect(current.bundleIdentifiers == [searchAppID] && current.bridgeBundleIdentifiers == [searchAppID])
+        #expect(!YouTubeMusicPlayback.isValidBundleIdentifier(searchAppID + ".helper"))
+        #expect(!YouTubeMusicPlayback.isValidBundleIdentifier("com.apple.Safari.WebApp.fake"))
+        #expect(!YouTubeMusicPlayback.BridgeAccess.anyBrowser.allows(bundleIdentifier: searchAppID))
+    }
+
     @Test("Continue Playing recovers old generic entries without modifying another app's history")
     func history() {
         let track = Track(id: "mr:81234567", source: .otherApp, title: title, artist: artist + " - Topic")
