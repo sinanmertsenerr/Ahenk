@@ -142,7 +142,13 @@ struct SongClipTests {
         other.id = "https://music.youtube.com/watch?v=ahenkMock02"
         #expect(maps.known(videoID: "ahenkMock03", track: other) == nil)
         other.id = "https://youtu.be/ahenkMock01"
+        other.duration += 2
+        other.title += " (feat. North)"
         #expect(maps.known(videoID: "ahenkMock03", track: other) == .map(intro))
+        other.id = "meta:unknown"
+        #expect(maps.known(videoID: "ahenkMock03", track: other) == .map(intro))
+        other.duration += 36
+        #expect(maps.known(videoID: "ahenkMock03", track: other) == nil)
     }
 
     @Test("A map once known is kept; one that could not be told is tried again after a few days")

@@ -78,6 +78,18 @@ struct LyricsAutoSyncTests {
         #expect(odd.sampleRate == 44_100 / 3 || odd.sampleRate == 44_100)
     }
 
+    @Test("An instrumental intro waits for the first usable lyric with room for clock jitter")
+    func instrumentalIntro() throws {
+        let starts = (0..<8).map { 15.65 + Double($0) * 3.5 }
+        let delay = LyricsSyncPlan.waitBeforeWindow(starts: starts, from: 0)
+        #expect(delay > 12 && delay < 13)
+        let start = delay + 0.25
+        #expect(LyricsSyncPlan.waitBeforeWindow(starts: starts, from: start) == 0)
+        let duration = try #require(LyricsSyncPlan.window(starts: starts, from: start, songEnd: 180))
+        #expect(LyricsSyncPlan.offsets(starts: starts, windowStart: start, duration: duration).count >= LyricsSyncPlan.minimumLines)
+        #expect(LyricsSyncPlan.waitBeforeWindow(starts: starts, from: 38) == 0)
+    }
+
     @Test("Windows hold enough lines with room on both sides, and stop before the song ends")
     func plan() throws {
         let starts = stride(from: 4.0, through: 80, by: 4).map { $0 }

@@ -540,6 +540,40 @@ struct YouTubeMusicPlaybackTests {
         #expect(both.allowedBridgeBundles(for: .youtubeMusic, intent: .pick, active: safariDock, pinned: false) == .only([searchAppID]))
     }
 
+    @Test("A loading Search track stays selected across stale playing flags and recovers if the bridge freezes")
+    func searchTransition() {
+        var hub = HubCore(configuration: .init(youtubeMusic: .init(bundleIdentifiers: [searchAppID])),
+                          priorities: ["mediaremote": 10, "browser": 20])
+        hub.setShadowing(true, for: "browser")
+        let first = snapshot(owner: searchAppID, tab: "webapp/1")
+        hub.ingest([first], from: "browser", now: now)
+        var next = first
+        next.track.id = "https://music.youtube.com/watch?v=YTmusic_Id2"
+        next.track.title = "Next recording"
+        next.setPlaying(false, at: now + 1)
+        next.isPositionKnown = false
+        hub.ingest([next], from: "browser", now: now + 1)
+        var system = snapshot(owner: searchAppID)
+        system.timestamp = now + 1.1
+        hub.ingest([system], from: "mediaremote", now: now + 1.1)
+        #expect(hub.state.players.map(\.snapshot.track.title) == [next.track.title])
+        #expect(hub.state.activeSnapshot?.isPlaying == false)
+        system.track = next.track
+        system.timestamp = now + 1.2
+        hub.ingest([system], from: "mediaremote", now: now + 1.2)
+        #expect(hub.state.activeID == PlayerID(snapshot: next))
+        #expect(hub.nextDeadline == now + 1.2 + HubCore.shadowGrace)
+        var frozen = hub
+        frozen.tick(now: now + 1.3 + HubCore.shadowGrace)
+        #expect(frozen.state.activeID == PlayerID(snapshot: system))
+        #expect(frozen.nextDeadline == nil)
+        next.isPositionKnown = true
+        next.setPlaying(true, at: now + 1.3)
+        hub.ingest([next], from: "browser", now: now + 1.3)
+        #expect(hub.state.players.map(\.id) == [PlayerID(snapshot: next)])
+        #expect(hub.nextDeadline == nil)
+    }
+
     @Test("Search Web App extension cleanly shadows its own MediaRemote snapshot without shadowing regular browsers")
     func searchWebAppHubShadowingAndQueue() throws {
         let searchOnly = YouTubeMusicPlayback(bundleIdentifiers: [searchAppID])

@@ -121,6 +121,13 @@
   let transitionSince = 0;
   let transitionTrackId = null;
   let transitioning = false;
+  let loadingTrack = null;
+
+  // The Music bar can keep a featured-artist credit that getVideoData
+  // omits. Keep version qualifiers (live, remix, etc.) significant.
+  function titleKey(title) {
+    return C.normalize(String(title || '').replace(/\s*[(\[]\s*(?:feat\.?|ft\.?|featuring)\s+[^)\]]+[)\]]\s*$/i, ''));
+  }
 
   function read() {
     transitioning = false;
@@ -158,13 +165,15 @@
       // The bar and MediaSession update independently of the player. Never
       // fill a new player's album, artwork or artist from the previous song.
       const title = timing?.title;
-      if (title && own && C.normalize(own.title) !== C.normalize(title)) own = null;
+      if (title && own && titleKey(own.title) !== titleKey(title)) own = null;
       const expected = title || own?.title;
-      if (session && expected && C.normalize(session.title) !== C.normalize(expected)) session = null;
+      if (session && expected && titleKey(session.title) !== titleKey(expected)) session = null;
       if (!own && title) own = { title, artist: C.cleanYouTubeArtist(timing.author), album: '' };
       if (trackId && previousVideo && previousVideo.id !== trackId) {
-        if (session && C.normalize(session.title) === C.normalize(previousVideo.title)) session = null;
-        if (!title && own && C.normalize(own.title) === C.normalize(previousVideo.title)) own = null;
+        if (session && titleKey(session.title) === titleKey(previousVideo.title)) session = null;
+        if (own && titleKey(own.title) === titleKey(previousVideo.title)) {
+          own = title ? { title, artist: C.cleanYouTubeArtist(timing.author), album: '' } : null;
+        }
         if (!session && !own) {
           if (!transitionSince || transitionTrackId !== trackId) {
             transitionSince = now;
@@ -196,6 +205,18 @@
     const stalled = timing?.buffering || (element && (!isYouTube || element.isConnected)
       && (element.readyState < 2 || element.seeking || (element.readyState < 3 && hooks.state.stalled?.has(element))));
     if (stalled) playing = false;
+    // A new id often spends only one poll in buffering. Coalesce that
+    // transition without delaying a pause or a seek on the current song.
+    if (site === 'youtubeMusic' && last?.state === 'playing' && last.trackId && trackId
+        && trackId !== last.trackId && timing?.buffering && !timing.ad && !timing.transitioning) {
+      if (loadingTrack?.id !== trackId) loadingTrack = { id: trackId, since: now };
+      if (now - loadingTrack.since < 250) {
+        transitioning = true;
+        return null;
+      }
+    } else {
+      loadingTrack = null;
+    }
     const matchesDuration = element && Number.isFinite(element.duration) && element.duration > 0
       && (!timing?.duration || Math.abs(element.duration - timing.duration) <= 2.5);
     if (isYouTube && timing) {

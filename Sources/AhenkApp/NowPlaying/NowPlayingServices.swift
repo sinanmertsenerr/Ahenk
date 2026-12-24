@@ -97,7 +97,7 @@ final class NowPlayingServices {
     @ObservationIgnored private let resolver: ResolverBox
     @ObservationIgnored let storefront: StorefrontBox
     @ObservationIgnored private let diskCache: ArtworkDiskCache?
-    @ObservationIgnored private let catalogCache: CatalogCache?
+    @ObservationIgnored let catalogCache: CatalogCache?
     @ObservationIgnored private var bridge: MusicNotificationBridge?
     @ObservationIgnored private var tasks: [Task<Void, Never>] = []
     @ObservationIgnored private var observers: [AnyObject] = []

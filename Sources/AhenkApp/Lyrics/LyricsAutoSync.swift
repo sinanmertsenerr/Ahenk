@@ -47,6 +47,8 @@ final class LyricsAutoSync {
     private var isMeasuring = false
     private var context: Context?
     private var watchdog: DispatchWorkItem?
+    private var windowWake: DispatchWorkItem?
+    private var awaitingTap = false
     private var observers: [AnyObject] = []
     private var isStarted = false
     /// True while something else has the audio (lyric alignment).
@@ -183,6 +185,8 @@ final class LyricsAutoSync {
 
     func stop() {
         isStarted = false
+        windowWake?.cancel()
+        windowWake = nil
         observers = []
         cancel("stopped")
         stopReading()
@@ -209,7 +213,9 @@ final class LyricsAutoSync {
     /// Starts a window when everything allows one; stops one that no
     /// longer can finish.
     private func evaluate() {
-        guard isStarted else { return }
+        guard isStarted, !awaitingTap else { return }
+        windowWake?.cancel()
+        windowWake = nil
         if let context, context.tapGeneration != audio.tapGeneration { cancel("tap rebuilt") }
         guard settings.lyrics.autoSync, lyrics.phase == .synced, let synced = lyrics.lyrics, let query = lyrics.query,
               lyrics.timingAuthority.allowsAutomaticCorrection, lyrics.manualOffset == nil, lyrics.autoOffset == nil,
@@ -267,6 +273,13 @@ final class LyricsAutoSync {
         }
         // The onsets wait while whisper reads.
         guard !isRecognizing, !session.isFinished else { return }
+        let wait = LyricsSyncPlan.waitBeforeWindow(starts: starts, from: position)
+        if wait > 0 {
+            let wake = DispatchWorkItem { [weak self] in self?.evaluate() }
+            windowWake = wake
+            DispatchQueue.main.asyncAfter(deadline: .now() + wait / snapshot.playbackRate, execute: wake)
+            return
+        }
         guard let seconds = LyricsSyncPlan.window(starts: starts, from: position, songEnd: snapshot.track.duration > 0 ? snapshot.track.duration : nil) else {
             return
         }
@@ -317,7 +330,12 @@ final class LyricsAutoSync {
         guard capture === self.capture, let context else { return }
         guard audio.tapGeneration == context.tapGeneration else { discard("tap rebuilt"); return }
         guard !capture.hasDiscontinuity, let start = capture.startHostTime, !capture.samples.isEmpty else {
-            discard("PCM discontinuity")
+            awaitingTap = true
+            cancel("PCM discontinuity")
+            audio.afterPendingChanges { [weak self] in
+                self?.awaitingTap = false
+                self?.evaluate()
+            }
             return
         }
         // Recheck before dispatch. A callback can precede the change observer.
@@ -356,7 +374,7 @@ final class LyricsAutoSync {
         let beat = LyricsSyncSession.beatPeriod(bpm: features.bpm, confidence: features.tempoConfidence)
         isMeasuring = true
         work.async { [weak self] in
-            let diagnostics = LyricsSyncSession.measure(samples, sampleRate: rate, starts: starts, position: position, beatPeriod: beat)
+            let diagnostics = LyricsSyncSession.measure(samples, sampleRate: rate, starts: starts, position: position + slip / 2, beatPeriod: beat)
             DispatchQueue.main.async {
                 self?.measured(diagnostics, context: context)
             }

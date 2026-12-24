@@ -141,6 +141,12 @@ final class AudioCaptureController: @unchecked Sendable {
         analysis.async { [pipeline] in pipeline.lyricsCapture = capture }
     }
 
+    /// A pump interruption can beat the status update of the tap rebuild
+    /// that caused it. Queue retries behind that update on the main queue.
+    func afterPendingChanges(_ completion: @escaping @MainActor @Sendable () -> Void) {
+        control.async { DispatchQueue.main.async(execute: completion) }
+    }
+
     /// Where the song falls in its clip listens along (`nil` stops), on its
     /// own window, beside the lyrics sync.
     func setClipCapture(_ capture: LyricsSyncCapture?) {
@@ -271,7 +277,15 @@ final class AudioCaptureController: @unchecked Sendable {
                 return
             }
             policy.noteResolved(now: now)
-            if let built, built.request == .app(target), built.scope == scope, wantsEffects == builtForEffects { return }
+            // A browser and its audio helper can report different PIDs
+            // while resolving to exactly the same Core Audio objects.
+            if let built, case .app(let previous) = built.request, built.scope == scope,
+               previous == target || (target.bundleIdentifier != nil && previous.bundleIdentifier == target.bundleIdentifier),
+               SoundEffectTapRule.wantsMute(request: .app(target), tapsProcesses: true, effectsFor: effects?.target) == builtForEffects {
+                self.built = (.app(target), scope)
+                analysisTarget = target
+                return
+            }
             build(.app(target), scope: scope, now: now)
         case .everything(let target):
             let scope = TapScope.everythingExcept(ahenkObjects())

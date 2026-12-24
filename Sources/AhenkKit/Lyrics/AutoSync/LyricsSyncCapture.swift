@@ -118,6 +118,15 @@ public enum LyricsSyncPlan {
     /// reaches this far in both directions.
     public static let margin = LyricOffsetEstimator.maximumLagSeconds + 0.5
 
+    /// Leave room for scheduling jitter and clock corrections before the
+    /// first usable line. Avoid spending a window on an instrumental intro.
+    public static func waitBeforeWindow(starts: [Double], from position: Double) -> Double {
+        let ahead = starts.filter { $0 >= position + margin }
+        guard ahead.count >= minimumLines, let first = ahead.min() else { return 0 }
+        let wait = first - position - margin - 0.5
+        return wait > 1 ? wait : 0
+    }
+
     /// Seconds to listen from `position` so that enough line starts fall
     /// inside with room for the lag search; nil when the rest of the song
     /// has too few lines (or the window would run past its end).

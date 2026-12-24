@@ -142,6 +142,10 @@ final class AudioTapEngine {
         controller.setLyricsCapture(capture)
     }
 
+    func afterPendingChanges(_ completion: @escaping @MainActor @Sendable () -> Void) {
+        controller.afterPendingChanges(completion)
+    }
+
     /// Ends a lyrics capture early; `completion` runs on the main thread
     /// once the analysis no longer writes to it.
     func stopListening(forLyrics completion: @escaping @MainActor () -> Void) {

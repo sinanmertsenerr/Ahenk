@@ -22,6 +22,8 @@ final class YouTubeMediaView: WallpaperMediaView {
     private let videoID: String
     private let origin: URL
     private var start: TimeInterval
+    private var pageReady = false
+    private var queuedStart: TimeInterval?
     private var loops: Bool
     private var plan: WallpaperPowerPlan
     /// The wallpaper runs under whatever covers it; the player's clip is
@@ -43,6 +45,7 @@ final class YouTubeMediaView: WallpaperMediaView {
     var corrections: Int { clockDriver.corrections }
     var needsReacquisition: Bool { clockDriver.tracking.needsReacquisition }
     private var playStartLead = 0.05
+    private var lastSeekKind = "none"
     private var clockDriver = VideoSync.ClockDriver()
     private var lastPlayerState: YouTubeEmbed.PlayerState?
     private var isVideoElementBuffering = false
@@ -482,6 +485,13 @@ final class YouTubeMediaView: WallpaperMediaView {
     override func seek(to seconds: TimeInterval) {
         guard seconds.isFinite else { return }
         start = max(0, seconds)
+        // The top-level document may not even have installed window.ahenk
+        // when a pairing arrives. Keep only the most recent destination.
+        guard pageReady else {
+            queuedStart = start
+            return
+        }
+        lastSeekKind = "player"
         run("window.ahenk && window.ahenk.seek(\(String(format: "%.4f", start)))")
     }
 
@@ -626,11 +636,15 @@ final class YouTubeMediaView: WallpaperMediaView {
           return false;
         })()
         """
+        let generation = syncGeneration
         webView.evaluateJavaScript(script, in: videoFrame, in: .page) { [weak self] result in
-            guard case .success(let handled as Bool) = result, handled else {
-                self?.seek(to: target)
+            guard let self, self.syncGeneration == generation, self.isLoaded, !self.hasFailed else { return }
+            if case .success(let handled as Bool) = result, handled {
+                self.lastSeekKind = "element"
                 return
             }
+            self.lastSeekKind = "player"
+            self.seek(to: target)
         }
     }
 
@@ -640,6 +654,7 @@ final class YouTubeMediaView: WallpaperMediaView {
         var prime = VideoSync.Priming(playStartLead: playStartLead)
         var nominal = clockDriver.nominalRate
         var generation = syncGeneration
+        _ = consumeDiscontinuity()
         defer {
             playStartLead = prime.playStartLead
             if wantsPlaying, !loops, !Task.isCancelled {
@@ -649,20 +664,26 @@ final class YouTubeMediaView: WallpaperMediaView {
         while isLoaded, wantsPlaying, !loops, !hasFailed, !Task.isCancelled {
             let frame = await directFrame()
             guard isLoaded, wantsPlaying, !loops, !hasFailed, !Task.isCancelled else { break }
-            if generation != syncGeneration {
-                // A verified map superseded a guess during this attempt.
-                // Discard the old samples without extending the deadline.
-                generation = syncGeneration
-                prime = VideoSync.Priming(playStartLead: prime.playStartLead)
-            }
             let current = target()
             let elapsed = began.duration(to: .now).components
             let seconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+            if generation != syncGeneration {
+                // A verified map superseded a guess during this attempt.
+                // Reset the state machine but keep a bounded deadline from now.
+                generation = syncGeneration
+                _ = consumeDiscontinuity()
+                prime = VideoSync.Priming(
+                    playStartLead: prime.playStartLead,
+                    deadline: min(7.5, max(4.0, seconds + 2.5))
+                )
+                // The sample was requested before the seek or map change.
+                continue
+            }
             if let frame { sampledRate = frame.rate }
             if let rate = current?.rate, rate.isFinite, rate > 0 { nominal = min(4, max(0.25, rate)) }
             let step = prime.step(
                 at: seconds, frame: frame, target: current?.position, rate: nominal,
-                source: current?.source ?? .bridge, buffering: lastPlayerState == .buffering, canSeek: canSeek()
+                source: current?.source ?? .bridge, buffering: frame == nil && lastPlayerState == .buffering, canSeek: canSeek()
             )
             switch step {
             case .wait: break
@@ -671,6 +692,7 @@ final class YouTubeMediaView: WallpaperMediaView {
                 fastSeek(to: position)
             case .pause:
                 controlElement("v.pause();")
+                run("window.ahenk && window.ahenk.pause()")
             case .play:
                 controlElement("v.playbackRate = \(nominal); v.play().catch(() => {});")
                 run("window.ahenk && window.ahenk.play()")
@@ -678,14 +700,16 @@ final class YouTubeMediaView: WallpaperMediaView {
                 controlElement("v.playbackRate = \(rate);")
             case .finish(let outcome):
                 if case .locked(let errorMs) = outcome {
+                    let discontinuity = pendingDiscontinuity
                     super.resetSync()
+                    if discontinuity { pendingDiscontinuity = true }
                     lastSentRate = nil
                     clockDriver.reset(restoringRate: nominal)
                     Self.log.info("Verified video reveal error \(errorMs) ms (\(prime.diagnosticPhase), \(String(format: "%.2f", seconds)) s)")
                 } else {
                     let errMs = (frame != nil && current != nil) ? "\(Int(((frame!.time - current!.position) * 1000).rounded())) ms" : "nil"
                     let ahead = frame.map { String(format: "%.2f s", $0.bufferedAhead) } ?? "nil"
-                    Self.log.info("Video prime \(String(describing: outcome)): phase=\(prime.diagnosticPhase), at=\(String(format: "%.2f", seconds))/\(String(format: "%.2f", prime.diagnosticDeadline))s, err=\(errMs), readyState=\(frame?.readyState ?? -1), paused=\(frame?.paused.description ?? "?"), seeking=\(frame?.seeking.description ?? "?"), ahead=\(ahead), presented=\(frame?.presented.map(String.init) ?? "nil"), videoFrame=\(videoFrame != nil), playerState=\(String(describing: lastPlayerState))")
+                    Self.log.info("Video prime \(String(describing: outcome)): phase=\(prime.diagnosticPhase), at=\(String(format: "%.2f", seconds))/\(String(format: "%.2f", prime.diagnosticDeadline))s, err=\(errMs), readyState=\(frame?.readyState ?? -1), paused=\(frame?.paused.description ?? "?"), seeking=\(frame?.seeking.description ?? "?"), ahead=\(ahead), rate=\(frame.map { String(format: "%.2f", $0.rate) } ?? "nil"), seekKind=\(lastSeekKind), presented=\(frame?.presented.map(String.init) ?? "nil"), videoFrame=\(videoFrame != nil), playerState=\(String(describing: lastPlayerState))")
                     controlElement("v.play().catch(() => {});")
                     run("window.ahenk && window.ahenk.play()")
                 }
@@ -699,6 +723,15 @@ final class YouTubeMediaView: WallpaperMediaView {
     @discardableResult
     func primeClock(_ target: () -> (position: Double, rate: Double)?) async -> PrimeOutcome {
         await primeClock { target().map { ($0.position, $0.rate, .bridge) } }
+    }
+
+    /// Lets an in-flight seek settle before the next priming attempt starts.
+    func waitForSeekSettle(timeout: TimeInterval = 1.2) async {
+        let until = ContinuousClock.now.advanced(by: .seconds(timeout))
+        while ContinuousClock.now < until, isLoaded, !hasFailed, !Task.isCancelled {
+            if let frame = await directFrame(), !frame.seeking, frame.readyState >= 2 { return }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
     }
 
     /// Two-tier clock tracking: applies bounded smooth `.setRate` micro-slew
@@ -822,6 +855,11 @@ final class YouTubeMediaView: WallpaperMediaView {
         switch event {
         case .ready(let duration):
             lastDuration = duration ?? lastDuration
+            pageReady = true
+            if let queuedStart {
+                self.queuedStart = nil
+                seek(to: queuedStart)
+            }
             if !wantsPlaying { run("window.ahenk && window.ahenk.pause()") }
         case .state(let state, _, let duration, let muted):
             lastPlayerState = state

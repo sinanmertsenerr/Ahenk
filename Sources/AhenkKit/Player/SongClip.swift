@@ -307,6 +307,7 @@ public struct SongClipMaps: Sendable {
 
     private struct Stored: Codable {
         var map: SongClipMap?
+        var songDuration: TimeInterval?
     }
 
     static let lifetime: TimeInterval = 365 * 86_400
@@ -320,28 +321,92 @@ public struct SongClipMaps: Sendable {
         self.clock = clock
     }
 
-    static func key(videoID: String, track: Track) -> String {
+    private static func songKey(_ track: Track) -> String {
+        WallpaperSongStore.songKey(title: track.title, artist: track.artist)
+    }
+
+    /// Recording identity and video alone identify a clip map when the
+    /// playing track's YouTube Music recording ID is known.
+    static func recordingKey(recording: String, videoID: String) -> String {
+        "clip-map:v6:rec|\(recording)|\(videoID)"
+    }
+
+    /// Normalized song key and video without the exact duration, tolerant of
+    /// a second or two of drift between providers.
+    static func metadataKey(videoID: String, track: Track) -> String {
+        "clip-map:v6:meta|\(videoID)|\(songKey(track))"
+    }
+
+    /// Legacy exact-length key, still read so maps kept by earlier versions
+    /// remain valid.
+    static func legacyKey(videoID: String, track: Track) -> String {
         let recording = SongClip.recordingID(track) ?? ""
-        let song = WallpaperSongStore.songKey(title: track.title, artist: track.artist)
-        return "clip-map:v5:\(recording)|\(videoID)|\(song)|\(track.duration.rounded())"
+        return "clip-map:v5:\(recording)|\(videoID)|\(songKey(track))|\(track.duration.rounded())"
+    }
+
+    private func read(_ key: String) -> Known? {
+        let now = clock()
+        guard let stored = cache.value(Stored.self, forKey: key, maxAge: Self.lifetime, now: now) else { return nil }
+        if let map = stored.map { return .map(map) }
+        return cache.value(Stored.self, forKey: key, maxAge: Self.unknownLifetime, now: now) != nil ? .unknown : nil
+    }
+
+    private static func durationMatches(stored: TimeInterval?, current: TimeInterval) -> Bool {
+        // An unknown current duration cannot contradict a same-song, same-video
+        // map; when both are known allow the same slack as clip validation.
+        guard current > 0, let stored, stored > 0 else { return true }
+        return abs(stored - current) <= max(3, current * 0.02)
     }
 
     public func known(videoID: String, track: Track) -> Known? {
-        let key = Self.key(videoID: videoID, track: track)
-        guard let stored = cache.value(Stored.self, forKey: key, maxAge: Self.lifetime, now: clock()) else { return nil }
-        if let map = stored.map { return .map(map) }
-        return cache.value(Stored.self, forKey: key, maxAge: Self.unknownLifetime, now: clock()) != nil ? .unknown : nil
+        if let recording = SongClip.recordingID(track), !recording.isEmpty {
+            if let found = read(Self.recordingKey(recording: recording, videoID: videoID)) {
+                return found
+            }
+            // A recording is known: never fall back to the namesake-only
+            // metadata key, which cannot tell another recording apart.
+            return read(Self.legacyKey(videoID: videoID, track: track))
+        }
+        let metaKey = Self.metadataKey(videoID: videoID, track: track)
+        let now = clock()
+        if let stored = cache.value(Stored.self, forKey: metaKey, maxAge: Self.lifetime, now: now),
+           Self.durationMatches(stored: stored.songDuration, current: track.duration) {
+            if let map = stored.map { return .map(map) }
+            if cache.value(Stored.self, forKey: metaKey, maxAge: Self.unknownLifetime, now: now) != nil { return .unknown }
+        }
+        return read(Self.legacyKey(videoID: videoID, track: track))
+    }
+
+    private func write(_ stored: Stored, videoID: String, track: Track) {
+        let recording = SongClip.recordingID(track)
+        var wrote = false
+        if let recording, !recording.isEmpty {
+            cache.store(stored, forKey: Self.recordingKey(recording: recording, videoID: videoID), onDisk: true, now: clock())
+            wrote = true
+        }
+        if track.duration > 0 {
+            cache.store(stored, forKey: Self.metadataKey(videoID: videoID, track: track), onDisk: true, now: clock())
+            wrote = true
+        }
+        if !wrote {
+            cache.store(stored, forKey: Self.legacyKey(videoID: videoID, track: track), onDisk: true, now: clock())
+        }
     }
 
     public func remember(_ known: Known, videoID: String, track: Track) {
         guard !Task.isCancelled, case .map(let map) = known, map.isVerified else { return }
-        cache.store(Stored(map: map), forKey: Self.key(videoID: videoID, track: track), onDisk: true, now: clock())
+        write(Stored(map: map, songDuration: track.duration > 0 ? track.duration : nil), videoID: videoID, track: track)
     }
 
     /// Use only with positive evidence of incompatible recordings. A timeout,
     /// silence or a failed correlation must leave the next attempt free to retry.
     public func rememberIncompatible(videoID: String, track: Track) {
         guard !Task.isCancelled, known(videoID: videoID, track: track) == nil else { return }
-        cache.store(Stored(map: nil), forKey: Self.key(videoID: videoID, track: track), onDisk: true, now: clock())
+        write(Stored(map: nil, songDuration: track.duration > 0 ? track.duration : nil), videoID: videoID, track: track)
+    }
+
+    /// Waits for pending disk writes (when the wallpaper stops).
+    public func flush() {
+        cache.flush()
     }
 }

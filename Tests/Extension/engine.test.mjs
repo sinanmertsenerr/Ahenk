@@ -476,6 +476,36 @@ test('direct clocks report drift on the next sample and refresh at 2 s then 5 s'
   env.retire();
 });
 
+test('a new Music track skips transient buffering but reports a real stall after one poll', () => {
+  for (const resumes of [true, false]) {
+    const env = createYouTubeMusicEnv();
+    const id = 'ahenkNew002';
+    Object.assign(env.state, { videoId: id, responseVideoId: id, playerState: 3, title: 'Lake', currentTime: 0 });
+    env.media.currentTime = 0;
+    env.resync();
+    assert.equal(env.latestState().trackId, 'ahenkLive01');
+    env.advance(100);
+    if (resumes) env.state.playerState = 1;
+    env.resync();
+    if (!resumes) env.poll(250);
+    assert.equal(env.latestState().trackId, id);
+    assert.equal(env.latestState().state, resumes ? 'playing' : 'paused');
+    assert.equal(env.latestState().position, 0);
+    assert.equal(env.posted.some(m => m.kind === 'gone'), false);
+    env.retire();
+  }
+});
+
+test('Music keeps featured credits but rejects metadata from a different version', () => {
+  const env = createYouTubeMusicEnv({ title: 'Lake', barTitle: 'Lake (feat. North)', barByline: 'Atlas • Aurora • 2026' });
+  assert.equal(env.latestState().title, 'Lake (feat. North)');
+  env.state.title = 'Lake (Live)';
+  env.resync();
+  assert.equal(env.latestState().title, 'Lake (Live)');
+  assert.equal(env.latestState().album, '');
+  env.retire();
+});
+
 test('SPA navigation does not reuse the 122 s timeline, even past the metadata grace', () => {
   for (const first of ['video', 'player']) {
     const env = createYouTubeMusicEnv({ currentTime: 122 });

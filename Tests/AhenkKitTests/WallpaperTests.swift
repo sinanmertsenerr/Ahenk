@@ -1,4 +1,5 @@
 import Foundation
+import JavaScriptCore
 import os
 import Testing
 @testable import AhenkKit
@@ -767,6 +768,35 @@ struct WallpaperVideoListTests {
 
 @Suite("Wallpaper: the embedded player's page")
 struct YouTubeEmbedTests {
+    @Test("The actual WebKit probe restarts a lost callback without inventing a presented frame")
+    func frameProbeRecovery() throws {
+        let js = try #require(JSContext())
+        js.evaluateScript("""
+        var ms = 10, issued = 0, cancelled = 0, callback, onSeek;
+        var performance = { now: () => ms };
+        var window = { ahenkVideo: {
+          currentTime: 20, playbackRate: 1, readyState: 4, isConnected: true, paused: false, seeking: false,
+          buffered: { length: 1, start: () => 20.02, end: () => 27 },
+          addEventListener: (_, fn) => { onSeek = fn; },
+          requestVideoFrameCallback: fn => { callback = fn; return ++issued; },
+          cancelVideoFrameCallback: id => { cancelled = id; }
+        }};
+        """)
+        func sample() throws -> YouTubeEmbed.Frame {
+            let status = try #require(js.evaluateScript(YouTubeEmbed.frameProbe)?.toDictionary() as? [String: Any])
+            return try #require(YouTubeEmbed.Frame(status: status, now: Date()))
+        }
+        let initial = try sample()
+        #expect(initial.bufferedAhead == 7 && initial.presented == 0)
+        js.evaluateScript("ms = 850; onSeek();")
+        let recovered = try sample()
+        #expect(recovered.presented == 0 && recovered.seekSerial == 1)
+        #expect(js.evaluateScript("cancelled === 1 && issued === 2")?.toBool() == true)
+        js.evaluateScript("ms = 890; callback(ms); window.ahenkVideo.currentTime += 0.04;")
+        let next = try sample()
+        #expect(next.presented == 1 && next.mediaTime > initial.mediaTime)
+    }
+
     @Test("Privacy-enhanced, muted, no controls, the app's origin, the start and the loop")
     func page() throws {
         let origin = YouTubeEmbed.origin(bundleIdentifier: "com.sinanmertsener.Ahenk")

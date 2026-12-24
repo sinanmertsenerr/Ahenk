@@ -248,6 +248,10 @@ final class WallpaperController {
     @ObservationIgnored private var lastLook: (dimming: Double, blur: Double)?
 
     private static let log = AhenkLogger(category: "wallpaper")
+    /// While pairing is in flight, do not spin up the hidden player before
+    /// this many seconds have passed from delayed-reveal start; if pairing
+    /// takes longer, boot it anyway so it is warm by the reveal deadline.
+    private static let preloadBootGrace: TimeInterval = 1.8
 
     init(
         settings: AppSettings, nowPlaying: NowPlayingModel, power: PowerMonitor, demo: DemoProvider?, lookups: WallpaperLookups,
@@ -333,6 +337,7 @@ final class WallpaperController {
         players.values.forEach { $0.tearDown() }
         players = [:]
         lookups.store.flush()
+        clipTiming?.flush()
     }
 
     /// Cancels all in-flight lookup, embedding, pairing, hearing, retry, and
@@ -792,36 +797,64 @@ final class WallpaperController {
     }
 
     /// Called by `NowPlayingServices.onClipBridgeAvailable` when late `.clip`
-    /// capability arrives or a verified Search Web App reconnects: runs a
-    /// bounded pairing retry for active unverified clips.
+    /// capability arrives or a verified Search Web App reconnects: uses a
+    /// cached map immediately or runs a bounded pairing retry for the rest.
     func clipBridgeBecameAvailable() {
-        guard isStarted, clipTiming != nil, let track = nowPlaying.snapshot?.track else { return }
+        guard isStarted, let clipTiming, let track = nowPlaying.snapshot?.track else { return }
+        let generation = coordinator.generation
         let eligible = found.compactMap { candidate -> (WallpaperCandidate, String)? in
             guard let id = clipVideoID(candidate) else { return nil }
             return (candidate, id)
         }
         guard !eligible.isEmpty else { return }
+        var remaining: [(WallpaperCandidate, String)] = []
+        for (candidate, videoID) in eligible where clipMaps[candidate.id]?.isVerified != true {
+            switch clipTiming.known(track: track, videoID: videoID) {
+            case .map(let map):
+                applyKnownClip(map, for: candidate, generation: generation)
+            case .unknown:
+                _ = coordinator.finishPairing(candidateID: candidate.id, generation: generation, outcome: .noPairing)
+                clipsToHear.insert(candidate.id)
+                clipsHeard.insert(candidate.id)
+            case nil:
+                remaining.append((candidate, videoID))
+            }
+        }
+        guard !remaining.isEmpty else { return }
         let verified = Set(clipMaps.compactMap { $0.value.isVerified ? $0.key : nil })
-        let retryIDs = Set(coordinator.clipBridgeBecameAvailable(candidateIDs: eligible.map(\.0.id), verifiedIDs: verified))
-        for (candidate, videoID) in eligible where retryIDs.contains(candidate.id) {
+        let retryIDs = Set(coordinator.clipBridgeBecameAvailable(candidateIDs: remaining.map(\.0.id), verifiedIDs: verified))
+        for (candidate, videoID) in remaining where retryIDs.contains(candidate.id) {
             Self.log.info("Retrying clip pairing after bridge became available")
             startPairing(candidate, videoID: videoID, track: track, isRetry: true)
         }
+    }
+
+    /// Applies a verified cached map immediately, cancelling any in-flight
+    /// pairing/hearing work that the map supersedes.
+    private func applyKnownClip(_ map: SongClipMap, for candidate: WallpaperCandidate, generation: UInt64) {
+        guard generation == coordinator.generation else { return }
+        pairingTasks.removeValue(forKey: candidate.id)?.cancel()
+        clipTasks.removeValue(forKey: candidate.id)?.cancel()
+        capturingAudio.remove(candidate.id)
+        hearingRetryTasks.removeValue(forKey: candidate.id)?.cancel()
+        _ = coordinator.finishPairing(candidateID: candidate.id, generation: generation, outcome: .mapped(map))
+        Self.log.info("The song's place in its clip is known\(map.offset.map { " (\(String(format: "%+.1f", $0)) s into it)" } ?? "")")
+        clipFound(map, for: candidate, generation: generation)
     }
 
     /// What is kept about the clip, else the site's own pairing (about a
     /// second, so the clip usually starts in step); hearing is left for
     /// when its player is there (`hearClip`).
     private func prepareClip(_ candidate: WallpaperCandidate) {
-        guard let clipTiming, let id = clipVideoID(candidate), clipMaps[candidate.id] == nil, clipTasks[candidate.id] == nil,
-              !clipsToHear.contains(candidate.id), let track = nowPlaying.snapshot?.track
-        else { return }
-        clipGuesses[candidate.id] = SongClip.guess(songDuration: track.duration, videoDuration: candidate.duration)
-            ?? SongClipMap(offset: 0, confidence: .provisional)
+        guard let clipTiming, let id = clipVideoID(candidate), clipMaps[candidate.id]?.isVerified != true,
+              let track = nowPlaying.snapshot?.track else { return }
+        if clipGuesses[candidate.id] == nil || clipGuesses[candidate.id]?.offset == 0 {
+            clipGuesses[candidate.id] = SongClip.guess(songDuration: track.duration, videoDuration: candidate.duration)
+                ?? SongClipMap(offset: 0, confidence: .pending)
+        }
         switch clipTiming.known(track: track, videoID: id) {
         case .map(let map):
-            clipMaps[candidate.id] = map
-            Self.log.info("The song's place in its clip is known\(map.offset.map { " (\(String(format: "%+.1f", $0)) s into it)" } ?? "")")
+            applyKnownClip(map, for: candidate, generation: coordinator.generation)
             return
         case .unknown:
             // Confirmed incompatibility from an earlier full read: do not retry for now.
@@ -831,6 +864,7 @@ final class WallpaperController {
         case nil:
             break
         }
+        guard clipTasks[candidate.id] == nil, !clipsToHear.contains(candidate.id) else { return }
         // Load the site pairing in parallel with the player. A slow
         // browser response must not block a ready audio comparison.
         clipsToHear.insert(candidate.id)
@@ -863,10 +897,12 @@ final class WallpaperController {
                 self.clipFound(map, for: candidate, generation: generation)
                 self.refinePairingIfReady(candidate)
             case .noPairing:
-                break
+                self.refresh()
             case .transient:
                 if shouldRetryNow {
                     self.startPairing(candidate, videoID: id, track: track, isRetry: true)
+                } else {
+                    self.refresh()
                 }
             }
         }
@@ -997,6 +1033,11 @@ final class WallpaperController {
             view.setLoops(syncMode(of: candidate) != .followsSong)
             view.resetSync()
             view.markDiscontinuity()
+            if let youtube = view as? YouTubeMediaView, !youtube.isReady {
+                // The player is still booting with the pre-map start: queue a
+                // seek to the verified place so it does not buffer from zero.
+                youtube.seek(to: startPosition(lead: 0, duration: candidate.duration, in: candidate))
+            }
         }
         needsSync = true
         refresh()
@@ -1307,7 +1348,7 @@ final class WallpaperController {
             if needsPrime, let wanted, inputs.isEnabled, inputs.isVisible, music == .playing {
                 stagePlan.keep.insert(wanted.id)
             }
-            apply(stagePlan, to: screen, power: plan)
+            apply(stagePlan, to: screen, power: plan, now: now)
             if let at = stagePlan.wakeAt { nextWake = min(nextWake ?? at, at) }
             // A clip that loaded while hidden behind artwork reveals as soon as
             // its verified map arrives or the delayed-reveal deadline expires.
@@ -1330,6 +1371,11 @@ final class WallpaperController {
             player.tearDown()
             players[id] = nil
         }
+        if let preload = preloadCandidate, pairingTasks[preload.id] != nil, clipMaps[preload.id] == nil,
+           let started = coordinator.delayedRevealStarted[preload.id] {
+            let cap = started.addingTimeInterval(Self.preloadBootGrace)
+            if now < cap { nextWake = min(nextWake ?? cap, cap) }
+        }
         schedule(nextWake)
         updateSync()
         updateCoverageWatch()
@@ -1348,7 +1394,7 @@ final class WallpaperController {
         }
     }
 
-    private func apply(_ plan: WallpaperStage.Plan, to screen: WallpaperScreen, power: WallpaperPowerPlan) {
+    private func apply(_ plan: WallpaperStage.Plan, to screen: WallpaperScreen, power: WallpaperPowerPlan, now: Date) {
         let fade = settings.wallpaper.crossfadeDuration
         let preloadID = (isEnabled(on: screen) && isVisible(screen) && (music == .playing || plan.isUp)) ? preloadCandidate?.id : nil
         let keep = preloadID.map { plan.keep.union([$0]) } ?? plan.keep
@@ -1365,6 +1411,13 @@ final class WallpaperController {
         // Create what is wanted (and any hidden delayed-reveal preload).
         for id in keep where screen.media[id] == nil {
             guard let candidate = candidate(id), !coordinator.failed.contains(id) else { continue }
+            // Wait briefly for pairing so a verified map chooses the player's
+            // start position instead of booting it at the pre-map guess.
+            if id == preloadID, pairingTasks[id] != nil, clipMaps[id] == nil,
+               let started = coordinator.delayedRevealStarted[id],
+               now.timeIntervalSince(started) < Self.preloadBootGrace {
+                continue
+            }
             guard let view = makeMedia(candidate, on: screen, power: power) else {
                 _ = coordinator.markFailed(candidateID: id, isSongVideo: candidate.kind == .songVideo, everyEmbedded: false, offer: offer)
                 continue
@@ -1402,9 +1455,9 @@ final class WallpaperController {
             screen.front = nil
         }
         for (id, view) in screen.media where id != plan.front && id != plan.back {
-            // Keep hidden priming YouTube views minimally composited so WebKit
-            // does not throttle requestVideoFrameCallback before reveal.
-            view.alphaValue = (view is YouTubeMediaView && music == .playing && (id == wanted?.id || id == preloadID)) ? 0.002 : 0
+            // Keep hidden priming YouTube views composited at or above the
+            // 8-bit alpha floor so WebKit does not throttle frames before reveal.
+            view.alphaValue = (view is YouTubeMediaView && music == .playing && (id == wanted?.id || id == preloadID)) ? 0.01 : 0
         }
         if let back = plan.back { screen.media[back]?.alphaValue = 1 }
         let shouldPlay = (plan.playback == .play) || (preloadID != nil && isVisible(screen) && music == .playing && isEnabled(on: screen))
@@ -1491,7 +1544,9 @@ final class WallpaperController {
 
     private func primeAndShow(_ youtube: YouTubeMediaView, candidateID id: String, on screen: WallpaperScreen, generation: UInt64) {
         let key = "\(screen.id)|\(id)"
-        guard primeTasks[key] == nil else { return }
+        // A missing song clock is not a decoder failure. The next snapshot
+        // calls refresh again when the browser has a reliable position.
+        guard primeTasks[key] == nil, nowPlaying.snapshot?.isPositionKnown == true else { return }
         primeTasks[key] = Task { [weak self, weak screen, weak youtube] in
             guard let self, let screen, let youtube else { return }
             defer {
@@ -1518,16 +1573,23 @@ final class WallpaperController {
                 guard current() else { return }
                 switch outcome {
                 case .locked:
-                    if youtube.pendingDiscontinuity { continue }
+                    if youtube.consumeDiscontinuity() { continue }
                     self.showReadyMedia(id, on: screen, generation: generation)
                     return
                 case .cancelled:
                     return
                 case .unavailable, .retryable:
-                    if attempt < 2 { try? await Task.sleep(for: .milliseconds(200)) }
+                    if attempt < 2 {
+                        if outcome == .retryable {
+                            await youtube.waitForSeekSettle(timeout: 0.9)
+                            try? await Task.sleep(for: .milliseconds(550))
+                        } else {
+                            try? await Task.sleep(for: .milliseconds(200))
+                        }
+                    }
                 }
             }
-            if current() {
+            if current(), self.nowPlaying.snapshot?.isPositionKnown == true {
                 self.mediaFailed(id, .thisVideo("could not verify advancing video frames in sync"), generation: generation)
             }
         }

@@ -202,28 +202,44 @@ extension YouTubeEmbed {
     (() => {
       const v = window.ahenkVideo;
       if (!v || !v.isConnected) return null;
+      const nowMs = performance.now();
       if (!v.ahenkProbe) {
-        const p = v.ahenkProbe = { serial: 0, frames: 0, running: false };
+        const p = v.ahenkProbe = { serial: 0, frames: 0, running: false, lastAt: 0, handle: 0 };
         v.addEventListener('seeking', () => { p.serial++; });
       }
       const p = v.ahenkProbe;
       if (v.requestVideoFrameCallback) {
-        p.until = performance.now() + 500;
+        p.until = nowMs + 500;
+        if (p.running && !v.paused && !v.seeking && p.lastAt && nowMs - p.lastAt > 750) {
+          if (p.handle && v.cancelVideoFrameCallback) {
+            try { v.cancelVideoFrameCallback(p.handle); } catch (e) {}
+          }
+          p.handle = 0;
+          p.running = false;
+        }
         if (!p.running) {
           p.running = true;
-          v.requestVideoFrameCallback(function count(now, metadata) {
+          p.lastAt = nowMs;
+          const arm = function count(now, metadata) {
+            p.lastAt = performance.now();
             p.frames++;
-            if (now < p.until) v.requestVideoFrameCallback(count);
-            else p.running = false;
-          });
+            if (now < p.until) {
+              p.handle = v.requestVideoFrameCallback(arm);
+            } else {
+              p.handle = 0;
+              p.running = false;
+            }
+          };
+          p.handle = v.requestVideoFrameCallback(arm);
         }
       }
       let ahead = 0;
+      const t = v.currentTime;
       for (let i = 0; i < v.buffered.length; i++) {
-        if (v.buffered.start(i) <= v.currentTime && v.buffered.end(i) >= v.currentTime)
-          ahead = v.buffered.end(i) - v.currentTime;
+        if (v.buffered.start(i) <= t + 0.05 && v.buffered.end(i) >= t - 0.05)
+          ahead = Math.max(0, v.buffered.end(i) - t);
       }
-      return { time: v.currentTime, at: Date.now(), readyState: v.readyState, seeking: v.seeking,
+      return { time: t, at: Date.now(), readyState: v.readyState, seeking: v.seeking,
                paused: v.paused, rate: v.playbackRate, bufferedAhead: ahead, serial: p.serial,
                presented: v.requestVideoFrameCallback ? p.frames : null };
     })()

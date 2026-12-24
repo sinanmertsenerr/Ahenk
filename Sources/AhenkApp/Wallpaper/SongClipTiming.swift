@@ -67,6 +67,10 @@ final class SongClipTiming {
         maps.known(videoID: videoID, track: track)
     }
 
+    func flush() {
+        maps.flush()
+    }
+
     private var whisper: WhisperRunner? {
         let tools = WhisperLocator.system.locate(
             executableOverride: settings.lyrics.whisperExecutablePath, modelOverride: settings.lyrics.whisperModelPath
@@ -87,6 +91,14 @@ final class SongClipTiming {
         track: Track, videoID: String, videoDuration: TimeInterval? = nil,
         liveTrack: @MainActor () -> Track? = { nil }
     ) async -> ClipPairingOutcome {
+        if let known = maps.known(videoID: videoID, track: liveTrack() ?? track) {
+            switch known {
+            case .map(let map):
+                return .mapped(map)
+            case .unknown:
+                return .noPairing
+            }
+        }
         guard let bridge else { return .transient(.disconnected) }
         let started = Date()
         let expectedSongID = SongClip.recordingID(liveTrack() ?? track)

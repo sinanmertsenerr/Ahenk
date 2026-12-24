@@ -229,7 +229,6 @@ final class WallpaperScreenView: NSView {
         addSubview(stage)
         canvas.wantsLayer = true
         canvas.layer?.backgroundColor = NSColor.black.cgColor
-        canvas.layerUsesCoreImageFilters = true
         stage.addSubview(canvas)
         let actions: [String: CAAction] = ["opacity": NSNull(), "bounds": NSNull(), "position": NSNull(), "colors": NSNull()]
         scrim.actions = actions
@@ -299,9 +298,11 @@ final class WallpaperScreenView: NSView {
         CATransaction.commit()
         let radius = max(0, min(1, blur)) * 28
         if radius < 0.5 {
+            canvas.layerUsesCoreImageFilters = false
             canvas.contentFilters = []
             blurMargin = 0
         } else if let filter = CIFilter(name: "CIGaussianBlur", parameters: [kCIInputRadiusKey: radius]) {
+            canvas.layerUsesCoreImageFilters = true
             canvas.contentFilters = [filter]
             blurMargin = (radius * 2.5).rounded(.up)
         }

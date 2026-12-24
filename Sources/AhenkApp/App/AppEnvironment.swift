@@ -215,7 +215,7 @@ final class AppEnvironment {
         }
         return SongClipTiming(
             settings: settings, lyrics: lyrics, bridge: services.browserPlayback as? BridgePlaybackRouter,
-            cache: CatalogCache(directory: CatalogCache.standardDirectory),
+            cache: services.catalogCache ?? CatalogCache(directory: CatalogCache.standardDirectory),
             holdsSongSound: holdsSongSound, songSound: songSound,
             listenToSystemAudio: listenToSystemAudio,
             systemAudioPermission: { audio.permission == .authorized },

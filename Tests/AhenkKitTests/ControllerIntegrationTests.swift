@@ -438,15 +438,15 @@ struct ControllerIntegrationTests {
         let target = map.videoPosition(song: 11.3)
         #expect(abs(target - 12.32) < 0.001)
         var prime = VideoSync.Priming()
-        #expect(prime.step(at: 0, frame: frame(11.3), target: target, rate: 1, source: .bridge) == .cue(target + 1))
-        #expect(prime.step(at: 0.25, frame: frame(target + 1), target: target + 0.25, rate: 1, source: .bridge) == .pause)
-        #expect(prime.step(at: 0.9, frame: frame(target + 1, paused: true), target: target + 0.9, rate: 1, source: .bridge) == .wait)
+        #expect(prime.step(at: 0, frame: frame(11.3), target: target, rate: 1, source: .bridge) == .cue(target + 1.5))
+        #expect(prime.step(at: 0.25, frame: frame(target + 1), target: target + 0.25, rate: 1, source: .bridge) == .wait)
+        #expect(prime.step(at: 0.9, frame: frame(target + 1, paused: true), target: target + 0.9, rate: 1, source: .bridge) == .play)
         #expect(prime.step(at: 0.96, frame: frame(target + 1, paused: true), target: target + 0.96, rate: 1, source: .bridge) == .play)
         for t in [1.01, 1.09, 1.15] {
             let step = prime.step(at: t, frame: frame(target + t, count: Int(t * 100)), target: target + t, rate: 1, source: .bridge)
             #expect(step == (t < 1.15 ? .wait : .finish(.locked(errorMs: 0))))
         }
-        #expect(prime.playStartLead < 0.05)
+        #expect(prime.playStartLead == 0.05)
         #expect(coordinator.updateSession(snapshot: snapshot(id: url, instance: "other", title: "Low Life", artist: "Future", duration: 314)) == false)
         #expect(coordinator.updateSession(snapshot: snapshot(id: url, title: "Low Life", artist: "Future", duration: 330)) == false)
     }
@@ -475,6 +475,24 @@ struct ControllerIntegrationTests {
         #expect(result(0, frozen: true) == .finish(.retryable))
         #expect(result(0, buffering: true) == .finish(.retryable))
         #expect(result(0, seeking: true) == .finish(.retryable))
+        // A clock jump on a duplicate poll must not inherit near-lock
+        // evidence accumulated before the seek.
+        var shifted = VideoSync.Priming()
+        for (i, t) in [0.0, 3.80, 3.90].enumerated() {
+            _ = shifted.step(at: t, frame: frame(20 + t, count: i), target: 20 + t, rate: 1, source: .bridge)
+        }
+        #expect(shifted.step(at: 4, frame: frame(23.90, count: 2), target: 84, rate: 1, source: .bridge) == .finish(.retryable))
+        // The same final poll is safe if the last distinct frames already
+        // proved sustained progress and the target stayed in range.
+        var near = VideoSync.Priming()
+        for (i, t) in [0.0, 3.80, 3.96].enumerated() {
+            _ = near.step(at: t, frame: frame(20 + t - 0.16, count: i), target: 20 + t, rate: 1, source: .bridge, canSeek: false)
+        }
+        #expect(near.step(at: 4, frame: frame(23.80, count: 2), target: 24, rate: 1, source: .bridge) == .finish(.locked(errorMs: -200)))
+        var late = VideoSync.Priming()
+        #expect(late.step(at: 3.95, frame: frame(5), target: 25, rate: 1, source: .bridge) == .cue(26.5))
+        #expect(late.step(at: 4.05, frame: frame(5, seeking: true), target: 25.1, rate: 1, source: .bridge) == .wait)
+        #expect(late.step(at: 5.76, frame: frame(5, seeking: true), target: 26.81, rate: 1, source: .bridge) == .finish(.retryable))
         var prime = VideoSync.Priming()
         #expect(prime.step(at: 4, frame: nil, target: 2, rate: 1, source: .bridge) == .finish(.unavailable))
     }
@@ -516,15 +534,15 @@ struct ControllerIntegrationTests {
         // `playStartLead` is not corrupted by IPC age and lock verification refuses to lock.
         var afterRelease = VideoSync.Priming(playStartLead: 0.05)
         let f0 = try frozenFrame(at: 0.0, mediaTime: 10.0, ipcAge: 0.0)
-        #expect(afterRelease.step(at: 0.0, frame: f0, target: 20.0, rate: 1, source: .bridge) == .cue(21.0))
-        let fCue = try frozenFrame(at: 0.25, mediaTime: 21.0, ipcAge: 0.0, presented: 1)
-        #expect(afterRelease.step(at: 0.25, frame: fCue, target: 20.25, rate: 1, source: .bridge) == .pause)
-        let fRelease = try frozenFrame(at: 0.96, mediaTime: 21.0, ipcAge: 0.0, presented: 1, paused: true)
-        #expect(afterRelease.step(at: 0.96, frame: fRelease, target: 20.96, rate: 1, source: .bridge) == .play)
+        #expect(afterRelease.step(at: 0.0, frame: f0, target: 20.0, rate: 1, source: .bridge) == .cue(21.5))
+        let fCue = try frozenFrame(at: 0.55, mediaTime: 21.5, ipcAge: 0.0, presented: 1)
+        #expect(afterRelease.step(at: 0.55, frame: fCue, target: 20.55, rate: 1, source: .bridge) == .pause)
+        let fRelease = try frozenFrame(at: 1.46, mediaTime: 21.5, ipcAge: 0.0, presented: 1, paused: true)
+        #expect(afterRelease.step(at: 1.46, frame: fRelease, target: 21.46, rate: 1, source: .bridge) == .play)
 
         var postReleaseStep = VideoSync.Priming.Step.wait
         for step in 1...31 {
-            let elapsed = 0.96 + Double(step) * 0.1
+            let elapsed = 1.46 + Double(step) * 0.1
             let ipcAge = 0.02 + Double(step % 3) * 0.04
             let f = try frozenFrame(at: elapsed, mediaTime: 21.0, ipcAge: ipcAge, presented: 1 + step, paused: false)
             postReleaseStep = afterRelease.step(at: elapsed, frame: f, target: f.time, rate: 1, source: .bridge, canSeek: false)
@@ -543,9 +561,9 @@ struct ControllerIntegrationTests {
         //    re-cues immediately to the new map target and locks accurately without releasing stale cue.
         var forwardPrime = VideoSync.Priming()
         let songStart = 10.0
-        #expect(forwardPrime.step(at: 0.0, frame: frame(0.0, count: 1), target: songStart, rate: 1, source: .bridge) == .cue(11.0))
-        #expect(forwardPrime.step(at: 0.25, frame: frame(11.0, count: 2), target: songStart + 0.25, rate: 1, source: .bridge) == .pause)
-        #expect(forwardPrime.step(at: 0.50, frame: frame(11.0, count: 2, paused: true), target: songStart + 0.50, rate: 1, source: .bridge) == .wait)
+        #expect(forwardPrime.step(at: 0.0, frame: frame(0.0, count: 1), target: songStart, rate: 1, source: .bridge) == .cue(11.5))
+        #expect(forwardPrime.step(at: 0.25, frame: frame(11.0, count: 2), target: songStart + 0.25, rate: 1, source: .bridge) == .wait)
+        #expect(forwardPrime.step(at: 0.50, frame: frame(11.0, count: 2, paused: true), target: songStart + 0.50, rate: 1, source: .bridge) == .pause)
 
         // Verified map arrives at t = 0.60 with +44.46 s intro offset!
         let introMap = SongClipMap(offset: 44.46, sharedSeconds: 106)
@@ -557,7 +575,7 @@ struct ControllerIntegrationTests {
             return
         }
         #expect(abs(newCuePos - (newTarget060 + 1.0)) < 0.001)
-        #expect(forwardPrime.step(at: 0.85, frame: frame(newCuePos, count: 3), target: introMap.videoPosition(song: songStart + 0.85), rate: 1, source: .bridge) == .pause)
+        #expect(forwardPrime.step(at: 0.85, frame: frame(newCuePos, count: 3), target: introMap.videoPosition(song: songStart + 0.85), rate: 1, source: .bridge) == .wait)
         #expect(forwardPrime.step(at: 1.56, frame: frame(newCuePos, count: 3, paused: true), target: introMap.videoPosition(song: songStart + 1.56), rate: 1, source: .bridge) == .play)
         for (idx, t) in [1.61, 1.69, 1.75].enumerated() {
             let pos = introMap.videoPosition(song: songStart + t)
@@ -568,8 +586,8 @@ struct ControllerIntegrationTests {
         // 2. Map shifting target BACKWARD by -6 s arrives during `.holding`:
         //    re-cues immediately instead of stalling paused until the 4 s deadline.
         var backwardPrime = VideoSync.Priming()
-        #expect(backwardPrime.step(at: 0.0, frame: frame(0.0, count: 1), target: 30.0, rate: 1, source: .bridge) == .cue(31.0))
-        #expect(backwardPrime.step(at: 0.25, frame: frame(31.0, count: 2), target: 30.25, rate: 1, source: .bridge) == .pause)
+        #expect(backwardPrime.step(at: 0.0, frame: frame(0.0, count: 1), target: 30.0, rate: 1, source: .bridge) == .cue(31.5))
+        #expect(backwardPrime.step(at: 0.25, frame: frame(31.0, count: 2), target: 30.25, rate: 1, source: .bridge) == .wait)
         let backwardMap = SongClipMap(offset: -6.0, sharedSeconds: 150)
         let backTarget = backwardMap.videoPosition(song: 30.50) // 24.50 (6.5 s behind held frame 31.0)
         guard case .cue(let backCue) = backwardPrime.step(
@@ -608,24 +626,20 @@ struct ControllerIntegrationTests {
     @Test("Persistent -330 ms lag in hidden following re-cues ahead into cue-and-release on attempt 1")
     func followingLagReCuesInsteadOfStalling() {
         var prime = VideoSync.Priming()
-        // Initial cue lands at exact target -> enters .following(1), then lags -330 ms without catching up.
-        #expect(prime.step(at: 0.0, frame: frame(10.0, count: 1), target: 40.0, rate: 1, source: .bridge) == .cue(41.0))
-        guard case .rate(let firstRate) = prime.step(at: 0.30, frame: frame(40.25, count: 2), target: 40.30, rate: 1, source: .bridge) else {
+        // Initial cue lands at target -> enters .following(1), then lags -330 ms without catching up.
+        #expect(prime.step(at: 0.0, frame: frame(10.0, count: 1), target: 40.0, rate: 1, source: .bridge) == .cue(41.5))
+        #expect(prime.step(at: 0.55, frame: frame(40.55, count: 2), target: 40.55, rate: 1, source: .bridge) == .wait)
+        guard case .rate(let firstRate) = prime.step(at: 0.70, frame: frame(40.37, count: 3), target: 40.70, rate: 1, source: .bridge) else {
             Issue.record("expected initial catch-up rate")
             return
         }
-        #expect(abs(firstRate - 1.10) < 0.01)
+        #expect(abs(firstRate - 1.35) < 0.01)
         // Still behind by -330 ms across 0.45 s (e.g. AV1 decode ceiling): re-cues ahead cleanly.
-        guard case .rate(let lagRate) = prime.step(at: 0.50, frame: frame(40.17, count: 3), target: 40.50, rate: 1, source: .bridge) else {
-            Issue.record("expected bounded catch-up rate before re-cue grace expires")
-            return
-        }
-        #expect(abs(lagRate - 1.35) < 0.01)
-        guard case .cue(let reCue) = prime.step(at: 0.96, frame: frame(40.63, count: 4), target: 40.96, rate: 1, source: .bridge) else {
+        guard case .cue(let reCue) = prime.step(at: 1.16, frame: frame(40.83, count: 4), target: 41.16, rate: 1, source: .bridge) else {
             Issue.record("expected forward re-cue when -330 ms lag persists in .following")
             return
         }
-        #expect(reCue > 42.2 && reCue <= 43.0)
+        #expect(abs(reCue - 42.59) < 0.01)
     }
 
     @Test("Active cue-and-release hold crossing 4 s finishes countdown and locks on attempt 1 instead of aborting")
@@ -633,7 +647,7 @@ struct ControllerIntegrationTests {
         var prime = VideoSync.Priming()
         // Replay observed 13:29 live sequence: cue #1 -> cue #2 lands ahead at t = 2.1 s
         // so countdown crosses t = 4.0 s with +470 ms remaining.
-        #expect(prime.step(at: 0.0, frame: frame(10.0, count: 1), target: 40.0, rate: 1, source: .bridge) == .cue(41.0))
+        #expect(prime.step(at: 0.0, frame: frame(10.0, count: 1), target: 40.0, rate: 1, source: .bridge) == .cue(41.5))
         guard case .cue(let secondCue) = prime.step(at: 0.7, frame: frame(40.35, count: 2), target: 40.7, rate: 1, source: .bridge) else {
             Issue.record("expected compensated second cue")
             return
@@ -667,9 +681,9 @@ struct ControllerIntegrationTests {
         #expect(onTarget.step(at: 0.14, frame: try hotFrame(10.16, count: 3), target: 10.14, rate: 1, source: .bridge) == .wait)
         #expect(onTarget.step(at: 0.21, frame: try hotFrame(10.23, count: 4), target: 10.21, rate: 1, source: .bridge) == .finish(.locked(errorMs: 20)))
 
-        // Needs seek with 18 s buffered ahead: cues only +0.65 s ahead instead of +1.0 s!
+        // Needs seek with 18 s buffered ahead: cues only +1.2 s ahead instead of +1.5 s!
         var hotSeek = VideoSync.Priming()
-        #expect(hotSeek.step(at: 0.0, frame: try hotFrame(0.5, count: 1), target: 3.0, rate: 1, source: .bridge) == .cue(3.65))
+        #expect(hotSeek.step(at: 0.0, frame: try hotFrame(0.5, count: 1), target: 3.0, rate: 1, source: .bridge) == .cue(4.2))
     }
 
     @Test("Audible delay precedes segment selection at non-unit speed")

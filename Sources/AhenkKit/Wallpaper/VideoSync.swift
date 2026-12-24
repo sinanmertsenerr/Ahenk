@@ -433,8 +433,9 @@ extension VideoSync {
             }
         }
 
-        public init(playStartLead: Double = 0.05) {
+        public init(playStartLead: Double = 0.05, deadline: Double = 4.0) {
             self.playStartLead = playStartLead
+            self.deadline = deadline
         }
 
         public mutating func step(
@@ -456,25 +457,39 @@ extension VideoSync {
             if case .following = phase, ready, !frame.paused {
                 if let release = released, frame.mediaTime > release.position {
                     let delay = now - release.at - (frame.time - release.position) / rate
-                    playStartLead = 0.6 * playStartLead + 0.4 * min(0.25, max(0, delay))
+                    playStartLead = 0.6 * playStartLead + 0.4 * min(0.60, max(0, delay))
                     released = nil
                 }
+                var advanced = false
                 if let last = previous {
-                    let advanced = frame.mediaTime > last.frame.mediaTime && frame.seekSerial == last.frame.seekSerial
+                    advanced = frame.mediaTime > last.frame.mediaTime && frame.seekSerial == last.frame.seekSerial
                         && (frame.presented.map { $0 > (last.frame.presented ?? -1) } ?? true)
-                    if !advanced {
-                        // Polling may be faster than frame delivery. Duplicates
-                        // never count as evidence and cannot pass the deadline.
-                        if frame.mediaTime < last.frame.mediaTime || frame.seekSerial != last.frame.seekSerial
-                            || now - last.at > 0.45 { resetEvidence() }
-                        return expired ? .finish(.retryable) : .wait
+                    if frame.mediaTime < last.frame.mediaTime || frame.seekSerial != last.frame.seekSerial {
+                        resetEvidence()
+                    } else if now - last.at > 0.45 {
+                        // A stalled clock or a long polling gap: previous
+                        // near-lock evidence cannot vouch for this sample.
+                        tightSince = nil
+                        nearSince = nil
                     }
-                    if now - last.at > 0.45 { resetEvidence() }
+                } else {
+                    advanced = true
                 }
-                previous = (now, frame)
-                tightSince = abs(error) <= tolerance ? tightSince ?? now : nil
-                nearSince = abs(error) <= 0.25 ? nearSince ?? now : nil
-                if now - (tightSince ?? now) >= 0.12 || (expired && now - (nearSince ?? now) >= 0.12) {
+                if advanced {
+                    previous = (now, frame)
+                    tightSince = abs(error) <= tolerance ? tightSince ?? now : nil
+                    nearSince = abs(error) <= 0.25 ? nearSince ?? now : nil
+                }
+                // A duplicate poll can still drive rate and cue decisions,
+                // but even at the deadline it cannot prove the video moved.
+                if advanced, now - (tightSince ?? now) >= 0.12 {
+                    return .finish(.locked(errorMs: Int((error * 1000).rounded())))
+                }
+                // A 25 fps decoder can return a duplicate on the deadline.
+                // Count only the interval proven by distinct frames, and
+                // recheck the live target even on that final duplicate.
+                if expired, abs(error) <= 0.25, let last = previous, let nearSince,
+                   now - last.at <= 0.08, last.at - nearSince >= 0.12 {
                     return .finish(.locked(errorMs: Int((error * 1000).rounded())))
                 }
             }
@@ -492,23 +507,24 @@ extension VideoSync {
                     resetEvidence()
                     return .pause
                 } else if canSeek {
-                    let lead = frame.bufferedAhead >= 4.0 ? 0.65 * rate : rate
+                    let lead = Self.targetIsBuffered(error: error, ahead: frame.bufferedAhead) ? 1.2 * rate : 1.5 * rate
                     return cue(target + lead, at: now, serial: frame.seekSerial)
                 } else {
                     phase = .following
                 }
             case .seeking(let sent, let position, let serial):
-                // The iframe API queues seekTo. Ignore pre-command samples.
-                guard frame.seekSerial != serial || now - sent >= 0.25 else { return .wait }
+                // The iframe API queues seekTo. Ignore pre-command samples;
+                // a direct element seek may take longer to report 'seeking'.
+                guard frame.seekSerial != serial || now - sent >= 0.50 else { return .wait }
                 if canSeek, seeks < 3 {
                     if error < -0.10 {
                         let latency = now - sent
                         let snap = max(0, position - frame.time)
                         let lead: Double
-                        if frame.bufferedAhead >= 4.0 {
-                            lead = min(1.5 * rate, max(0.8 * rate, 0.65 * rate + min(0.7 * rate, snap)))
+                        if Self.targetIsBuffered(error: error, ahead: frame.bufferedAhead) {
+                            lead = min(1.5 * rate, max(1.2 * rate, 1.2 * rate + min(0.3 * rate, snap)))
                         } else {
-                            lead = min(2.5 * rate, (0.6 + min(1.0, latency)) * rate + snap)
+                            lead = min(2.5 * rate, (1.2 + min(1.0, latency)) * rate + snap)
                         }
                         return cue(target + lead, at: now, serial: frame.seekSerial)
                     }
@@ -543,7 +559,12 @@ extension VideoSync {
                     if let behind = followingBehind {
                         if now - behind.since >= 0.45 {
                             if error <= behind.error + 0.08 {
-                                return cue(target + min(2.0 * rate, 1.1 * rate + min(0.8 * rate, -error)), at: now, serial: frame.seekSerial)
+                                if deadline - now < 1.8 {
+                                    deadline = max(deadline, min(7.5, now + 2.8))
+                                }
+                                if deadline - now >= 1.8 {
+                                    return cue(target + min(2.0 * rate, 1.1 * rate + min(0.8 * rate, -error)), at: now, serial: frame.seekSerial)
+                                }
                             }
                             followingBehind = (now, error)
                         }
@@ -572,8 +593,16 @@ extension VideoSync {
             return abs(frame.rate - desired) > 0.01 ? .rate(desired) : .wait
         }
 
+        /// Whether `target` lies inside the ahead-buffered range with margin.
+        private static func targetIsBuffered(error: Double, ahead: Double) -> Bool {
+            if error <= 0 { return -error + 2.0 <= ahead }
+            return ahead >= 1.5
+        }
+
         private mutating func cue(_ position: Double, at now: Double, serial: Int) -> Step {
             seeks += 1
+            // Give late seeks time to land, without an unbounded retry loop.
+            deadline = max(deadline, min(7.5, now + 1.8))
             released = nil
             followingBehind = nil
             phase = .seeking(at: now, position: position, serial: serial)
