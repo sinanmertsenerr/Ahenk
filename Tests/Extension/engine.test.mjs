@@ -13,6 +13,8 @@ function readScript(relPath) {
 }
 
 function createYouTubeMusicEnv({
+  hostname = 'music.youtube.com',
+  withElement = true,
   videoId = 'ahenkLive01',
   title = 'Trap House',
   author = 'Nova Atlas',
@@ -32,6 +34,7 @@ function createYouTubeMusicEnv({
   seeking = false,
   playbackRate = 1,
   initialNow = 1_762_700_000_000,
+  networkFetch = async () => ({}),
 } = {}) {
   let clock = initialNow;
   const posted = [];
@@ -39,7 +42,18 @@ function createYouTubeMusicEnv({
   let nextTimerId = 1;
   const messageListeners = [];
 
-  const media = {
+  class Media extends EventTarget {
+    play() { return Promise.resolve(); }
+  }
+  class Session {
+    setPositionState() {}
+    get playbackState() { return this.status || 'none'; }
+    set playbackState(value) { this.status = value; }
+    get metadata() { return this.meta; }
+    set metadata(value) { this.meta = value; }
+  }
+  const media = Object.assign(new Media(), {
+    localName: 'video',
     isConnected: true,
     paused,
     ended,
@@ -51,7 +65,7 @@ function createYouTubeMusicEnv({
     currentSrc: 'blob:https://music.youtube.com/stream',
     src: '',
     volume: 1,
-  };
+  });
 
   const state = {
     videoId,
@@ -70,7 +84,7 @@ function createYouTubeMusicEnv({
   };
 
   const player = {
-    classList: { contains: () => false },
+    classList: { contains: () => !!state.ad },
     getPlayerState: () => state.playerState,
     getDuration: () => state.duration,
     getCurrentTime: () => state.currentTime,
@@ -103,7 +117,7 @@ function createYouTubeMusicEnv({
   };
 
   const ytMusicApp = {
-    networkManager: { fetch: async () => ({}) },
+    networkManager: { fetch: networkFetch },
   };
 
   class FakeDate extends Date {
@@ -117,6 +131,9 @@ function createYouTubeMusicEnv({
   }
 
   const context = {
+    HTMLMediaElement: Media,
+    MediaSession: Session,
+    XMLHttpRequest: class { open() {} },
     Date: FakeDate,
     URL,
     URLSearchParams,
@@ -144,7 +161,7 @@ function createYouTubeMusicEnv({
       timers.delete(id);
     },
     location: {
-      hostname: 'music.youtube.com',
+      hostname,
       origin: 'https://music.youtube.com',
       href: `https://music.youtube.com/watch?v=${videoId}`,
       pathname: '/watch',
@@ -152,10 +169,7 @@ function createYouTubeMusicEnv({
     },
     navigator: {
       language: 'en-US',
-      mediaSession: {
-        metadata: null,
-        playbackState: 'none',
-      },
+      mediaSession: new Session(),
     },
     document: {
       hidden: false,
@@ -168,22 +182,11 @@ function createYouTubeMusicEnv({
         return null;
       },
       querySelectorAll(selector) {
-        if (selector === 'video, audio') return [media];
+        if (selector === 'video, audio' && withElement) return [media];
         return [];
       },
       addEventListener() {},
       removeEventListener() {},
-    },
-    __ahenkHooks: {
-      state: {
-        media: [media],
-        handlers: new Map(),
-        position: null,
-        positionAt: 0,
-        metadataAt: 0,
-        onJSON: null,
-      },
-      subscribe: () => () => {},
     },
     postMessage(payload) {
       if (payload && payload.__ahenk === 'page') posted.push(payload.message);
@@ -206,10 +209,12 @@ function createYouTubeMusicEnv({
     'Extension/lib/common.js',
     'Extension/lib/lyrics.js',
     'Extension/lib/sound.js',
+    'Extension/page/hooks.js',
     'Extension/page/sites.js',
     'Extension/page/engine.js',
   ]) {
     vm.runInContext(readScript(script), context, { filename: script });
+    if (withElement && script.endsWith('hooks.js')) context.__ahenkHooks.remember(media);
   }
   const vmWindow = vm.runInContext('window', context);
 
@@ -220,6 +225,16 @@ function createYouTubeMusicEnv({
     posted,
     advance(ms) {
       clock += ms;
+    },
+    async event(type) {
+      media.dispatchEvent(new Event(type));
+      await Promise.resolve();
+    },
+    poll(ms) {
+      clock += ms;
+      for (const [id, timer] of [...timers]) {
+        if (timer.at <= clock && timers.delete(id)) timer.fn();
+      }
     },
     resync() {
       for (const listener of messageListeners) {
@@ -366,4 +381,228 @@ test('stale idMismatch while paused and durationMismatch are strictly bounded to
 test('background soundRuns treats WebKit readyState >= 2 as playing', () => {
   const bg = readScript('Extension/background.js');
   assert.match(bg, /media\.readyState\s*>=\s*2/, 'background.js soundRuns must use readyState >= 2 for WebKit');
+});
+
+for (const hostname of ['www.youtube.com', 'music.youtube.com']) {
+  test(hostname + ' prefers a live, validated video sample and respects the player state', () => {
+    const env = createYouTubeMusicEnv({ hostname, currentTime: 20 });
+    try {
+      env.media.currentTime = 20.32;
+      env.resync();
+      assert.equal(env.latestState().position, 20.32);
+      for (const [key, invalid] of Object.entries({ isConnected: false, seeking: true, readyState: 1, currentTime: NaN, duration: 198, localName: 'audio' })) {
+        const original = env.media[key];
+        env.media[key] = invalid;
+        env.resync();
+        assert.equal(env.latestState().position, 20, key);
+        env.media[key] = original;
+      }
+      env.state.playerState = 3;
+      env.resync();
+      assert.equal(env.latestState().state, 'paused');
+      env.state.ad = true;
+      env.resync();
+      assert.equal(env.latestState().kind, 'advertisement');
+      assert.equal(env.latestState().position, 20);
+    } finally {
+      env.retire();
+    }
+  });
+}
+
+test('sample time is read beside currentTime, before expensive metadata and capability reads', () => {
+  const env = createYouTubeMusicEnv();
+  const before = env.context.Date.now();
+  Object.defineProperty(env.media, 'currentTime', { get() { env.advance(87); return 10; } });
+  env.resync();
+  assert.equal(env.latestState().sampledAt, before + 87);
+  env.retire();
+});
+
+test('urgent events bypass debounce, freeze on stalls and report a paused 80 ms seek', async () => {
+  const env = createYouTubeMusicEnv({ currentTime: 15 });
+  for (const event of ['waiting', 'stalled', 'seeking']) {
+    await env.event(event);
+    assert.equal(env.latestState().state, 'paused', event);
+    assert.equal(env.latestState().rate, 0);
+    env.advance(2000);
+    env.resync();
+    assert.equal(env.latestState().position, 15);
+    await env.event(event === 'seeking' ? 'seeked' : 'playing');
+    assert.equal(env.latestState().state, 'playing');
+  }
+  env.media.playbackRate = 1.5;
+  await env.event('ratechange');
+  assert.equal(env.latestState().rate, 1.5);
+  env.media.paused = true;
+  await env.event('pause');
+  assert.equal(env.latestState().state, 'paused');
+  env.media.currentTime = 15.08;
+  await env.event('seeked');
+  assert.equal(env.latestState().position, 15.08);
+  env.retire();
+});
+
+test('direct clocks report drift on the next sample and refresh at 2 s then 5 s', async () => {
+  const env = createYouTubeMusicEnv({ currentTime: 10 });
+  const count = () => env.posted.filter((message) => message.kind === 'state').length;
+  for (let second = 1; second <= 15; second++) {
+    env.media.currentTime += 1;
+    env.poll(1000);
+    assert.equal(count(), 1 + Math.floor(Math.min(10, second) / 2) + (second === 15 ? 1 : 0));
+  }
+  for (const drift of [0.08, 0.3]) {
+    env.media.currentTime += 1 + drift;
+    env.poll(1000);
+    assert.equal(env.latestState().position, env.media.currentTime);
+  }
+  env.media.currentTime = 75;
+  await env.event('seeked');
+  assert.equal(env.latestState().position, 75);
+  env.media.currentTime = 77;
+  env.poll(2000);
+  assert.equal(env.latestState().position, 77);
+  env.retire();
+});
+
+test('SPA navigation does not reuse the 122 s timeline, even past the metadata grace', () => {
+  for (const first of ['video', 'player']) {
+    const env = createYouTubeMusicEnv({ currentTime: 122 });
+    Object.assign(env.state, { title: 'New song', videoId: 'ahenkNew002' });
+    env.resync();
+    env.advance(1000);
+    env.resync();
+    assert.equal(env.latestState().trackId, 'ahenkNew002');
+    assert.equal(env.latestState().position, undefined);
+    env.state.responseVideoId = env.state.videoId;
+    env.advance(1000);
+    env.state.currentTime = env.media.currentTime = 124;
+    env.resync();
+    assert.equal(env.latestState().position, undefined);
+    if (first === 'video') env.media.currentTime = 0.12;
+    else env.state.currentTime = 0.12;
+    env.resync();
+    assert.equal(env.latestState().position, 0.12);
+    env.advance(1000);
+    env.resync();
+    assert.equal(env.latestState().position, 0.12);
+    env.media.currentTime = 1.12;
+    env.resync();
+    assert.equal(env.latestState().position, 1.12);
+    const leaked = env.posted.some(({ state }) => state?.trackId === 'ahenkNew002' && state.position >= 122);
+    assert.equal(leaked, false);
+    env.retire();
+  }
+});
+
+for (const withElement of [true, false]) {
+  test('MediaSession reanchors on ' + (withElement ? 'active element' : 'session') + ' pause and resume', async () => {
+    const env = createYouTubeMusicEnv({ hostname: 'open.spotify.com', withElement });
+    const session = env.context.navigator.mediaSession;
+    session.metadata = { title: 'North', artist: 'Lake' };
+    session.playbackState = 'playing';
+    session.setPositionState({ position: 10, duration: 180, playbackRate: 1.5 });
+    await Promise.resolve();
+    env.advance(4000);
+    if (withElement) {
+      env.media.paused = true;
+      await env.event('pause');
+    } else {
+      session.playbackState = 'paused';
+      await Promise.resolve();
+    }
+    assert.equal(env.latestState().position, 16);
+    env.advance(30000);
+    env.resync();
+    assert.equal(env.latestState().position, 16);
+    if (withElement) {
+      env.media.paused = false;
+      await env.event('playing');
+    } else {
+      session.playbackState = 'playing';
+      await Promise.resolve();
+    }
+    assert.equal(env.latestState().position, 16);
+    env.advance(2000);
+    env.resync();
+    assert.equal(env.latestState().position, 19);
+    env.retire();
+  });
+}
+
+test('clip job forwards expectedSongId through engine and sites to select the exact counterpart', async () => {
+  const renderer = (videoId, length, musicVideoType) => ({
+    playlistPanelVideoRenderer: {
+      videoId,
+      lengthText: { runs: [{ text: length }] },
+      ...(musicVideoType ? {
+        navigationEndpoint: {
+          watchEndpoint: {
+            watchEndpointMusicSupportedConfigs: {
+              watchEndpointMusicConfig: { musicVideoType },
+            },
+          },
+        },
+      } : {}),
+    },
+  });
+  const nextResponse = {
+    contents: [{
+      playlistPanelVideoWrapperRenderer: {
+        primaryRenderer: renderer('ahenkMock0V', '4:22', 'MUSIC_VIDEO_TYPE_OMV'),
+        counterpart: [
+          {
+            counterpartRenderer: renderer('ahenkMock01', '3:34', 'MUSIC_VIDEO_TYPE_ATV'),
+            segmentMap: { segment: [{ primaryVideoStartTimeMilliseconds: '10000', counterpartVideoStartTimeMilliseconds: '0', durationMilliseconds: '60000' }] },
+          },
+          {
+            counterpartRenderer: renderer('ahenkMock02', '3:38', 'MUSIC_VIDEO_TYPE_ATV'),
+            segmentMap: { segment: [{ primaryVideoStartTimeMilliseconds: '41000', counterpartVideoStartTimeMilliseconds: '613', durationMilliseconds: '120000' }] },
+          },
+          {
+            counterpartRenderer: renderer('ahenkMock03', '3:40'),
+            segmentMap: { segment: [{ primaryVideoStartTimeMilliseconds: '25000', counterpartVideoStartTimeMilliseconds: '500', durationMilliseconds: '90000' }] },
+          },
+        ],
+      },
+    }],
+  };
+  const fetched = [];
+  const env = createYouTubeMusicEnv({
+    networkFetch: async (path, body) => {
+      fetched.push({ path, body });
+      return nextResponse;
+    },
+  });
+  try {
+    const engine = env.context.__ahenkEngine;
+    assert.equal(engine.take({ kind: 'job', id: 'clip-exact', job: { request: 'clip', site: 'youtubeMusic', videoId: 'ahenkMock0V', expectedSongId: 'ahenkMock02' } }), true);
+    const exact = await engine.settled('clip-exact');
+    assert.equal(exact.ok, true);
+    assert.deepEqual(JSON.parse(JSON.stringify(exact.clip)), {
+      videoId: 'ahenkMock0V',
+      songId: 'ahenkMock02',
+      songSeconds: 218,
+      songVideoType: 'MUSIC_VIDEO_TYPE_ATV',
+      segments: [{ video: 41, song: 0.613, duration: 120 }],
+    });
+
+    // Exact recording beats an earlier explicitly typed ATV counterpart.
+    assert.equal(engine.take({ kind: 'job', id: 'clip-untyped', job: { request: 'clip', site: 'youtubeMusic', videoId: 'ahenkMock0V', expectedSongId: 'ahenkMock03' } }), true);
+    const untyped = await engine.settled('clip-untyped');
+    assert.equal(untyped.ok, true);
+    assert.equal(untyped.clip.songId, 'ahenkMock03');
+    assert.deepEqual(JSON.parse(JSON.stringify(untyped.clip.segments)), [{ video: 25, song: 0.5, duration: 90 }]);
+
+    // Without expectedSongId, the first typed ATV counterpart wins.
+    assert.equal(engine.take({ kind: 'job', id: 'clip-default', job: { request: 'clip', site: 'youtubeMusic', videoId: 'ahenkMock0V' } }), true);
+    const fallback = await engine.settled('clip-default');
+    assert.equal(fallback.ok, true);
+    assert.equal(fallback.clip.songId, 'ahenkMock01');
+    assert.equal(fetched.length, 3);
+    assert.equal(fetched[0].path, '/next');
+    assert.equal(fetched[0].body.videoId, 'ahenkMock0V');
+  } finally {
+    env.retire();
+  }
 });

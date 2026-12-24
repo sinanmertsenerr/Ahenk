@@ -374,7 +374,7 @@
   /** Whether a new state is worth telling Ahenk (beyond the position moving on). */
   function noticeableChange(previous, next, now) {
     if (!previous) return true;
-    const keys = ['title', 'artist', 'album', 'artwork', 'state', 'liked', 'shuffle', 'repeat', 'trackId', 'trackUrl', 'kind', 'musicVideoType', 'active', 'url'];
+    const keys = ['title', 'artist', 'album', 'artwork', 'state', 'liked', 'shuffle', 'repeat', 'trackId', 'trackUrl', 'kind', 'musicVideoType', 'active', 'url', 'coarseClock'];
     for (const key of keys) if ((previous[key] ?? null) !== (next[key] ?? null)) return true;
     if (Math.abs((previous.duration || 0) - (next.duration || 0)) > 1) return true;
     if (Math.abs((previous.volume ?? -1) - (next.volume ?? -1)) > 0.02) return true;
@@ -382,8 +382,8 @@
     if ((previous.can || []).join(',') !== (next.can || []).join(',')) return true;
     // A seek: the position is not where playback would have taken it.
     if (typeof next.position === 'number' && typeof previous.position === 'number') {
-      const elapsed = previous.state === 'playing' ? ((now || next.sampledAt) - previous.sampledAt) / 1000 * (previous.rate || 1) : 0;
-      if (Math.abs(previous.position + elapsed - next.position) > 0.5) return true;
+      const elapsed = previous.state === 'playing' ? ((next.sampledAt ?? now) - previous.sampledAt) / 1000 * (previous.rate || 1) : 0;
+      if (Math.abs(previous.position + elapsed - next.position) > (next.coarseClock ? 1 : 0.06)) return true;
     } else if ((typeof next.position === 'number') !== (typeof previous.position === 'number')) {
       return true;
     }
@@ -417,7 +417,7 @@
    * the answer does not pair `videoId` with a song (no video of its own,
    * or a listener the site does not offer the switch to).
    */
-  function clipSegments(response, videoId) {
+  function clipSegments(response, videoId, expectedSongId) {
     if (!videoId || youtubeVideoId(videoId) !== videoId) return null;
     const seconds = (value) => {
       if (typeof value !== 'number' && !(typeof value === 'string' && /^\d+$/.test(value))) return null;
@@ -426,7 +426,9 @@
     };
     const type = (item) => musicVideoType(item.navigationEndpoint?.watchEndpoint
       ?.watchEndpointMusicSupportedConfigs?.watchEndpointMusicConfig || item);
+    const audio = (kind) => kind === 'MUSIC_VIDEO_TYPE_ATV' || kind === 'MUSIC_VIDEO_TYPE_PRIVATELY_OWNED_TRACK';
     let found = null;
+    let bestScore = -1;
     let visited = 0;
     (function walk(node) {
       if (!node || typeof node !== 'object' || (visited += 1) > 200000) return;
@@ -436,7 +438,7 @@
         for (const pair of wrapper.counterpart) {
           const other = pair?.counterpartRenderer?.playlistPanelVideoRenderer;
           const listed = pair?.segmentMap?.segment;
-          if (!other || !Array.isArray(listed) || primary.videoId === other.videoId) continue;
+          if (!other || !Array.isArray(listed) || listed.length > 64 || primary.videoId === other.videoId) continue;
           const reversed = other.videoId === videoId;
           if (!reversed && primary.videoId !== videoId) continue;
           const song = reversed ? primary : other;
@@ -444,10 +446,14 @@
           if (!song.videoId || youtubeVideoId(song.videoId) !== song.videoId) continue;
           const videoType = type(video);
           const songType = type(song);
-          if (videoType === 'MUSIC_VIDEO_TYPE_ATV' || (songType && songType !== 'MUSIC_VIDEO_TYPE_ATV')) continue;
+          if (audio(videoType) || (songType && !audio(songType))) continue;
           // Only reverse a wrapper when at least one side carries explicit type evidence
           // that primary is the audio track or counterpart is a non-ATV video.
-          if (reversed && songType !== 'MUSIC_VIDEO_TYPE_ATV' && !videoType) continue;
+          if (reversed && !audio(songType) && !videoType) continue;
+          // A negative coordinate invalidates the map. Dropping only that
+          // span would leave an apparently valid but incomplete alignment.
+          if (listed.some((segment) => segment?.primaryVideoStartTimeMilliseconds < 0
+              || segment?.counterpartVideoStartTimeMilliseconds < 0 || segment?.durationMilliseconds < 0)) continue;
           const segments = [];
           for (const segment of listed) {
             const a = seconds(segment?.primaryVideoStartTimeMilliseconds);
@@ -455,12 +461,13 @@
             const duration = seconds(segment?.durationMilliseconds);
             if (a === null || b === null || !duration) continue;
             segments.push({ video: reversed ? b : a, song: reversed ? a : b, duration });
-            if (segments.length === 64) break;
           }
           if (!segments.length) continue;
           const songSeconds = parseClock(song.lengthText?.runs?.[0]?.text || song.lengthText?.simpleText) || undefined;
-          // Prefer an explicitly identified audio track to an untyped pair.
-          if (!found || (!found.songVideoType && songType)) {
+          // An exact recording wins even over an explicitly typed alternative.
+          const score = (song.videoId === expectedSongId ? 2 : 0) + (songType ? 1 : 0);
+          if (score > bestScore) {
+            bestScore = score;
             found = { videoId, songId: song.videoId, songSeconds, segments };
             if (reversed) found.direction = 'counterpart';
             if (songType) found.songVideoType = songType;

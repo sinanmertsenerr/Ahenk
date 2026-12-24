@@ -66,9 +66,19 @@ struct BridgeRegistryTests {
         _ = registry.received(.tabs([tab(1, "Quiet Engines")]), from: 2, at: t0)
         #expect(registry.received(.ping, from: 2, at: t0 + 20) == [.send(.pong, to: 2)])
         #expect(registry.tick(now: t0 + 60).isEmpty, "the ping kept it alive")
-        let closed = registry.tick(now: t0 + 20 + BridgeProtocol.idleTimeout)
-        #expect(closed.contains(.tabsChanged) && closed.contains { if case .close(2, _) = $0 { true } else { false } })
-        #expect(registry.reports(now: t0).isEmpty)
+        let probe = t0 + 20 + BridgeProtocol.idleTimeout
+        #expect(registry.tick(now: probe) == [.send(.ping, to: 2)])
+        #expect(registry.nextDeadline == probe + registry.timing.probeTimeout)
+        #expect(registry.tick(now: probe + 1).isEmpty)
+        let timeout = probe + registry.timing.probeTimeout
+        #expect(registry.tick(now: timeout) == [.close(2, reason: "no answer to heartbeat probe")])
+        #expect(registry.locate(tabKey: "p2/1") == nil)
+        #expect(registry.reports(now: timeout).first?.sampledAt == t0)
+        let expiry = timeout + registry.timing.reconnectGrace
+        #expect(registry.nextDeadline == expiry)
+        #expect(registry.tick(now: expiry) == [.tabsChanged])
+        #expect(registry.reports(now: expiry).isEmpty)
+        #expect(registry.nextDeadline == nil)
     }
 
     @Test("A browser that cannot be looked up still reports, after a moment")
@@ -121,8 +131,10 @@ struct BridgeRegistryTests {
         #expect(Set(reports.map(\.playerID)).count == 3)
         #expect(registry.summaries(now: t0).map(\.tabs.count) == [2, 1])
         #expect(registry.received(.tabRemoved(tabID: 2), from: 1, at: t0) == [.tabsChanged])
-        #expect(registry.closed(2) == [.tabsChanged])
-        #expect(registry.reports(now: t0).map(\.tabID) == ["chrome-profile/1"])
+        #expect(registry.closed(2, at: t0).isEmpty)
+        #expect(registry.summaries(now: t0).count == 1)
+        #expect(registry.tick(now: t0 + 3) == [.tabsChanged])
+        #expect(registry.reports(now: t0 + 3).map(\.tabID) == ["chrome-profile/1"])
     }
 
     @Test("An unchanged tab is no change; a result and lyrics pass through")
@@ -264,5 +276,58 @@ struct BrowserIdentityTests {
         let chromium = BrowserIdentity.bundleCandidates(for: BridgeBrowser(name: "Chromium"))
         #expect(chromium.contains(KnownApps.search) && chromium.contains("company.thebrowser.Browser"))
         #expect(Set(chromium).count == chromium.count)
+    }
+}
+
+extension BridgeRegistryTests {
+    @Test("A long sleep triggers one probe and any live reply resets the deadline")
+    func wake() {
+        var registry = BridgeRegistry(appVersion: "test")
+        registry.opened(1, at: t0)
+        _ = registry.received(hello("wake"), from: 1, at: t0)
+        _ = registry.identified(1, as: chrome)
+        _ = registry.received(.tab(tab(5, "Sleeping")), from: 1, at: t0)
+        let wake = t0 + 7200
+        #expect(registry.tick(now: wake) == [.send(.ping, to: 1)])
+        _ = registry.received(.pong, from: 1, at: wake + 1)
+        #expect(registry.nextDeadline == wake + 1 + registry.timing.idleTimeout)
+        #expect(registry.tick(now: wake + 10).isEmpty)
+        #expect(registry.connections[1] != nil)
+        _ = registry.closed(1, at: wake + 10)
+        registry.opened(2, at: wake + 11)
+        _ = registry.received(hello("wake"), from: 2, at: wake + 11)
+        _ = registry.received(.tabs([tab(5, "Sleeping")]), from: 2, at: wake + 11)
+        #expect(registry.reports(now: wake + 11).first?.sampledAt == t0)
+        #expect(registry.nextDeadline == wake + 10 + registry.timing.reconnectGrace)
+        _ = registry.received(.tab(tab(5, "Fresh", at: wake + 12)), from: 2, at: wake + 12)
+        #expect(registry.reports(now: wake + 12).first?.sampledAt == wake + 12)
+    }
+
+    @Test("A dropped worker retains presentation only, and each resync replaces its own tab")
+    func disconnectedGrace() {
+        var registry = BridgeRegistry(appVersion: "test")
+        registry.opened(1, at: t0)
+        _ = registry.received(hello("p"), from: 1, at: t0)
+        _ = registry.identified(1, as: chrome)
+        _ = registry.received(.tabs([tab(1, "First"), tab(2, "Second")]), from: 1, at: t0)
+        let before = registry.reports(now: t0)
+        #expect(registry.closed(1, at: t0 + 5).isEmpty)
+        #expect(registry.locate(tabKey: "p/1") == nil)
+        #expect(registry.summaries(now: t0 + 5).isEmpty)
+        #expect(registry.reports(now: t0 + 5) == before)
+
+        registry.opened(2, at: t0 + 6)
+        _ = registry.received(hello("p"), from: 2, at: t0 + 6)
+        #expect(registry.received(.tabs([]), from: 2, at: t0 + 6).isEmpty)
+        #expect(registry.reports(now: t0 + 6).count == 2)
+        _ = registry.received(.tab(tab(2, "Fresh", at: t0 + 6)), from: 2, at: t0 + 6)
+        let updated = registry.reports(now: t0 + 6)
+        #expect(updated.map(\.title) == ["First", "Fresh"])
+        #expect(updated.map(\.sampledAt) == [t0, t0 + 6])
+        #expect(registry.locate(tabKey: "p/2")?.connection == 2)
+        #expect(registry.nextDeadline == t0 + 5 + registry.timing.reconnectGrace)
+        #expect(registry.tick(now: t0 + 8) == [.tabsChanged])
+        #expect(registry.reports(now: t0 + 8).map(\.title) == ["Fresh"])
+        #expect(registry.locate(tabKey: "p/1") == nil)
     }
 }

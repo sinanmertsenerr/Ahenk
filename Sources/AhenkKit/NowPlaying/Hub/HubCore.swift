@@ -184,6 +184,19 @@ public struct HubCore: Sendable {
         }
         expectations = expectations.filter { present.contains($0.key) }
 
+        // The system names the browser, the extension names a tab. Preserve
+        // the start order and the user's choice when that same player gets
+        // its definitive ID. Never transfer a choice between two tabs.
+        var previousActive = state.activeID
+        for old in state.players where !present.contains(old.id) {
+            let matches = players.filter { isHandoff(from: old, to: $0) }
+            guard matches.count == 1, let next = matches.first else { continue }
+            if let start = starts.removeValue(forKey: old.id) { starts[next.id] = start }
+            if let last = old.lastPlayingAt { lastPlayingAt[next.id] = last }
+            if override?.player == old.id { override?.player = next.id }
+            if previousActive == old.id { previousActive = next.id }
+        }
+
         // Who plays since when.
         for index in players.indices {
             let id = players[index].id
@@ -250,7 +263,7 @@ public struct HubCore: Sendable {
                 active = preferred
             } else if let newest = playing.first {
                 active = newest.id
-            } else if let previous = state.activeID, present.contains(previous) {
+            } else if let previous = previousActive, present.contains(previous) {
                 active = previous
             } else {
                 active = players.first?.id
@@ -303,6 +316,14 @@ public struct HubCore: Sendable {
             let priority = priorities[provider] ?? 0
             visible[provider] = snapshots.filter { snapshot in
                 guard let app = snapshot.bundleIdentifier, let shadow = shadows[app], priority < shadow.priority else { return true }
+                // A bridge pause (including buffering) can arrive before
+                // MediaRemote catches up. An older playing sample for that
+                // recording must not restart the clock during the stall.
+                if snapshot.isPlaying, shadow.snapshots.contains(where: { tab in
+                    !tab.isPlaying && tab.isPositionKnown && tab.timestamp > snapshot.timestamp
+                        && (configuration.selection != .pinned(snapshot.track.source) || tab.track.source == snapshot.track.source)
+                        && Self.matchesRecording(snapshot, tab)
+                }) { return false }
                 // Older extensions refresh a playing clock every 30 s.
                 // A newer system sample must not be hidden indefinitely by
                 // a frozen tab, even when its title never changed.
@@ -339,13 +360,41 @@ public struct HubCore: Sendable {
         return visible
     }
 
+    /// Match the recording across a change of provider without replacing the
+    /// bridge's real track ID, instance, command routing or clock.
+    func isHandoff(from old: HubPlayer, to new: HubPlayer) -> Bool {
+        guard let app = old.id.bundleIdentifier, app == new.id.bundleIdentifier,
+              (old.id.instance == nil) != (new.id.instance == nil),
+              old.providerIDs.contains(where: shadowing.contains) != new.providerIDs.contains(where: shadowing.contains)
+        else { return false }
+        return Self.matchesRecording(old.snapshot, new.snapshot)
+    }
+
+    private static func matchesRecording(_ a: NowPlayingSnapshot, _ b: NowPlayingSnapshot) -> Bool {
+        guard a.contentKind != .advertisement, b.contentKind != .advertisement,
+              a.track.duration <= 0 || b.track.duration <= 0 || abs(a.track.duration - b.track.duration) <= 3,
+              a.songVideoKind == nil || b.songVideoKind == nil || a.songVideoKind == b.songVideoKind
+        else { return false }
+        if let first = BrowserSite.youtubeVideoID(a.track.id), let second = BrowserSite.youtubeVideoID(b.track.id) {
+            return first == second
+        }
+        return Self.describesSameSong(a, b)
+    }
+
     /// Whether a system report and a tab describe one song, whatever source
     /// each names (the system's guess is often "another app"): the same core
     /// title, or one containing the other (a site suffix, a tag), and
     /// artists that agree when both are known.
     static func describesSameSong(_ guess: NowPlayingSnapshot, _ tab: NowPlayingSnapshot) -> Bool {
-        let a = TrackMatching.coreTitle(guess.track.title)
-        let b = TrackMatching.coreTitle(tab.track.title)
+        func title(_ track: Track) -> String {
+            let core = TrackMatching.coreTitle(track.title)
+            for suffix in [" youtube music", " youtube"] where core.hasSuffix(suffix) {
+                return String(core.dropLast(suffix.count))
+            }
+            return core
+        }
+        let a = title(guess.track)
+        let b = title(tab.track)
         guard !a.isEmpty, !b.isEmpty else { return false }
         func overlaps(_ x: String, _ y: String) -> Bool {
             if x == y { return true }

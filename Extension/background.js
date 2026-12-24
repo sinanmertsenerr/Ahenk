@@ -169,8 +169,14 @@ function opened(socket, port, welcome) {
     }
     send(P.ping());
   }, every);
-  for (const tab of tabs.values()) throughRelay(tab, { kind: 'resync', newSession: true });
-  send(P.tabs(reportedTabs()));
+  // A worker may wake hours after its last sample. Let each page supply
+  // its own first anchor, including paused tabs. Activation must not replay
+  // the old state while a resync is in flight.
+  for (const tab of tabs.values()) {
+    tab.state = null;
+    tab.resyncAt = Date.now();
+    throughRelay(tab, { kind: 'resync', newSession: true });
+  }
 }
 
 // MARK: A newer extension in Ahenk's folder
@@ -546,7 +552,7 @@ function bestTab(site) {
 }
 
 async function startJob(message) {
-  const request = { request: message.request, site: message.site, song: message.song, playlistId: message.playlistId, playlistUrl: message.playlistUrl, index: message.index, volume: message.volume, from: message.from, seconds: message.seconds, videoId: message.videoId };
+  const request = { request: message.request, site: message.site, song: message.song, playlistId: message.playlistId, playlistUrl: message.playlistUrl, index: message.index, volume: message.volume, from: message.from, seconds: message.seconds, videoId: message.videoId, expectedSongId: message.expectedSongId };
   const specified = message.tabId != null;
   const tabId = specified ? message.tabId : bestTab(message.site);
   if (specified && (!Number.isInteger(tabId) || tabs.get(tabId)?.site !== message.site)) {
@@ -695,12 +701,14 @@ ext.runtime.onConnect.addListener((port) => {
   connect();
 
   port.onMessage.addListener((message) => {
-    if (!message || typeof message.kind !== 'string') return;
+    if (tab.port !== port || !message || typeof message.kind !== 'string') return;
     switch (message.kind) {
       case 'ready':
         pageReady(tabId);
         break;
       case 'state': {
+        if (tab.resyncAt && !(message.state?.sampledAt >= tab.resyncAt)) return;
+        tab.resyncAt = 0;
         const previous = tab.state;
         tab.state = Object.assign({}, message.state, { site });
         if (!previous || C.noticeableChange(previous, tab.state, Date.now()) || tab.state.state === 'playing') {

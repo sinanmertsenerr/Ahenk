@@ -72,6 +72,9 @@ public final class NowPlayingHub: NowPlayingProvider, Sendable {
     private let clock: @Sendable () -> Date
     private let usesTimer: Bool
     private let state: OSAllocatedUnfairLock<DriverState>
+    // Providers enter on different tasks. Enqueue deliveries in mutation
+    // order so a late yield cannot undo a handoff or replay a nil sample.
+    private let deliveries = DispatchQueue(label: "com.sinanmertsener.Ahenk.hub.delivery")
     private static let log = AhenkLogger(category: "hub")
 
     private struct DriverState: Sendable {
@@ -90,7 +93,7 @@ public final class NowPlayingHub: NowPlayingProvider, Sendable {
     }
 
     /// What one update has to send once the lock is released.
-    private struct Delivery {
+    private struct Delivery: Sendable {
         var snapshot: (value: NowPlayingSnapshot?, to: [AsyncStream<NowPlayingSnapshot?>.Continuation])?
         var state: (value: HubState, to: [AsyncStream<HubState>.Continuation])?
         var events: (values: [HubEvent], to: [AsyncStream<HubEvent>.Continuation])?
@@ -193,14 +196,14 @@ public final class NowPlayingHub: NowPlayingProvider, Sendable {
     public func snapshots() -> AsyncStream<NowPlayingSnapshot?> {
         let key = UUID()
         let (stream, continuation) = AsyncStream<NowPlayingSnapshot?>.makeStream(bufferingPolicy: .bufferingNewest(16))
-        let current = state.withLock { state -> NowPlayingSnapshot? in
+        state.withLock { state in
             state.snapshotContinuations[key] = continuation
-            return state.core.state.activeSnapshot
+            let current = state.core.state.activeSnapshot
+            deliveries.async { continuation.yield(current) }
         }
         continuation.onTermination = { [weak self] _ in
             self?.state.withLock { _ = $0.snapshotContinuations.removeValue(forKey: key) }
         }
-        continuation.yield(current)
         return stream
     }
 
@@ -209,14 +212,14 @@ public final class NowPlayingHub: NowPlayingProvider, Sendable {
     public func states() -> AsyncStream<HubState> {
         let key = UUID()
         let (stream, continuation) = AsyncStream<HubState>.makeStream(bufferingPolicy: .bufferingNewest(16))
-        let current = state.withLock { state -> HubState in
+        state.withLock { state in
             state.stateContinuations[key] = continuation
-            return state.core.state
+            let current = state.core.state
+            deliveries.async { continuation.yield(current) }
         }
         continuation.onTermination = { [weak self] _ in
             self?.state.withLock { _ = $0.stateContinuations.removeValue(forKey: key) }
         }
-        continuation.yield(current)
         return stream
     }
 
@@ -296,9 +299,12 @@ public final class NowPlayingHub: NowPlayingProvider, Sendable {
         let now = clock()
         let delivery = state.withLock { state -> Delivery in
             mutate(&state.core)
-            return publish(&state, now: now)
+            let delivery = publish(&state, now: now)
+            if delivery.snapshot != nil || delivery.state != nil || delivery.events != nil {
+                deliveries.async { delivery.send() }
+            }
+            return delivery
         }
-        delivery.send()
         if let player = delivery.introSkip {
             Self.log.notice("Starting the new song at 0:15 on \(player)")
             Task { await self.perform(.seek(to: IntroSkipPolicy.target), on: player) }
@@ -313,12 +319,25 @@ public final class NowPlayingHub: NowPlayingProvider, Sendable {
         let oldSnapshot = state.publishedSnapshot
         let newSnapshot = new.activeSnapshot
 
+        let handoff = old.active.flatMap { before in
+            new.active.map { state.core.isHandoff(from: before, to: $0) }
+        } ?? false
+        if old.activeID != new.activeID || old.active?.providerIDs.first != new.active?.providerIDs.first
+            || oldSnapshot?.track.id != newSnapshot?.track.id || oldSnapshot?.track.duration != newSnapshot?.track.duration
+            || oldSnapshot?.songVideoKind != newSnapshot?.songVideoKind {
+            Self.log.debug(
+                "Hub \(old.active?.providerIDs.first ?? "-") → \(new.active?.providerIDs.first ?? "-")"
+                + " player=\(new.activeID?.description ?? "-") track=\(newSnapshot?.track.id ?? "-")"
+                + " duration=\(newSnapshot?.track.duration ?? 0) videoKind=\(String(describing: newSnapshot?.songVideoKind))"
+            )
+        }
+
         var events: [HubEvent] = []
         if old.activeID != new.activeID {
             events.append(.activePlayerChanged(previous: old.activeID, current: new.activeID))
         }
         if let newSnapshot, let player = new.activeID {
-            if oldSnapshot.map({ !$0.isSameTrack(as: newSnapshot) }) ?? true {
+            if !handoff, oldSnapshot.map({ !$0.isSameTrack(as: newSnapshot) }) ?? true {
                 events.append(.trackChanged(player: player, previous: oldSnapshot, current: newSnapshot))
                 if state.core.configuration.startAtFifteenSeconds,
                    let started = state.startedAt, now.timeIntervalSince(started) >= Self.startupGrace,
@@ -326,7 +345,7 @@ public final class NowPlayingHub: NowPlayingProvider, Sendable {
                     state.lastIntroSkip = newSnapshot.track
                     delivery.introSkip = player
                 }
-            } else if let oldSnapshot, oldSnapshot.isPlaying != newSnapshot.isPlaying, old.activeID == new.activeID {
+            } else if let oldSnapshot, oldSnapshot.isPlaying != newSnapshot.isPlaying, old.activeID == new.activeID || handoff {
                 events.append(.playbackChanged(player: player, isPlaying: newSnapshot.isPlaying))
             }
         }
@@ -343,10 +362,9 @@ public final class NowPlayingHub: NowPlayingProvider, Sendable {
         let snapshotChanged: Bool
         switch (oldSnapshot, newSnapshot) {
         case (nil, nil): snapshotChanged = false
-        // The providers already drop reads that change nothing; a position
-        // they do correct (by a tenth of a second or more) must reach the
-        // lyrics.
-        case let (a?, b?): snapshotChanged = b.differsNoticeably(from: a, at: now, tolerance: 0.1) || old.activeID != new.activeID
+        case let (a?, b?):
+            let tolerance = new.active?.providerIDs.first == MediaRemoteProvider.providerID ? 0.15 : 0.06
+            snapshotChanged = b.differsNoticeably(from: a, at: now, tolerance: tolerance) || old.activeID != new.activeID
         default: snapshotChanged = true
         }
         if snapshotChanged {

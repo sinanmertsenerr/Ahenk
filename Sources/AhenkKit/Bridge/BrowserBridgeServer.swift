@@ -196,10 +196,8 @@ public final class BrowserBridgeServer: BrowserBridge, @unchecked Sendable {
         listener?.cancel()
         listener = nil
         listeningPort = nil
-        for (id, connection) in connections {
-            connection.cancel()
-            _ = registry.closed(id)
-        }
+        for connection in connections.values { connection.cancel() }
+        registry = BridgeRegistry(appVersion: configuration.appVersion, timing: configuration.timing)
         connections = [:]
         clientPorts = [:]
         for (_, entry) in pending { entry.continuation.resume(returning: .failure(.disconnected)) }
@@ -248,6 +246,7 @@ public final class BrowserBridgeServer: BrowserBridge, @unchecked Sendable {
             guard let self else { return }
             if let error {
                 Self.log.debug("Bridge: connection \(id) ended (\(error.localizedDescription))")
+                self.connectionEnded(id)
                 connection.cancel()
                 return
             }
@@ -255,6 +254,7 @@ public final class BrowserBridgeServer: BrowserBridge, @unchecked Sendable {
             // A close frame, or the other side went away without one (a
             // final, empty receive; the next one would fail).
             if metadata?.opcode == .close || (context?.isFinal == true && (data?.isEmpty ?? true)) {
+                self.connectionEnded(id)
                 connection.cancel()
                 return
             }
@@ -290,10 +290,8 @@ public final class BrowserBridgeServer: BrowserBridge, @unchecked Sendable {
             pending[key] = nil
             entry.continuation.resume(returning: .failure(.disconnected))
         }
-        apply(registry.closed(id))
+        apply(registry.closed(id, at: clock()))
         Self.log.info("Bridge: a browser disconnected (\(connections.count) still connected)")
-        rescheduleTimer()
-        publishSummaries()
     }
 
     private func apply(_ effects: [BridgeRegistry.Effect]) {
@@ -358,7 +356,7 @@ public final class BrowserBridgeServer: BrowserBridge, @unchecked Sendable {
         })
     }
 
-    // MARK: Timer (only while connections exist)
+    // MARK: Timer (connections and reconnect grace)
 
     private func rescheduleTimer() {
         guard let deadline = registry.nextDeadline else {

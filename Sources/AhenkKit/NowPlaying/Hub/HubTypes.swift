@@ -222,9 +222,10 @@ public struct PlaybackExpectation: Sendable, Equatable {
         return expectation
     }
 
-    func expectedPosition(at now: Date, playing: Bool) -> TimeInterval? {
+    func expectedPosition(at now: Date, playbackRate: Double) -> TimeInterval? {
         guard let position else { return nil }
-        return position + (playing ? max(0, now.timeIntervalSince(anchor)) : 0)
+        let projected = position + max(0, now.timeIntervalSince(anchor)) * playbackRate
+        return track.duration > 0 ? min(track.duration, projected) : projected
     }
 
     public func apply(to snapshot: NowPlayingSnapshot) -> NowPlayingSnapshot {
@@ -245,9 +246,11 @@ public struct PlaybackExpectation: Sendable, Equatable {
 
     public func isConfirmed(by snapshot: NowPlayingSnapshot, at now: Date) -> Bool {
         if let isPlaying, snapshot.isPlaying != isPlaying { return false }
-        if snapshot.isPositionKnown, let expected = expectedPosition(at: now, playing: isPlaying ?? snapshot.isPlaying),
-           abs(snapshot.elapsed(at: now) - expected) > 1.5 {
-            return false
+        if let expected = expectedPosition(at: snapshot.timestamp, playbackRate: snapshot.playbackRate) {
+            // Compare at the sample, before interpolation or end-of-track
+            // clamping can make a stale playhead look like confirmation.
+            guard snapshot.isPositionKnown, snapshot.timestamp >= anchor, snapshot.timestamp <= now,
+                  abs(snapshot.elapsedTime - expected) <= 1.5 else { return false }
         }
         if let isShuffled, snapshot.isShuffled != isShuffled { return false }
         if let repeatMode, snapshot.repeatMode != repeatMode { return false }

@@ -163,7 +163,7 @@ public final class BridgePlaybackRouter: BrowserPlaybackRouting, @unchecked Send
             ? .tabMissing : .noCapability)
     }
 
-    public func clipResult(ofVideo videoID: String) async -> Result<BridgeClip, BridgeFailure> {
+    public func clipResult(ofVideo videoID: String, expectedSongID: String? = nil) async -> Result<BridgeClip, BridgeFailure> {
         guard BrowserSite.youtubeVideoID(videoID) == videoID else { return .failure(.rejected("invalid-video-id")) }
         let tab: BrowserTabReport
         switch clipTarget() {
@@ -172,7 +172,7 @@ public final class BridgePlaybackRouter: BrowserPlaybackRouting, @unchecked Send
         }
         guard let connection = tab.connectionID, let tabID = tab.browserTabID else { return .failure(.tabMissing) }
         let answer = await server.requestResult({ id in
-            BridgeRequest(id: id, kind: .clip, site: BrowserSite.youtubeMusic.rawValue, tabID: tabID, videoID: videoID)
+            BridgeRequest(id: id, kind: .clip, site: BrowserSite.youtubeMusic.rawValue, tabID: tabID, videoID: videoID, expectedSongID: expectedSongID)
         }, on: connection, timeout: Self.readTimeout)
         return answer.flatMap { result in
             guard result.tabID == nil || result.tabID == tabID else { return .failure(.invalidResponse) }

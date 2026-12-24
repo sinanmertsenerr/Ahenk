@@ -174,8 +174,13 @@ test('what is worth telling Ahenk', () => {
   const later = (changes) => Object.assign({}, base, { position: 31, sampledAt: t + 1000 }, changes);
   assert.equal(C.noticeableChange(null, base, t), true);
   assert.equal(C.noticeableChange(base, later({}), t + 1000), false, 'only time went on');
-  assert.equal(C.noticeableChange(base, later({ position: 31.3 }), t + 1000), false, 'small jitter stays quiet');
-  assert.equal(C.noticeableChange(base, later({ position: 31.7 }), t + 1000), true, 'drift over 0.5 s is reported');
+  assert.equal(C.noticeableChange(base, later({ position: 31.04 }), t + 1000), false, 'small jitter stays quiet');
+  assert.equal(C.noticeableChange(base, later({ position: 31.08 }), t + 1000), true, '80 ms drift');
+  assert.equal(C.noticeableChange(base, later({ position: 31.3 }), t + 1000), true, '300 ms drift');
+  assert.equal(C.noticeableChange(base, later({}), t + 1400), false, 'relay latency is not clock drift');
+  const coarse = { ...base, coarseClock: true };
+  assert.equal(C.noticeableChange(coarse, later({ coarseClock: true, position: 31.8 }), t + 1000), false);
+  assert.equal(C.noticeableChange(coarse, later({ coarseClock: true, position: 32.1 }), t + 1000), true);
   assert.equal(C.noticeableChange(base, later({ position: 60 }), t + 1000), true, 'a seek');
   assert.equal(C.noticeableChange(base, later({ title: 'Quiet Engines' }), t + 1000), true);
   assert.equal(C.noticeableChange(base, later({ state: 'paused' }), t + 1000), true);
@@ -405,4 +410,31 @@ test('clipSegments examines all counterparts, prefers typed ATV, and handles rev
   assert.deepEqual(P.result('r15', true, { tabId: 41, clip }).clip, clip);
   // Requesting the ATV song ID itself must never pair as a music video.
   assert.equal(C.clipSegments(reversed, 'ahenkMock01'), null);
+});
+
+test('clip pairing honors the requested recording, private audio tracks and segment bounds', () => {
+  const videoId = 'ahenkMock0V';
+  const renderer = (id, type) => ({ playlistPanelVideoRenderer: { videoId: id, musicVideoType: 'MUSIC_VIDEO_TYPE_' + type } });
+  const segment = { primaryVideoStartTimeMilliseconds: 23000, counterpartVideoStartTimeMilliseconds: 500, durationMilliseconds: 1000 };
+  const pair = (id, type) => ({ counterpartRenderer: renderer(id, type), segmentMap: { segment: [segment] } });
+  const counterpart = [pair('ahenkMock01', 'ATV'), pair('ahenkMock02', 'ATV'), pair('ahenkMock03', 'PRIVATELY_OWNED_TRACK')];
+  const response = { playlistPanelVideoWrapperRenderer: { primaryRenderer: renderer(videoId, 'OMV'), counterpart } };
+  assert.equal(C.clipSegments(response, videoId).songId, 'ahenkMock01');
+  assert.equal(C.clipSegments(response, videoId, 'ahenkMock02').songId, 'ahenkMock02');
+  const clip = C.clipSegments(response, videoId, 'ahenkMock03');
+  assert.equal(clip.songId, 'ahenkMock03');
+  assert.equal(P.result('r', true, { clip }).clip.songVideoType, 'MUSIC_VIDEO_TYPE_PRIVATELY_OWNED_TRACK');
+  counterpart.splice(0, 2);
+  for (const key of ['primaryVideoStartTimeMilliseconds', 'counterpartVideoStartTimeMilliseconds']) {
+    counterpart[0].segmentMap.segment = [segment, { ...segment, [key]: -1 }];
+    assert.equal(C.clipSegments(response, videoId), null);
+  }
+  for (const key of ['video', 'song']) {
+    const invalid = { ...clip, segments: [{ ...clip.segments[0], [key]: -1 }] };
+    assert.equal(P.result('r', true, { clip: invalid }).clip, undefined);
+  }
+  counterpart[0].segmentMap.segment = Array(65).fill(segment);
+  assert.equal(C.clipSegments(response, videoId), null);
+  clip.segments = Array(65).fill(clip.segments[0]);
+  assert.equal(P.result('r', true, { clip }).clip, undefined);
 });

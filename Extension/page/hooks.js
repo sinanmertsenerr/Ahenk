@@ -15,6 +15,9 @@
     /** The last setPositionState() call and when it happened (ms). */
     position: null,
     positionAt: 0,
+    positionSetAt: 0,
+    positionRunning: false,
+    stalled: new WeakMap(),
     playbackState: null,
     metadataAt: 0,
     /** Media elements that played, newest last (at most a few). */
@@ -27,14 +30,18 @@
   };
 
   let scheduled = false;
-  function notify() {
+  let urgent = null;
+  function notify(reason) {
+    if (reason) urgent = reason;
     if (scheduled) return;
     scheduled = true;
     Promise.resolve().then(() => {
       scheduled = false;
+      const change = urgent;
+      urgent = null;
       for (const listener of listeners) {
         try {
-          listener();
+          listener(change);
         } catch (_) {
           // A listener's failure never reaches the site.
         }
@@ -42,13 +49,51 @@
     });
   }
 
+  // Account for the interval at the *old* play state before changing it.
+  // Keep positionSetAt separate so a pause cannot revive stale metadata.
+  function reanchor(running) {
+    if (running === state.positionRunning) return;
+    const now = Date.now();
+    const position = state.position;
+    if (position && state.positionRunning) {
+      const elapsed = Math.max(0, now - state.positionAt) / 1000;
+      position.position = Math.min(position.duration, position.position + elapsed * position.playbackRate);
+    }
+    state.positionAt = now;
+    state.positionRunning = running;
+  }
+
+  function mediaChanged(event) {
+    const element = event.target;
+    const name = event.type;
+    if (name === 'timeupdate') {
+      // A network stall can clear without another 'playing' event.
+      if (!state.stalled.has(element) || element.seeking || element.readyState < 2
+          || element.currentTime === state.stalled.get(element)) return;
+      state.stalled.delete(element);
+    } else if (name === 'waiting' || name === 'stalled' || name === 'seeking') {
+      state.stalled.set(element, element.currentTime);
+    } else if (name === 'playing' || name === 'seeked' || name === 'emptied') {
+      state.stalled.delete(element);
+    }
+    if (element === state.media.at(-1)) {
+      reanchor(!element.paused && !element.ended && !element.seeking && !state.stalled.has(element));
+    }
+    notify(name);
+  }
+
+  const observed = new WeakSet();
   function remember(element) {
     if (!(element instanceof HTMLMediaElement)) return;
     const index = state.media.indexOf(element);
     if (index >= 0) state.media.splice(index, 1);
-    else {
-      for (const name of ['play', 'pause', 'playing', 'seeked', 'ratechange', 'durationchange', 'emptied', 'ended', 'loadedmetadata', 'volumechange']) {
-        element.addEventListener(name, notify, { passive: true });
+    if (!observed.has(element)) {
+      observed.add(element);
+      for (const name of ['play', 'pause', 'playing', 'seeking', 'seeked', 'waiting', 'stalled', 'timeupdate', 'ratechange', 'emptied', 'ended']) {
+        element.addEventListener(name, mediaChanged, { passive: true });
+      }
+      for (const name of ['durationchange', 'loadedmetadata', 'volumechange']) {
+        element.addEventListener(name, () => notify(), { passive: true });
       }
     }
     state.media.push(element);
@@ -79,6 +124,11 @@
             ? { duration: value.duration, position: Number(value.position) || 0, playbackRate: Number.isFinite(value.playbackRate) ? value.playbackRate : 1 }
             : null;
           state.positionAt = Date.now();
+          state.positionSetAt = state.positionAt;
+          const element = state.media.at(-1);
+          state.positionRunning = element
+            ? !element.paused && !element.ended && !element.seeking && !state.stalled.has(element)
+            : this.playbackState === 'playing';
           notify();
         } catch (_) {
           // Ignored.
@@ -96,8 +146,12 @@
         set(value) {
           descriptor.set.call(this, value);
           if (property === 'metadata') state.metadataAt = Date.now();
-          else state.playbackState = String(value);
-          notify();
+          else {
+            state.playbackState = String(value);
+            const element = state.media.at(-1);
+            reanchor(value === 'playing' && !state.stalled.has(element));
+          }
+          notify(property === 'playbackState' ? property : null);
         },
       });
     }

@@ -94,15 +94,41 @@
   }
 
   let previousVideo = null;
+  let timeline = null;
+
+  // During SPA navigation getVideoData can switch before either clock.
+  // Qualify the clocks independently: one resetting must not let the other
+  // put the previous recording back on screen. Time alone is never proof.
+  function onTimeline(id, source, position, timing) {
+    if (!Number.isFinite(position) || position < 0) return false;
+    if (!previousVideo || !id) return true;
+    if (previousVideo.id !== id && timeline?.id !== id) {
+      timeline = { id, old: previousVideo, ready: new Set() };
+    }
+    if (timeline?.id !== id || timeline.ready.has(source)) return true;
+    const old = timeline.old;
+    const elapsed = Math.max(0, Date.now() - old.sampledAt) / 1000;
+    const reset = position < 3 && (old.position >= 3 || position < old.position || position === 0);
+    // Also allow a deep link / resumed song when the new duration is
+    // confirmed and its clock is outside the old playhead's path.
+    const distinct = !timing?.durationMismatch && !timing?.idMismatch && timing?.liveDataReady
+      && (position < old.position - 2.5 || position > old.position + elapsed * (old.rate || 1) + 2.5);
+    if (!reset && !distinct) return false;
+    timeline.ready.add(source);
+    return true;
+  }
+
   let transitionSince = 0;
   let transitionTrackId = null;
   let transitioning = false;
 
   function read() {
     transitioning = false;
-    const now = Date.now();
-    const element = activeElement();
     const timing = profile.timing ? call(() => profile.timing(), null) : null;
+    const element = timing?.video || activeElement();
+    // Injection into a tab already playing missed its initial play event.
+    if (element && !element.paused && !hooks.state.media.includes(element)) hooks.remember(element);
+    const now = Date.now();
     const sessionState = navigator.mediaSession ? navigator.mediaSession.playbackState : 'none';
     const positionState = hooks.state.position;
     const isYouTube = site === 'youtube' || site === 'youtubeMusic';
@@ -159,36 +185,54 @@
     let position;
     let duration;
     let rate = 1;
+    let sampledAt = now;
+    let coarseClock = false;
     // Whether it plays: the media element knows best, then the site's own
     // report to the system, then the site's controls.
     let playing;
     if (element) playing = !element.paused && !element.ended;
     else if (sessionState === 'playing' || sessionState === 'paused') playing = sessionState === 'playing';
     else playing = !!(timing && timing.playing);
-    const stalled = !!(timing?.buffering || (element && (element.readyState < 2 || element.seeking)));
+    const stalled = timing?.buffering || (element && (!isYouTube || element.isConnected)
+      && (element.readyState < 2 || element.seeking || hooks.state.stalled?.has(element)));
     if (stalled) playing = false;
-    // Where it is: YouTube's player API; else the site's setPositionState()
-    // for this song; else the element when it holds just this song; else
-    // the site's time display.
-    if (isYouTube && timing && timing.known && Number.isFinite(timing.position)) {
-      position = timing.position;
+    const matchesDuration = element && Number.isFinite(element.duration) && element.duration > 0
+      && (!timing?.duration || Math.abs(element.duration - timing.duration) <= 2.5);
+    if (isYouTube && timing) {
       duration = timing.duration;
       playing = !!timing.playing && !stalled;
-    } else if (positionState && positionState.duration > 0 && hooks.state.positionAt >= hooks.state.metadataAt - 1000
-      && (!isYouTube || !timing?.duration || Math.abs(timing.duration - positionState.duration) < 2)) {
-      const elapsed = playing ? ((now - hooks.state.positionAt) / 1000) * (positionState.playbackRate || 1) : 0;
+      const direct = !timing.ad && duration && matchesDuration && element.isConnected
+        && !element.seeking && element.readyState >= 2 && element.localName === 'video';
+      if (direct) {
+        const time = element.currentTime;
+        sampledAt = Date.now();
+        if (onTimeline(trackId, 'video', time, timing)) position = time;
+        if (element.paused || element.ended) playing = false;
+      }
+      if (position === undefined && timing.known
+          && (timing.ad || onTimeline(trackId, 'player', timing.position, timing))) {
+        position = timing.position;
+        sampledAt = timing.sampledAt;
+      }
+    } else if (positionState && positionState.duration > 0
+        && (hooks.state.positionSetAt ?? hooks.state.positionAt) >= hooks.state.metadataAt - 1000) {
+      sampledAt = Date.now();
+      const elapsed = playing && hooks.state.positionRunning !== false
+        ? Math.max(0, sampledAt - hooks.state.positionAt) / 1000 * (positionState.playbackRate || 1) : 0;
       position = Math.min(positionState.duration, positionState.position + elapsed);
       duration = positionState.duration;
       rate = positionState.playbackRate || 1;
-    } else if (element && Number.isFinite(element.duration) && element.duration > 0
-      && (!timing || !timing.duration || Math.abs(element.duration - timing.duration) < 2.5)) {
+    } else if (matchesDuration) {
       position = element.currentTime;
+      sampledAt = Date.now();
       duration = element.duration;
       rate = element.playbackRate || 1;
     } else if (timing && Number.isFinite(timing.position)) {
       position = timing.position;
       duration = timing.duration;
+      coarseClock = !!timing.coarseClock;
     }
+    if (isYouTube && !timing && !onTimeline(trackId, 'fallback', position, timing)) position = undefined;
     if (duration === undefined && timing && timing.duration) duration = timing.duration;
     if (element) {
       // The site starts every song at its own speed again: put Ahenk's back.
@@ -234,7 +278,8 @@
       artwork: meta.artwork || undefined,
       duration: Number.isFinite(duration) && duration > 0 ? duration : undefined,
       position: Number.isFinite(position) ? Math.max(0, position) : undefined,
-      sampledAt: now,
+      sampledAt,
+      coarseClock,
       rate: playing ? rate : 0,
       state: playing ? 'playing' : 'paused',
       liked: liked === null ? undefined : liked,
@@ -266,6 +311,7 @@
 
   let last = null;
   let lastSentAt = 0;
+  let recoveryUntil = 0;
   let reported = false;
   let timer = null;
 
@@ -283,11 +329,15 @@
       last = null;
       return;
     }
-    if ((site === 'youtubeMusic' || site === 'youtube') && state.trackId) {
-      previousVideo = { id: state.trackId, title: state.title };
+    if ((site === 'youtubeMusic' || site === 'youtube') && state.trackId
+        && state.kind !== 'advertisement' && Number.isFinite(state.position)) {
+      previousVideo = { id: state.trackId, title: state.title, position: state.position, sampledAt: state.sampledAt, rate: state.rate };
     }
     captions(state);
-    const due = state.state === 'playing' && now - lastSentAt >= 10000;
+    if (!last || last.trackId !== state.trackId || last.title !== state.title || last.state !== state.state
+        || (!Number.isFinite(last.position) && Number.isFinite(state.position))) recoveryUntil = now + 10000;
+    const interval = state.coarseClock ? 10000 : lastSentAt < recoveryUntil ? 2000 : 5000;
+    const due = state.state === 'playing' && now - lastSentAt >= interval;
     if (force || !reported || due || C.noticeableChange(last, state, now)) {
       post({ kind: 'state', state });
       last = state;
@@ -307,14 +357,20 @@
     }, delay);
   }
 
-  let pending = false;
-  const unsubscribe = hooks.subscribe(() => {
-    if (pending) return;
-    pending = true;
-    setTimeout(() => {
-      pending = false;
+  let pending = null;
+  const unsubscribe = hooks.subscribe((reason) => {
+    if (reason) {
+      clearTimeout(pending);
+      pending = null;
+      if (reason === 'seeked' || reason === 'playing') recoveryUntil = Date.now() + 10000;
       report(false);
-    }, 120);
+      schedule();
+    } else if (!pending) {
+      pending = setTimeout(() => {
+        pending = null;
+        report(false);
+      }, 120);
+    }
   });
   const onVisibility = () => schedule();
   document.addEventListener('visibilitychange', onVisibility);
@@ -884,7 +940,7 @@
         return readSound(job);
       case 'clip': {
         if (!profile.clip) return { ok: false, error: 'no-capability' };
-        const clip = await profile.clip(String(job.videoId || ''));
+        const clip = await profile.clip(String(job.videoId || ''), job.expectedSongId);
         return clip ? { ok: true, clip } : { ok: false, outcome: 'notFound' };
       }
       case 'captions': {
@@ -990,6 +1046,7 @@
   function retire() {
     retired = true;
     clearTimeout(timer);
+    clearTimeout(pending);
     window.removeEventListener('message', onMessage);
     document.removeEventListener('visibilitychange', onVisibility);
     if (typeof unsubscribe === 'function') unsubscribe();

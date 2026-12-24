@@ -23,7 +23,7 @@ public enum BridgeProtocol {
     /// The extension sends `ping` this often; it also keeps its service
     /// worker alive (Chrome 116+ counts WebSocket traffic as activity).
     public static let heartbeatInterval: TimeInterval = 20
-    /// A connection that sends nothing for this long is closed.
+    /// A connection that sends nothing for this long is probed before closing.
     public static let idleTimeout: TimeInterval = 65
     /// A connection must say `hello` this soon after opening. A refused
     /// handshake (a web page's origin) gets HTTP 400, but Network.framework
@@ -507,13 +507,16 @@ public struct BridgeRequest: Codable, Equatable, Sendable {
     public var seconds: Double?
     /// `clip`: the music video asked about.
     public var videoID: String?
+    /// Preferred audio recording when the site pairs several with the video.
+    public var expectedSongID: String?
 
     public init(
         id: String, kind: Kind, site: String, tabID: Int? = nil, song: BridgeSong? = nil, playlistID: String? = nil,
         playlistURL: String? = nil, index: Int? = nil, volume: Double? = nil, from: Double? = nil, seconds: Double? = nil,
-        videoID: String? = nil
+        videoID: String? = nil, expectedSongID: String? = nil
     ) {
         self.videoID = videoID
+        self.expectedSongID = expectedSongID
         self.id = id
         self.kind = kind
         self.site = site
@@ -529,7 +532,7 @@ public struct BridgeRequest: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id, kind = "request", site, tabID = "tabId", song, playlistID = "playlistId", playlistURL = "playlistUrl", index, volume
-        case from, seconds, videoID = "videoId"
+        case from, seconds, videoID = "videoId", expectedSongID = "expectedSongId"
     }
 }
 

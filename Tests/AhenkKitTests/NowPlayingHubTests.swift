@@ -263,3 +263,62 @@ struct NowPlayingHubTests {
         hub.stop()
     }
 }
+
+extension NowPlayingHubTests {
+    @Test("Direct clocks publish an 80 ms correction while MediaRemote waits for 150 ms")
+    func publicationPrecision() async {
+        for id in ["browser", "local", "mediaremote"] {
+            let clock = ManualClock()
+            let input = ControlledProvider(id: id)
+            let priority = id == "mediaremote" ? HubInput.systemPriority : HubInput.dedicatedPriority
+            let hub = NowPlayingHub(inputs: [.provider(input, priority: priority)], usesTimer: false, clock: clock.function)
+            let snapshots = hub.snapshots()
+            hub.start()
+            for elapsed in [10.0, 10.04, 10.08, 10.30] {
+                input.send(song(.youtubeMusic, "Ice", bundle: "test.browser", elapsed: elapsed, at: clock.now))
+                #expect(await eventually { hub.currentState.activeSnapshot?.elapsedTime == elapsed })
+            }
+            let seen = await collect(snapshots, count: 5, timeout: .milliseconds(150))
+            let expected = id == "mediaremote" ? [10.0, 10.30] : [10.0, 10.08, 10.30]
+            #expect(seen.compactMap { $0?.elapsedTime } == expected)
+            hub.stop()
+        }
+    }
+
+    @Test("MediaRemote to bridge across a gap publishes one recording without a second intro seek")
+    func handoff() async {
+        let clock = ManualClock()
+        let system = ControlledProvider(id: "mediaremote")
+        let browser = ControlledProvider(id: "browser")
+        let base = HubInput.provider(browser, priority: HubInput.dedicatedPriority)
+        let bridge = HubInput(id: base.id, priority: base.priority, shadowsSameApp: true, reports: base.reports, perform: base.perform)
+        let hub = NowPlayingHub(
+            inputs: [.provider(system, priority: HubInput.systemPriority), bridge],
+            configuration: HubConfiguration(startAtFifteenSeconds: true), usesTimer: false, clock: clock.function
+        )
+        let snapshots = hub.snapshots()
+        let events = hub.events()
+        let start = clock.now
+        hub.start()
+        system.send(song(.otherApp, "Ice - YouTube Music", bundle: "test.browser", at: start))
+        #expect(await eventually { hub.currentState.activeSnapshot != nil })
+        clock.advance(3)
+        system.send(nil)
+        try? await Task.sleep(for: .milliseconds(50))
+        clock.advance(0.4)
+        var tab = song(.youtubeMusic, "Ice", bundle: "test.browser", elapsed: 3.48, at: clock.now)
+        tab.instanceIdentifier = "profile/5"
+        tab.songVideoKind = .artTrack
+        browser.send(tab)
+        #expect(await eventually { hub.currentState.activeID?.instance == "profile/5" })
+        #expect(hub.currentState.active?.playingSince == start)
+        let published = await collect(snapshots, count: 4, timeout: .milliseconds(150))
+        #expect(published.count == 3)
+        #expect(published.dropFirst().allSatisfy { $0 != nil })
+        #expect(published.last == tab)
+        let seen = await collect(events, count: 4, timeout: .milliseconds(150))
+        #expect(seen.filter { if case .trackChanged = $0 { true } else { false } }.count == 1)
+        #expect(browser.commands.isEmpty)
+        hub.stop()
+    }
+}

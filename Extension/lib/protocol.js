@@ -148,15 +148,19 @@
   /** Where a song falls in its video (`C.clipSegments`), numbers checked. */
   function clip(value) {
     if (!value || typeof value !== 'object' || !Array.isArray(value.segments)) return undefined;
-    const segments = value.segments
-      .map((segment) => ({ video: finite(segment && segment.video, 0), song: finite(segment && segment.song, 0), duration: finite(segment && segment.duration, 0) }))
-      .filter((segment) => segment.video !== undefined && segment.song !== undefined && segment.duration > 0)
-      .slice(0, 64);
-    if (!segments.length || !str(value.videoId, 20)) return undefined;
+    if (!value.segments.length || value.segments.length > 64 || !str(value.videoId, 20)) return undefined;
+    const segments = [];
+    for (const segment of value.segments) {
+      const video = finite(segment?.video);
+      const song = finite(segment?.song);
+      const duration = finite(segment?.duration);
+      if (!(video >= 0 && song >= 0 && duration > 0)) return undefined;
+      segments.push({ video, song, duration });
+    }
     return compact({
       videoId: str(value.videoId, 20), songId: str(value.songId, 20), songSeconds: finite(value.songSeconds, 0), segments,
       direction: ['primary', 'counterpart'].includes(value.direction) ? value.direction : undefined,
-      songVideoType: value.songVideoType === 'MUSIC_VIDEO_TYPE_ATV' ? value.songVideoType : undefined,
+      songVideoType: ['MUSIC_VIDEO_TYPE_ATV', 'MUSIC_VIDEO_TYPE_PRIVATELY_OWNED_TRACK'].includes(value.songVideoType) ? value.songVideoType : undefined,
     });
   }
 

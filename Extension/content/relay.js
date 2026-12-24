@@ -21,11 +21,10 @@
   let retired = false;
   let port = null;
   let attempts = 0;
-  let lastState = null;
   let beat = null;
 
   function connect() {
-    if (retired) return;
+    if (retired || port) return;
     try {
       port = ext.runtime.connect({ name: 'ahenk-tab' });
     } catch (_) {
@@ -52,7 +51,6 @@
       setTimeout(() => {
         if (retired) return;
         connect();
-        if (port && lastState) port.postMessage({ kind: 'state', state: lastState });
         window.postMessage({ __ahenk: 'ext', message: { kind: 'resync' } }, location.origin);
       }, Math.min(5000, 250 * attempts));
     });
@@ -62,8 +60,6 @@
     if (retired || event.source !== window || !event.data || event.data.__ahenk !== 'page') return;
     const message = event.data.message;
     if (!message || typeof message.kind !== 'string') return;
-    if (message.kind === 'state') lastState = message.state;
-    if (message.kind === 'gone') lastState = null;
     if (!port) connect();
     try {
       if (port) port.postMessage(message);

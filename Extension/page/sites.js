@@ -102,11 +102,16 @@
     const responseId = C.youtubeVideoId(details.videoId);
     const videoId = dataVideoId || responseId;
     const length = Number(details.lengthSeconds);
-    const idMismatch = !ytIsAd() && !!(videoId && responseId && responseId !== videoId);
-    const durationMismatch = !ytIsAd() && !idMismatch && length > 0 && duration > 0 && !details.isLiveContent && Math.abs(length - duration) > 2;
+    const ad = ytIsAd();
+    const idMismatch = !ad && !!(videoId && responseId && responseId !== videoId);
+    const durationMismatch = !ad && !idMismatch && length > 0 && duration > 0 && !details.isLiveContent && Math.abs(length - duration) > 2;
     const liveDataReady = !!(dataVideoId && data.title && Number.isFinite(duration) && duration > 0);
+    const position = Number(player.getCurrentTime && player.getCurrentTime());
+    const sampledAt = Date.now();
     return {
-      position: Number(player.getCurrentTime && player.getCurrentTime()),
+      position, sampledAt, ad,
+      // Prefer the player's own video over a preview playing elsewhere.
+      video: player.querySelector?.('video.html5-main-video'),
       duration: Number.isFinite(duration) && duration > 0 ? duration : undefined,
       playing: state === 1,
       buffering: state === 3,
@@ -206,7 +211,7 @@
     /** Where a song falls in its music video `videoId`: asked the way the
      *  site asks when a video opens, and read by `C.clipSegments`. Nothing
      *  on the page changes and nothing plays. */
-    async clip(videoId) {
+    async clip(videoId, expectedSongId) {
       const manager = this.network();
       if (!manager) throw new Error('no-capability');
       if (!videoId || C.youtubeVideoId(videoId) !== videoId) throw new Error('invalid-video-id');
@@ -219,7 +224,7 @@
         watchEndpointMusicSupportedConfigs: { watchEndpointMusicConfig: { hasPersistentPlaylistPanel: true, musicVideoType: 'MUSIC_VIDEO_TYPE_OMV' } },
       });
       if (!answer || answer.error || !answer.contents) throw new Error('invalid-pairing-response');
-      return C.clipSegments(answer, videoId);
+      return C.clipSegments(answer, videoId, expectedSongId);
     },
     /** Player data (including caption tracks) for any video `videoId`, asked
      *  through the site's own network manager without changing what plays. */
@@ -534,6 +539,7 @@
       const precise = Number.isFinite(max) && max > 1000 && Number.isFinite(value);
       if (!shown && !precise) return null;
       return {
+        coarseClock: !precise,
         position: precise ? value / 1000 : shown.position,
         duration: precise ? max / 1000 : shown.duration,
         playing: this.isPlaying(),
@@ -682,7 +688,7 @@
         text($('.playbackTimeline__duration span[aria-hidden="true"]', controls))
       );
       if (!shown) return null;
-      return { position: shown.position, duration: shown.duration, playing: hasClass($('.playControls__play', controls), 'playing'), known: true };
+      return { coarseClock: true, position: shown.position, duration: shown.duration, playing: hasClass($('.playControls__play', controls), 'playing'), known: true };
     },
     trackUrl() {
       const link = $('.playbackSoundBadge__titleLink', scControls());
@@ -784,7 +790,7 @@
         text($(['[data-testid="remaining_time"]', '.slider-counter-max'], bar))
       );
       if (!shown) return null;
-      return { position: shown.position, duration: shown.duration, playing: navigator.mediaSession && navigator.mediaSession.playbackState === 'playing', known: true };
+      return { coarseClock: true, position: shown.position, duration: shown.duration, playing: navigator.mediaSession && navigator.mediaSession.playbackState === 'playing', known: true };
     },
     trackId() {
       const link = $(['[data-testid="item_title"] a[href*="/track/"]', 'a[href*="/track/"]'], dzBar());
@@ -863,7 +869,7 @@
       const footer = tdFooter();
       const shown = C.clockPair(text($('[data-test="current-time"]', footer)), text($('[data-test="duration"]', footer)));
       if (!shown) return null;
-      return { position: shown.position, duration: shown.duration, playing: !!$('[data-test="pause"]', footer), known: true };
+      return { coarseClock: true, position: shown.position, duration: shown.duration, playing: !!$('[data-test="pause"]', footer), known: true };
     },
     trackId() {
       const link = $('[data-test="footer-track-title"] a[href*="/track/"]', tdFooter()) || $('[data-test="footer-track-title"] a', tdFooter());
