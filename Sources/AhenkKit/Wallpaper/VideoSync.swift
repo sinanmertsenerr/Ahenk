@@ -410,18 +410,20 @@ extension VideoSync {
         private enum Phase: Sendable {
             case waiting
             case seeking(at: Double, position: Double, serial: Int)
-            case holding
+            case holding(since: Double)
             case following
         }
 
         private var phase = Phase.waiting
         private var seeks = 0
+        private var deadline = 4.0
         private var released: (at: Double, position: Double)?
         private var previous: (at: Double, frame: YouTubeEmbed.Frame)?
         private var tightSince: Double?
         private var nearSince: Double?
-        private var followingBehindSince: Double?
+        private var followingBehind: (since: Double, error: Double)?
         public private(set) var playStartLead: Double
+        public var diagnosticDeadline: Double { deadline }
         public var diagnosticPhase: String {
             switch phase {
             case .waiting: "waiting(\(seeks))"
@@ -439,7 +441,7 @@ extension VideoSync {
             at now: Double, frame: YouTubeEmbed.Frame?, target: Double?, rate: Double, source: ClockSource,
             buffering: Bool = false, canSeek: Bool = true
         ) -> Step {
-            let expired = now >= 4
+            let expired = now >= deadline
             guard let target, target.isFinite, target >= 0, rate.isFinite, rate > 0,
                   let frame, frame.time.isFinite, frame.time >= 0 else {
                 resetEvidence()
@@ -447,6 +449,7 @@ extension VideoSync {
             }
             let error = frame.time - target
             let tolerance = source == .bridge ? 0.06 : 0.12
+            let holdLimit = max(2.5, 2.5 * rate)
             let ready = !buffering && !frame.seeking && frame.bufferedAhead >= 0.05
                 && (frame.readyState >= 3 || (frame.readyState == 2 && frame.bufferedAhead >= 0.25))
             if !ready || frame.paused { resetEvidence() }
@@ -480,8 +483,20 @@ extension VideoSync {
 
             switch phase {
             case .waiting:
-                if canSeek { return cue(target + rate, at: now, serial: frame.seekSerial) }
-                phase = .following
+                if abs(error) <= 0.15 {
+                    phase = .following
+                    followingBehind = nil
+                } else if error > 0.30, error <= 1.2 * rate {
+                    phase = .holding(since: now)
+                    deadline = max(deadline, min(7.5, now + error / rate + 1.2))
+                    resetEvidence()
+                    return .pause
+                } else if canSeek {
+                    let lead = frame.bufferedAhead >= 4.0 ? 0.65 * rate : rate
+                    return cue(target + lead, at: now, serial: frame.seekSerial)
+                } else {
+                    phase = .following
+                }
             case .seeking(let sent, let position, let serial):
                 // The iframe API queues seekTo. Ignore pre-command samples.
                 guard frame.seekSerial != serial || now - sent >= 0.25 else { return .wait }
@@ -489,46 +504,61 @@ extension VideoSync {
                     if error < -0.10 {
                         let latency = now - sent
                         let snap = max(0, position - frame.time)
-                        return cue(target + min(2.5 * rate, (1.1 + latency) * rate + snap), at: now, serial: frame.seekSerial)
+                        let lead: Double
+                        if frame.bufferedAhead >= 4.0 {
+                            lead = min(1.5 * rate, max(0.8 * rate, 0.65 * rate + min(0.7 * rate, snap)))
+                        } else {
+                            lead = min(2.5 * rate, (0.6 + min(1.0, latency)) * rate + snap)
+                        }
+                        return cue(target + lead, at: now, serial: frame.seekSerial)
                     }
-                    if error > 2.5 {
+                    if error > holdLimit {
                         return cue(target + rate, at: now, serial: frame.seekSerial)
                     }
                 }
                 phase = .following
-                followingBehindSince = nil
-            case .holding:
-                if canSeek, seeks < 3, error > 2.5 || error < -0.5 {
+                followingBehind = nil
+            case .holding(let enteredAt):
+                if canSeek, seeks < 3, error > holdLimit || error < -0.5 {
                     return cue(target + rate, at: now, serial: frame.seekSerial)
                 }
-                if error > playStartLead * rate, frame.paused { return .wait }
+                if error > playStartLead * rate {
+                    if frame.paused { return .wait }
+                    if now - enteredAt < 0.25 { return .pause }
+                }
                 phase = .following
-                followingBehindSince = nil
+                followingBehind = nil
                 released = (now, frame.mediaTime)
                 return .play
             case .following:
                 // Capture may have finished or a map may have changed since
                 // the first sample. Large jumps need a fresh hidden cue.
-                if canSeek, seeks < 3, abs(error) > 2.5 {
+                if canSeek, seeks < 3, abs(error) > holdLimit {
                     return cue(target + rate, at: now, serial: frame.seekSerial)
                 }
                 // If hidden rate catch-up fails to close a >220 ms lag (e.g.
                 // AV1 decode ceiling or player rate reset), re-cue ahead into
                 // cue-and-release instead of sitting behind until timeout.
                 if canSeek, seeks < 3, error < -0.22 {
-                    let since = followingBehindSince ?? {
-                        followingBehindSince = now
-                        return now
-                    }()
-                    if now - since >= 0.45 {
-                        return cue(target + min(2.5 * rate, 1.5 * rate - error), at: now, serial: frame.seekSerial)
+                    if let behind = followingBehind {
+                        if now - behind.since >= 0.45 {
+                            if error <= behind.error + 0.08 {
+                                return cue(target + min(2.0 * rate, 1.1 * rate + min(0.8 * rate, -error)), at: now, serial: frame.seekSerial)
+                            }
+                            followingBehind = (now, error)
+                        }
+                    } else {
+                        followingBehind = (now, error)
                     }
                 } else {
-                    followingBehindSince = nil
+                    followingBehind = nil
                 }
             }
-            if error > 0.30, error <= 2.5, released == nil {
-                phase = .holding
+            if error > 0.30, error <= holdLimit, released == nil {
+                phase = .holding(since: now)
+                // Do not abort an active, bounded cue-and-release countdown right
+                // before the song catches up to the paused video frame.
+                deadline = max(deadline, min(7.5, now + error / rate + 1.2))
                 resetEvidence()
                 return .pause
             }
@@ -545,7 +575,7 @@ extension VideoSync {
         private mutating func cue(_ position: Double, at now: Double, serial: Int) -> Step {
             seeks += 1
             released = nil
-            followingBehindSince = nil
+            followingBehind = nil
             phase = .seeking(at: now, position: position, serial: serial)
             resetEvidence()
             return .cue(position)

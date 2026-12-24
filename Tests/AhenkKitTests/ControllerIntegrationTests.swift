@@ -625,7 +625,51 @@ struct ControllerIntegrationTests {
             Issue.record("expected forward re-cue when -330 ms lag persists in .following")
             return
         }
-        #expect(reCue > 42.4 && reCue <= 43.46)
+        #expect(reCue > 42.2 && reCue <= 43.0)
+    }
+
+    @Test("Active cue-and-release hold crossing 4 s finishes countdown and locks on attempt 1 instead of aborting")
+    func activeHoldPastFourSecondsLocksInsteadOfAborting() {
+        var prime = VideoSync.Priming()
+        // Replay observed 13:29 live sequence: cue #1 -> cue #2 lands ahead at t = 2.1 s
+        // so countdown crosses t = 4.0 s with +470 ms remaining.
+        #expect(prime.step(at: 0.0, frame: frame(10.0, count: 1), target: 40.0, rate: 1, source: .bridge) == .cue(41.0))
+        guard case .cue(let secondCue) = prime.step(at: 0.7, frame: frame(40.35, count: 2), target: 40.7, rate: 1, source: .bridge) else {
+            Issue.record("expected compensated second cue")
+            return
+        }
+        #expect(secondCue > 42.0 && secondCue <= 43.2)
+        // Seek #2 finishes at t = 2.1 s, landing on a keyframe at 44.47 (+2.37 s ahead of target 42.1).
+        #expect(prime.step(at: 2.1, frame: frame(44.47, count: 3), target: 42.1, rate: 1, source: .bridge) == .pause)
+        // Even if pause hasn't landed on the next 25 ms sample, it must not prematurely release.
+        #expect(prime.step(at: 2.15, frame: frame(44.47, count: 3, paused: false), target: 42.15, rate: 1, source: .bridge) == .pause)
+        // At t = 4.0 s (+470 ms left), it must keep holding instead of aborting as .retryable!
+        #expect(prime.step(at: 4.0, frame: frame(44.47, count: 3, paused: true), target: 44.0, rate: 1, source: .bridge) == .wait)
+        // At t = 4.43 s (+40 ms <= 50 ms lead), it releases cleanly and locks within 200 ms.
+        #expect(prime.step(at: 4.43, frame: frame(44.47, count: 3, paused: true), target: 44.43, rate: 1, source: .bridge) == .play)
+        #expect(prime.step(at: 4.48, frame: frame(44.48, count: 4), target: 44.48, rate: 1, source: .bridge) == .wait)
+        #expect(prime.step(at: 4.55, frame: frame(44.55, count: 5), target: 44.55, rate: 1, source: .bridge) == .wait)
+        #expect(prime.step(at: 4.61, frame: frame(44.61, count: 6), target: 44.61, rate: 1, source: .bridge) == .finish(.locked(errorMs: 0)))
+    }
+
+    @Test("Hot buffer uses tight cue lead and skips seeking when already on target")
+    func hotBufferFastLock() throws {
+        func hotFrame(_ time: Double, count: Int, paused: Bool = false) throws -> YouTubeEmbed.Frame {
+            try #require(YouTubeEmbed.Frame(status: [
+                "time": time, "at": t0.timeIntervalSince1970 * 1000, "rate": 1.0, "readyState": 4,
+                "paused": paused, "seeking": false, "serial": 1, "bufferedAhead": 18.0, "presented": count
+            ], now: t0))
+        }
+        // Already within 150 ms of target: locks without issuing any seek!
+        var onTarget = VideoSync.Priming()
+        #expect(onTarget.step(at: 0.0, frame: try hotFrame(10.02, count: 1), target: 10.0, rate: 1, source: .bridge) == .wait)
+        #expect(onTarget.step(at: 0.08, frame: try hotFrame(10.10, count: 2), target: 10.08, rate: 1, source: .bridge) == .wait)
+        #expect(onTarget.step(at: 0.14, frame: try hotFrame(10.16, count: 3), target: 10.14, rate: 1, source: .bridge) == .wait)
+        #expect(onTarget.step(at: 0.21, frame: try hotFrame(10.23, count: 4), target: 10.21, rate: 1, source: .bridge) == .finish(.locked(errorMs: 20)))
+
+        // Needs seek with 18 s buffered ahead: cues only +0.65 s ahead instead of +1.0 s!
+        var hotSeek = VideoSync.Priming()
+        #expect(hotSeek.step(at: 0.0, frame: try hotFrame(0.5, count: 1), target: 3.0, rate: 1, source: .bridge) == .cue(3.65))
     }
 
     @Test("Audible delay precedes segment selection at non-unit speed")

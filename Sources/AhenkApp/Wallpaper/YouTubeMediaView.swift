@@ -601,6 +601,39 @@ final class YouTubeMediaView: WallpaperMediaView {
         webView?.evaluateJavaScript(script, in: videoFrame, in: .page, completionHandler: nil)
     }
 
+    /// Seeks directly on the buffered HTML5 video element to avoid YouTube's
+    /// 1.5–2.5 s iframe `seekTo` buffering stall whenever the target is
+    /// already in the MSE buffer; falls back to `player.seekTo` otherwise.
+    private func fastSeek(to seconds: TimeInterval) {
+        guard seconds.isFinite else { return }
+        let target = max(0, seconds)
+        start = target
+        guard let webView, let videoFrame else {
+            seek(to: target)
+            return
+        }
+        let script = """
+        (() => {
+          const v = window.ahenkVideo;
+          if (!v || !v.isConnected || v.readyState < 2) return false;
+          const t = \(String(format: "%.4f", target));
+          for (let i = 0; i < v.buffered.length; i++) {
+            if (v.buffered.start(i) <= t && v.buffered.end(i) >= t + 2.0) {
+              v.currentTime = t;
+              return true;
+            }
+          }
+          return false;
+        })()
+        """
+        webView.evaluateJavaScript(script, in: videoFrame, in: .page) { [weak self] result in
+            guard case .success(let handled as Bool) = result, handled else {
+                self?.seek(to: target)
+                return
+            }
+        }
+    }
+
     @discardableResult
     func primeClock(canSeek: () -> Bool = { true }, _ target: () -> (position: Double, rate: Double, source: VideoSync.ClockSource)?) async -> PrimeOutcome {
         let began = ContinuousClock.now
@@ -635,7 +668,7 @@ final class YouTubeMediaView: WallpaperMediaView {
             case .wait: break
             case .cue(let position):
                 track(rate: nominal)
-                seek(to: position)
+                fastSeek(to: position)
             case .pause:
                 controlElement("v.pause();")
             case .play:
@@ -648,11 +681,11 @@ final class YouTubeMediaView: WallpaperMediaView {
                     super.resetSync()
                     lastSentRate = nil
                     clockDriver.reset(restoringRate: nominal)
-                    Self.log.info("Verified video reveal error \(errorMs) ms")
+                    Self.log.info("Verified video reveal error \(errorMs) ms (\(prime.diagnosticPhase), \(String(format: "%.2f", seconds)) s)")
                 } else {
                     let errMs = (frame != nil && current != nil) ? "\(Int(((frame!.time - current!.position) * 1000).rounded())) ms" : "nil"
                     let ahead = frame.map { String(format: "%.2f s", $0.bufferedAhead) } ?? "nil"
-                    Self.log.info("Video prime \(String(describing: outcome)): phase=\(prime.diagnosticPhase), err=\(errMs), readyState=\(frame?.readyState ?? -1), paused=\(frame?.paused.description ?? "?"), seeking=\(frame?.seeking.description ?? "?"), ahead=\(ahead), presented=\(frame?.presented.map(String.init) ?? "nil"), videoFrame=\(videoFrame != nil), playerState=\(String(describing: lastPlayerState))")
+                    Self.log.info("Video prime \(String(describing: outcome)): phase=\(prime.diagnosticPhase), at=\(String(format: "%.2f", seconds))/\(String(format: "%.2f", prime.diagnosticDeadline))s, err=\(errMs), readyState=\(frame?.readyState ?? -1), paused=\(frame?.paused.description ?? "?"), seeking=\(frame?.seeking.description ?? "?"), ahead=\(ahead), presented=\(frame?.presented.map(String.init) ?? "nil"), videoFrame=\(videoFrame != nil), playerState=\(String(describing: lastPlayerState))")
                     controlElement("v.play().catch(() => {});")
                     run("window.ahenk && window.ahenk.play()")
                 }
