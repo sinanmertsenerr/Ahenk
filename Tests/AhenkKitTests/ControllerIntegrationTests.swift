@@ -605,6 +605,29 @@ struct ControllerIntegrationTests {
         }
     }
 
+    @Test("Persistent -330 ms lag in hidden following re-cues ahead into cue-and-release on attempt 1")
+    func followingLagReCuesInsteadOfStalling() {
+        var prime = VideoSync.Priming()
+        // Initial cue lands at exact target -> enters .following(1), then lags -330 ms without catching up.
+        #expect(prime.step(at: 0.0, frame: frame(10.0, count: 1), target: 40.0, rate: 1, source: .bridge) == .cue(41.0))
+        guard case .rate(let firstRate) = prime.step(at: 0.30, frame: frame(40.25, count: 2), target: 40.30, rate: 1, source: .bridge) else {
+            Issue.record("expected initial catch-up rate")
+            return
+        }
+        #expect(abs(firstRate - 1.10) < 0.01)
+        // Still behind by -330 ms across 0.45 s (e.g. AV1 decode ceiling): re-cues ahead cleanly.
+        guard case .rate(let lagRate) = prime.step(at: 0.50, frame: frame(40.17, count: 3), target: 40.50, rate: 1, source: .bridge) else {
+            Issue.record("expected bounded catch-up rate before re-cue grace expires")
+            return
+        }
+        #expect(abs(lagRate - 1.35) < 0.01)
+        guard case .cue(let reCue) = prime.step(at: 0.96, frame: frame(40.63, count: 4), target: 40.96, rate: 1, source: .bridge) else {
+            Issue.record("expected forward re-cue when -330 ms lag persists in .following")
+            return
+        }
+        #expect(reCue > 42.4 && reCue <= 43.46)
+    }
+
     @Test("Audible delay precedes segment selection at non-unit speed")
     func audibleClock() throws {
         let song = snapshot(id: "meta:1", title: "A", elapsed: 10.1, rate: 1.5)

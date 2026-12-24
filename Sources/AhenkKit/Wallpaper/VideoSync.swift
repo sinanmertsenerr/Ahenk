@@ -420,6 +420,7 @@ extension VideoSync {
         private var previous: (at: Double, frame: YouTubeEmbed.Frame)?
         private var tightSince: Double?
         private var nearSince: Double?
+        private var followingBehindSince: Double?
         public private(set) var playStartLead: Double
         public var diagnosticPhase: String {
             switch phase {
@@ -485,22 +486,24 @@ extension VideoSync {
                 // The iframe API queues seekTo. Ignore pre-command samples.
                 guard frame.seekSerial != serial || now - sent >= 0.25 else { return .wait }
                 if canSeek, seeks < 3 {
-                    if error < -0.25 {
+                    if error < -0.10 {
                         let latency = now - sent
                         let snap = max(0, position - frame.time)
-                        return cue(target + min(2.5 * rate, (0.75 + latency) * rate + snap), at: now, serial: frame.seekSerial)
+                        return cue(target + min(2.5 * rate, (1.1 + latency) * rate + snap), at: now, serial: frame.seekSerial)
                     }
                     if error > 2.5 {
                         return cue(target + rate, at: now, serial: frame.seekSerial)
                     }
                 }
                 phase = .following
+                followingBehindSince = nil
             case .holding:
                 if canSeek, seeks < 3, error > 2.5 || error < -0.5 {
                     return cue(target + rate, at: now, serial: frame.seekSerial)
                 }
                 if error > playStartLead * rate, frame.paused { return .wait }
                 phase = .following
+                followingBehindSince = nil
                 released = (now, frame.mediaTime)
                 return .play
             case .following:
@@ -508,6 +511,20 @@ extension VideoSync {
                 // the first sample. Large jumps need a fresh hidden cue.
                 if canSeek, seeks < 3, abs(error) > 2.5 {
                     return cue(target + rate, at: now, serial: frame.seekSerial)
+                }
+                // If hidden rate catch-up fails to close a >220 ms lag (e.g.
+                // AV1 decode ceiling or player rate reset), re-cue ahead into
+                // cue-and-release instead of sitting behind until timeout.
+                if canSeek, seeks < 3, error < -0.22 {
+                    let since = followingBehindSince ?? {
+                        followingBehindSince = now
+                        return now
+                    }()
+                    if now - since >= 0.45 {
+                        return cue(target + min(2.5 * rate, 1.5 * rate - error), at: now, serial: frame.seekSerial)
+                    }
+                } else {
+                    followingBehindSince = nil
                 }
             }
             if error > 0.30, error <= 2.5, released == nil {
@@ -528,6 +545,7 @@ extension VideoSync {
         private mutating func cue(_ position: Double, at now: Double, serial: Int) -> Step {
             seeks += 1
             released = nil
+            followingBehindSince = nil
             phase = .seeking(at: now, position: position, serial: serial)
             resetEvidence()
             return .cue(position)
