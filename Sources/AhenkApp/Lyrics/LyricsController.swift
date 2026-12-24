@@ -88,14 +88,16 @@ final class LyricsController {
     /// The lyrics music sites loaded themselves (live only); they replace
     /// what is shown when they arrive for the song that plays.
     @ObservationIgnored var siteLyrics: BrowserLyricsProvider?
+    @ObservationIgnored var clipBridge: BridgePlaybackRouter?
+    @ObservationIgnored private var clipTask: Task<Void, Never>?
+    @ObservationIgnored private var loadGeneration: UInt64 = 0
+    @ObservationIgnored private var recording: LyricsRecordingIdentity?
     @ObservationIgnored private var siteTask: Task<Void, Never>?
     private let log = AhenkLogger(category: "lyrics")
     /// The song (its cache key) whose lyrics the video's captions were
     /// tried on, so it happens once per load.
     @ObservationIgnored private var timedByCaptions: String?
-    /// The lookup for the song that plays also asked about it as a music
-    /// video's song (`LyricsQuery.songsOfVideo`).
-    @ObservationIgnored private var askedAsVideo = false
+    @ObservationIgnored private var mappedToVideo = false
 
     /// Nudges move the timing this much (seconds).
     static let nudgeStep = 0.2
@@ -114,7 +116,7 @@ final class LyricsController {
         isStarted = true
         let nowPlaying = self.nowPlaying
         let settings = self.settings
-        observers.append(ChangeObserver({ nowPlaying.snapshot.map(Self.identity) }) { [weak self] _ in
+        observers.append(ChangeObserver({ nowPlaying.snapshot.flatMap(Self.identity) }) { [weak self] _ in
             self?.songChanged()
         })
         // Lyrics are looked up only while they are on: nothing about the
@@ -139,17 +141,25 @@ final class LyricsController {
         observers = []
         siteTask?.cancel()
         siteTask = nil
-        task?.cancel()
+        invalidateLoad()
         listTask?.cancel()
         finder.songs.flush()
     }
 
-    /// The song and whether it is music: a change of either looks again.
-    /// (And whether it is a music video: the page may say so a moment
-    /// after the song changed, see `songChanged`.)
-    private static func identity(_ snapshot: NowPlayingSnapshot) -> String {
-        let track = snapshot.track
-        return "\(track.source.rawValue)|\(track.title)|\(track.artist)|\(track.album)|\(Int(track.duration.rounded()))|\(wantsLyrics(snapshot))|\(snapshot.isMusicVideo)"
+    /// Observe exact changes, then compare them to the active load. A
+    /// three-second tolerance is not transitive and cannot be Equatable.
+    private static func identity(_ snapshot: NowPlayingSnapshot) -> LyricsRecordingIdentity? {
+        wantsLyrics(snapshot) ? LyricsRecordingIdentity(snapshot) : nil
+    }
+
+    private func invalidateLoad() {
+        loadGeneration += 1
+        task?.cancel()
+        task = nil
+        clipTask?.cancel()
+        clipTask = nil
+        timedByCaptions = nil
+        mappedToVideo = false
     }
 
     private static func wantsLyrics(_ snapshot: NowPlayingSnapshot) -> Bool {
@@ -157,27 +167,58 @@ final class LyricsController {
         return (kind == .music || kind == .unknown) && !snapshot.track.title.trimmingCharacters(in: .whitespaces).isEmpty
     }
 
+    private var knownDuration: TimeInterval? {
+        if let duration = song?.duration, duration > 0 { return duration }
+        if let duration = recording?.query.duration, duration > 0 { return duration }
+        return nil
+    }
+
     private func songChanged() {
-        guard settings.lyrics.enabled, let snapshot = nowPlaying.snapshot, Self.wantsLyrics(snapshot) else {
+        guard settings.lyrics.enabled, let snapshot = nowPlaying.snapshot, let identity = Self.identity(snapshot) else {
             reset()
             return
         }
         let track = snapshot.track
-        if let song, song.isSameSong(as: track), song.duration == track.duration || track.duration == 0, phase != .idle {
-            self.song = track
-            // The page now says it is a music video, and the lookup that
-            // did not know found nothing: ask again, as a video.
-            if snapshot.isMusicVideo, !askedAsVideo, phase == .notFound || phase == .loading { load(track) }
+        let previousDuration = knownDuration
+        guard song != nil, phase != .idle, let change = recording?.update(to: identity), change != .replaced else {
+            load(track)
             return
         }
-        load(track)
+        var updatedTrack = track
+        if updatedTrack.duration <= 0, let previousDuration {
+            updatedTrack.duration = previousDuration
+        }
+        let next = recording?.query ?? identity.query
+        if change == .refined {
+            let entry = finder.songs.entry(for: next.cacheKey)
+            guard phase == .synced, let lyrics, let source, choice == nil, entry?.choice == nil else { load(updatedTrack); return }
+            self.song = updatedTrack
+            self.query = next
+            manualOffset = entry?.manualOffset
+            // Revalidate site lyrics against the newly known ID. Never
+            // carry canonical authority from a metadata-only lookup.
+            if let found = siteLyrics?.lookup(next) {
+                applySiteLyrics(found, for: next)
+            } else if timingAuthority.allowsAutomaticCorrection, !mappedToVideo {
+                let response = LyricsResponse(result: .synced(lyrics), source: source, timingAuthority: timingAuthority)
+                apply(response, choice: nil, for: next)
+            } else {
+                load(updatedTrack)
+            }
+            return
+        }
+        self.song = updatedTrack
+        if updatedTrack.duration > 0, updatedTrack.duration != (previousDuration ?? 0), let lyrics {
+            timeline = LyricsTimeline(lyrics, duration: updatedTrack.duration)
+        }
     }
 
     private func reset() {
-        task?.cancel()
+        invalidateLoad()
         listTask?.cancel()
         song = nil
         query = nil
+        recording = nil
         phase = .idle
         lyrics = nil
         timeline = nil
@@ -194,12 +235,13 @@ final class LyricsController {
     // MARK: Finding
 
     private func load(_ track: Track) {
-        task?.cancel()
+        invalidateLoad()
         listTask?.cancel()
-        let query = LyricsQuery(track: track)
+        let generation = loadGeneration
+        recording = nowPlaying.snapshot.flatMap(Self.identity)
+        let query = recording?.query ?? LyricsQuery(track: track)
         song = track
         self.query = query
-        timedByCaptions = nil
         phase = .loading
         lyrics = nil
         timeline = nil
@@ -214,15 +256,14 @@ final class LyricsController {
         // A music video is another recording than the catalogs file: when
         // its own title and length find nothing, it is asked about as the
         // song it plays (the timing is then put right by listening).
-        let isVideo = nowPlaying.snapshot.map { $0.track.isSameSong(as: track) && $0.isMusicVideo } ?? false
-        askedAsVideo = isVideo
-        let otherwise = isVideo ? query.songsOfVideo : []
+        let otherwise = query.isMusicVideo ? query.songsOfVideo : []
         let finder = self.finder
         task = Task { [weak self] in
             let found = await finder.find(query, otherwise: otherwise) { [weak self] provisional in
-                await self?.apply(provisional, choice: nil, for: query, provisional: true)
+                guard !Task.isCancelled else { return }
+                await self?.apply(provisional, choice: nil, for: query, provisional: true, generation: generation)
             }
-            guard let self, !Task.isCancelled, self.query == query else { return }
+            guard let self, !Task.isCancelled, self.loadGeneration == generation, self.query == query else { return }
             self.apply(found.response, choice: found.choice, for: query, allFailed: found.allFailed, origin: found.origin)
         }
     }
@@ -230,7 +271,8 @@ final class LyricsController {
     /// A site sent lyrics: when they are this song's, they replace what is
     /// shown (unless the user picked a version), even mid-lookup.
     private func siteLyricsArrived() {
-        guard settings.lyrics.enabled, let query, choice == nil,
+        guard isStarted, settings.lyrics.enabled, let query, choice == nil,
+              finder.songs.entry(for: query.cacheKey)?.choice == nil,
               BrowserLyricsProvider.site(ofSource: source ?? "") == nil
         else { return }
         guard let found = siteLyrics?.lookup(query) else {
@@ -239,38 +281,72 @@ final class LyricsController {
             timeWithHeardWords()
             return
         }
-        task?.cancel()
+        applySiteLyrics(found, for: query)
+    }
+
+    private func applySiteLyrics(_ found: (site: BrowserSite, lyrics: SyncedLyrics), for query: LyricsQuery) {
         let response = LyricsResponse(
             result: .synced(found.lyrics), source: BrowserLyricsProvider.sourceName(for: found.site), timingAuthority: .canonicalRecording
         )
         apply(response, choice: nil, for: query, origin: .playingSource)
     }
 
-    /// A music video's lyrics by the video's own clock. The lyrics catalogs
-    /// time the album's recording; a video with an intro runs ahead of it
-    /// (and some catalog entries carry the video's length with the album's
-    /// timing). When the site sent the words its automatic captions heard,
-    /// the lyrics found (timed or not) are lined up with them:
-    /// - plain lyrics get their timing from it;
-    /// - timed lyrics are replaced only when most lines were found and
-    ///   they sit more than a second and a half from the catalog's timing.
+    /// Prefer the site's exact edit map. The provider's original lyrics
+    /// stay in the cache, so a replay can never apply the intro twice.
+    private func timeWithVideo() {
+        guard choice == nil, timingAuthority.allowsAutomaticCorrection, !mappedToVideo else { return }
+        guard let clipBridge, let query, query.isMusicVideo, let video = query.youtubeVideoID,
+              let lyrics, let source, nowPlaying.snapshot?.isMusicVideo == true,
+              BrowserLyricsProvider.site(ofSource: source) == nil else {
+            timeWithHeardWords()
+            return
+        }
+        let generation = loadGeneration
+        clipTask = Task { [weak self] in
+            let answer = await clipBridge.clipResult(ofVideo: video)
+            guard let self, !Task.isCancelled, self.loadGeneration == generation, self.query == query,
+                  self.choice == nil, self.settings.lyrics.enabled else { return }
+            self.clipTask = nil
+            guard let snapshot = self.nowPlaying.snapshot, snapshot.isMusicVideo,
+                  BrowserSite.youtubeVideoID(snapshot.track.id) == video else { return }
+            let duration = snapshot.track.duration > 0 ? snapshot.track.duration : self.knownDuration
+            guard case .success(let clip) = answer, let segments = VideoLyricsMapping.validatedSegments(
+                for: clip, playingVideoID: video, lyrics: lyrics, videoDuration: duration
+            ) else {
+                self.timeWithHeardWords()
+                return
+            }
+            let mapped = VideoLyricsMapping.mapLyrics(lyrics, segments: segments, videoDuration: duration)
+            // The edit is verified, but the catalog's own timestamps may
+            // still need fine correction by AutoSync.
+            let response = LyricsResponse(result: .synced(mapped), source: source, timingAuthority: self.timingAuthority)
+            self.apply(response, choice: nil, for: query, mapped: true)
+            self.log.info("Mapped catalog lyrics through \(segments.count) video segments")
+        }
+    }
+
+    /// When no edit map is available, align the catalog to the video's
+    /// captions. Timed lyrics need a good match and a material median shift.
     private func timeWithHeardWords() {
         guard settings.lyrics.enabled, let query, choice == nil, timedByCaptions != query.cacheKey,
+              task == nil, clipTask == nil, !mappedToVideo, timingAuthority.allowsAutomaticCorrection,
               BrowserLyricsProvider.site(ofSource: source ?? "") == nil,
               let heard = siteLyrics?.heardWords(for: query)
         else { return }
         let lines = wordsToAlign
         guard lines.count >= 2 else { return }
+        let generation = loadGeneration
         timedByCaptions = query.cacheKey
         let catalog = lyrics?.lines.filter { LyricsTimeline.isSung($0.text) }.map(\.start)
-        let duration = song.flatMap { $0.duration > 0 ? $0.duration : nil }
+        let duration = knownDuration
         let words = heard.words
         let site = heard.site
         Task { [weak self] in
             let result = await Task.detached(priority: .utility) {
                 LyricAligner.align(lines: lines, words: words, audioStart: 0, audioEnd: duration, songDuration: duration)
             }.value
-            guard let self, self.query == query, self.choice == nil else { return }
+            guard let self, self.loadGeneration == generation, self.query == query, self.choice == nil,
+                  self.settings.lyrics.enabled, self.timingAuthority.allowsAutomaticCorrection else { return }
             let found = "\(result.anchoredLines) of \(result.totalLines) lines"
             guard result.quality != .failed else {
                 self.log.info("The video's captions do not fit these lyrics (\(found))")
@@ -284,7 +360,7 @@ final class LyricsController {
                 }
                 let shifts = zip(timed, catalog).map { $0 - $1 }.sorted()
                 let shift = shifts[shifts.count / 2]
-                guard abs(shift) > 1.5 else {
+                guard abs(shift) > (query.isMusicVideo ? 0.5 : 1.5) else {
                     self.log.info("The catalog's timing agrees with the video's captions (\(String(format: "%+.1f", shift)) s)")
                     return
                 }
@@ -292,7 +368,6 @@ final class LyricsController {
             } else {
                 self.log.info("Timed \(found) by the video's captions")
             }
-            self.task?.cancel()
             let response = LyricsResponse(
                 result: .synced(result.lyrics), source: BrowserLyricsProvider.sourceName(for: site), timingAuthority: .canonicalRecording
             )
@@ -309,16 +384,18 @@ final class LyricsController {
 
     private func apply(
         _ response: LyricsResponse, choice: LyricsVersion?, for query: LyricsQuery, allFailed: Bool = false,
-        origin: LyricsFinder.Origin? = nil, provisional: Bool = false
+        origin: LyricsFinder.Origin? = nil, provisional: Bool = false, generation: UInt64? = nil, mapped: Bool = false
     ) {
-        guard self.query == query else { return }
+        guard self.query == query, generation == nil || generation == loadGeneration else { return }
+        if !provisional { invalidateLoad() }
+        mappedToVideo = mapped
         source = response.source
         self.choice = choice
         timingAuthority = response.timingAuthority
         switch response.result {
         case .synced(let lyrics):
             self.lyrics = lyrics
-            timeline = LyricsTimeline(lyrics, duration: song.map { $0.duration > 0 ? $0.duration : nil } ?? nil)
+            timeline = LyricsTimeline(lyrics, duration: knownDuration)
             plainLines = []
             autoOffset = response.timingAuthority.allowsAutomaticCorrection
                 ? finder.songs.autoOffset(for: query.cacheKey, fingerprint: lyrics.timingFingerprint)
@@ -347,10 +424,7 @@ final class LyricsController {
         let lines = lyrics?.lines.count ?? plainLines.count
         let how = origin.map { " (\($0.rawValue))" } ?? ""
         log.info("Lyrics: \(Self.describe(phase)), \(lines) lines from \(response.source)\(how)")
-        // Lyrics from the catalogs again (the song was looked up anew):
-        // the video's captions time them again.
-        if BrowserLyricsProvider.site(ofSource: response.source) == nil { timedByCaptions = nil }
-        timeWithHeardWords()
+        timeWithVideo()
     }
 
     private static func describe(_ phase: Phase) -> String {
@@ -395,8 +469,9 @@ final class LyricsController {
 
     /// Automatic sync measured these lyrics (`fingerprint`) `value` seconds off.
     func applyMeasuredOffset(_ value: Double, fingerprint: String, for key: String) {
+        guard key == query?.cacheKey, lyrics?.timingFingerprint == fingerprint,
+              timingAuthority.allowsAutomaticCorrection, manualOffset == nil else { return }
         finder.songs.setAutoOffset(value, fingerprint: fingerprint, for: key)
-        guard key == query?.cacheKey, lyrics?.timingFingerprint == fingerprint else { return }
         autoOffset = value
     }
 
@@ -474,8 +549,9 @@ final class LyricsController {
     /// like a picked version). They are shown at once when `query` is
     /// still the song that plays.
     func adoptAligned(_ aligned: SyncedLyrics, for query: LyricsQuery) async {
+        let generation = loadGeneration
         let adopted = await finder.adopt(aligned, for: query)
-        guard self.query == query else { return }
+        guard loadGeneration == generation, self.query == query else { return }
         // Their own timing: an old nudge does not belong to them.
         manualOffset = nil
         finder.songs.setManualOffset(nil, for: query.cacheKey)

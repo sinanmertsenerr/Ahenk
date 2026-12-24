@@ -32,25 +32,21 @@ struct LyricsStageContent: Equatable {
 
 /// Where the song is, to turn a moment into a lyric time.
 struct LyricsStageClock: Equatable {
-    /// The song's position at `anchor`.
-    var elapsed: TimeInterval
-    var anchor: Date
-    /// 0 while paused.
-    var rate: Double
-    /// Seconds added to the position (positive shows the lines earlier).
+    var snapshot: NowPlayingSnapshot
+    var effectsDelay: TimeInterval
+    var outputLatency: TimeInterval
     var offset: TimeInterval
-    var duration: TimeInterval
+    var duration: TimeInterval { snapshot.track.duration }
 
     func position(at date: Date) -> TimeInterval {
-        let position = elapsed + rate * date.timeIntervalSince(anchor)
-        return duration > 0 ? min(duration, max(0, position)) : max(0, position)
+        AudibleClock.position(for: snapshot, at: date, effectsDelay: effectsDelay, outputLatency: outputLatency)
     }
 
     func lyricTime(at date: Date) -> TimeInterval {
         position(at: date) + offset
     }
 
-    var isRunning: Bool { rate > 0 }
+    var isRunning: Bool { snapshot.playbackRate > 0 }
 }
 
 /// Draws synced lyrics beside the album cover with Core Animation layers.

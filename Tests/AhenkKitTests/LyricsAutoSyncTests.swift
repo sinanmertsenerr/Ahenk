@@ -52,7 +52,10 @@ struct LyricsAutoSyncTests {
         #expect(session.isFinished && session.attempts == 2)
 
         var stubborn = LyricsSyncSession(key: "song", fingerprint: "fp")
-        for _ in 0..<LyricsSyncSession.maximumWindows { stubborn.beginWindow() }
+        for _ in 0..<LyricsSyncSession.maximumWindows {
+            stubborn.beginWindow()
+            stubborn.add(.init(stage: .flatNovelty, leadSeconds: 0, prominence: 0, zScore: 0))
+        }
         #expect(stubborn.isFinished && stubborn.offset == nil)
     }
 

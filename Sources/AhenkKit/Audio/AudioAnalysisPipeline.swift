@@ -1,3 +1,4 @@
+internal import AhenkAtomics
 import Accelerate
 import Foundation
 
@@ -17,7 +18,9 @@ import Foundation
 ///
 /// Confined to one queue; allocation-free after `configure`.
 public final class AudioAnalysisPipeline: @unchecked Sendable {
-    public let ring: AudioRingBuffer
+    private let untimedRing: AudioRingBuffer
+    private var tap: TapInput?
+    public var ring: AudioRingBuffer { tap?.ring ?? untimedRing }
     public let store: AudioFeatureStore
     public private(set) var analyzer: AudioAnalyzer?
     /// Gain on every level (Settings › Sound › Sensitivity).
@@ -54,7 +57,7 @@ public final class AudioAnalysisPipeline: @unchecked Sendable {
 
     public init(store: AudioFeatureStore, ringCapacity: Int = 1 << 17) {
         self.store = store
-        ring = AudioRingBuffer(capacity: ringCapacity)
+        untimedRing = AudioRingBuffer(capacity: ringCapacity)
         scratch = .allocate(capacity: scratchCapacity)
         scratch.initialize(repeating: 0, count: scratchCapacity)
         pending = .allocate(capacity: pendingCapacity)
@@ -68,13 +71,17 @@ public final class AudioAnalysisPipeline: @unchecked Sendable {
 
     /// Prepares the analyzer for `sampleRate`; keeps the current one (and
     /// its tempo) if the rate did not change.
-    public func configure(sampleRate: Double) {
+    public func configure(sampleRate: Double, tap: TapInput? = nil) {
+        if self.tap !== tap || analyzer?.sampleRate != sampleRate {
+            interruptCaptures()
+            self.tap = tap
+        }
         if analyzer?.sampleRate != sampleRate {
             let counted = max(analyzer?.frame.features.beatIndex ?? 0, store.latestFrame().features.beatIndex)
             analyzer = AudioAnalyzer(sampleRate: sampleRate, firstBeatIndex: counted)
             clockOffset = nil
         }
-        ring.reader.skipAll()
+        drainInput()
         digitalSilence = 0
     }
 
@@ -89,8 +96,9 @@ public final class AudioAnalysisPipeline: @unchecked Sendable {
                 clockOffset = nil
             }
             gateClosedAt = nil
-            ring.reader.skipAll()
+            drainInput()
         } else {
+            interruptCaptures()
             gateClosedAt = now
             clearPending()
             store.publishSilence(at: now)
@@ -102,9 +110,22 @@ public final class AudioAnalysisPipeline: @unchecked Sendable {
         analyzer?.resetTempo()
     }
 
+    private func drainInput() {
+        if let tap { tap.skipAll() } else { untimedRing.reader.skipAll() }
+    }
+
+    private func interruptCaptures() {
+        lyricsCapture?.interrupt()
+        clipCapture?.interrupt()
+        lyricsCapture = nil
+        clipCapture = nil
+    }
+
     /// Stops feeding the store (the tap went away): silence, a clean slate.
     public func stop(at now: Double) {
-        ring.reader.skipAll()
+        interruptCaptures()
+        drainInput()
+        tap = nil
         analyzer?.reset()
         clockOffset = nil
         clearPending()
@@ -116,7 +137,7 @@ public final class AudioAnalysisPipeline: @unchecked Sendable {
     /// (``AudioClock`` seconds).
     public func pump(now: Double) {
         guard let analyzer else {
-            ring.reader.skipAll()
+            drainInput()
             return
         }
         var drained = 0
@@ -124,20 +145,32 @@ public final class AudioAnalysisPipeline: @unchecked Sendable {
         // The oldest waiting sample arrived about this long ago.
         let backlog = Double(ring.availableSamples) / analyzer.sampleRate
         while true {
-            let count = ring.reader.read(into: scratch, maxCount: scratchCapacity)
+            let count: Int
+            let hostTime: Double
+            let tolerance: Double
+            if let tap {
+                guard let block = tap.read(into: scratch, capacity: scratchCapacity, rate: analyzer.sampleRate) else { break }
+                count = block.count
+                hostTime = block.time
+                tolerance = block.estimated ? 0.05 : 0.002
+                if block.afterDrop { interruptCaptures() }
+            } else {
+                count = ring.reader.read(into: scratch, maxCount: scratchCapacity)
+                tolerance = 0.05
+                hostTime = now - backlog + Double(drained) / analyzer.sampleRate
+            }
             guard count > 0 else { break }
             var chunkPeak: Float = 0
             vDSP_maxmgv(scratch, 1, &chunkPeak, vDSP_Length(count))
             peak = max(peak, chunkPeak)
             if isGateOpen {
                 analyzer.process(scratch, count: count)
-                let hostTime = now - backlog + Double(drained) / analyzer.sampleRate
                 if let capture = lyricsCapture {
-                    capture.append(scratch, count: count, rate: analyzer.sampleRate, hostTime: hostTime)
+                    capture.append(scratch, count: count, rate: analyzer.sampleRate, hostTime: hostTime, tolerance: tolerance)
                     if capture.isFinished { lyricsCapture = nil }
                 }
                 if let capture = clipCapture {
-                    capture.append(scratch, count: count, rate: analyzer.sampleRate, hostTime: hostTime)
+                    capture.append(scratch, count: count, rate: analyzer.sampleRate, hostTime: hostTime, tolerance: tolerance)
                     if capture.isFinished { clipCapture = nil }
                 }
             }
@@ -208,5 +241,89 @@ public final class AudioAnalysisPipeline: @unchecked Sendable {
     private func clearPending() {
         pendingStart = 0
         pendingCount = 0
+    }
+}
+
+extension AudioAnalysisPipeline {
+    /// One queue per tap lifetime. A descriptor publishes each successful
+    /// PCM write, so a late pump can still distinguish individual callbacks.
+    /// Only the producer writes the head and only the reader writes the tail.
+    public final class TapInput: @unchecked Sendable {
+        fileprivate struct Block {
+            var time: Double
+            var count: Int
+            var afterDrop: Bool
+            var estimated = false
+        }
+
+        fileprivate let ring: AudioRingBuffer
+        private let blocks: UnsafeMutablePointer<Block>
+        // Head, tail and a producer-only flag for an overrun.
+        private let counters: UnsafeMutablePointer<Int64>
+        private static let capacity = 2048
+        private var offset = 0
+
+        public init(ring: AudioRingBuffer) {
+            self.ring = ring
+            blocks = .allocate(capacity: Self.capacity)
+            blocks.initialize(repeating: Block(time: 0, count: 0, afterDrop: false), count: Self.capacity)
+            counters = .allocate(capacity: 3)
+            counters.initialize(repeating: 0, count: 3)
+        }
+
+        deinit {
+            counters.deallocate()
+            blocks.deallocate()
+        }
+
+        public var writer: Writer { Writer(pcm: ring.writer, blocks: blocks, counters: counters) }
+
+        /// A borrowed view for the IOProc. Keep the input alive until
+        /// AudioDeviceStop returns. No locks, allocation or ARC on write.
+        public struct Writer: @unchecked Sendable {
+            fileprivate let pcm: AudioRingBuffer.Writer
+            fileprivate let blocks: UnsafeMutablePointer<Block>
+            fileprivate let counters: UnsafeMutablePointer<Int64>
+
+            public func write(_ samples: UnsafePointer<Float>, count: Int, hostTime: Double, estimated: Bool = false) {
+                guard count > 0 else { return }
+                let head = ahenk_load_relaxed(counters)
+                guard head - ahenk_load_acquire(counters + 1) < TapInput.capacity, pcm.free >= count else {
+                    counters[2] = 1
+                    return
+                }
+                pcm.write(samples, count: count)
+                blocks[Int(head) % TapInput.capacity] = Block(time: hostTime, count: count, afterDrop: counters[2] != 0, estimated: estimated)
+                counters[2] = 0
+                ahenk_store_release(counters, head + 1)
+            }
+        }
+
+        fileprivate func read(into buffer: UnsafeMutablePointer<Float>, capacity: Int, rate: Double) -> Block? {
+            let tail = ahenk_load_relaxed(counters + 1)
+            guard tail < ahenk_load_acquire(counters) else { return nil }
+            let block = blocks[Int(tail) % Self.capacity]
+            let count = ring.reader.read(into: buffer, maxCount: min(capacity, block.count - offset))
+            let result = Block(time: block.time + Double(offset) / rate, count: count, afterDrop: offset == 0 && block.afterDrop, estimated: block.estimated)
+            offset += count
+            if offset == block.count {
+                offset = 0
+                ahenk_store_release(counters + 1, tail + 1)
+            }
+            return result
+        }
+
+        fileprivate func skipAll() {
+            // Skip only published blocks. PCM for the next one may already
+            // be in the ring while the producer is filling its descriptor.
+            let head = ahenk_load_acquire(counters)
+            var count = -offset
+            for index in ahenk_load_relaxed(counters + 1)..<head {
+                count += blocks[Int(index) % Self.capacity].count
+            }
+            ring.reader.skip(count)
+            offset = 0
+            ahenk_store_release(counters + 1, head)
+        }
     }
 }

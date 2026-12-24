@@ -56,7 +56,7 @@ final class ProcessTapSession {
     /// can never silence an app, whatever asks for it.
     nonisolated(unsafe) static var mutingAllowed = false
 
-    private let ring: AudioRingBuffer
+    let input: AudioAnalysisPipeline.TapInput
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var ioProcID: AudioDeviceIOProcID?
@@ -76,10 +76,10 @@ final class ProcessTapSession {
             }
         }
         self.scope = scope
-        self.ring = ring
+        input = AudioAnalysisPipeline.TapInput(ring: ring)
         isMuted = effects != nil
         let context = UnsafeMutablePointer<TapIOContext>.allocate(capacity: 1)
-        context.initialize(to: TapIOContext(writer: ring.writer, stereo: effects?.writer, scratchCapacity: 8_192))
+        context.initialize(to: TapIOContext(writer: ring.writer, timed: input.writer, stereo: effects?.writer, scratchCapacity: 8_192))
         self.context = context
 
         // Fill everything in a local first so a failure can tear down what
@@ -155,6 +155,9 @@ final class ProcessTapSession {
             cleanUp()
             throw Failure(stage: "AudioDeviceCreateIOProcID", status: status)
         }
+        // Initialize the real-time context before the first callback.
+        let rate = CoreAudioQueries.nominalSampleRate(of: aggregate) ?? format.mSampleRate
+        context.pointee.rate = rate
         status = AudioDeviceStart(aggregate, procID)
         guard status == noErr else {
             cleanUp()
@@ -166,7 +169,7 @@ final class ProcessTapSession {
         ioProcID = procID
         clockDeviceUID = clockUID
         // The aggregate runs at its clock's rate; the tap is resampled to it.
-        sampleRate = CoreAudioQueries.nominalSampleRate(of: aggregate) ?? format.mSampleRate
+        sampleRate = rate
         channelCount = Int(format.mChannelsPerFrame)
         outputLatency = CoreAudioQueries.outputLatency()
     }
@@ -202,14 +205,17 @@ final class ProcessTapSession {
 /// counting.
 struct TapIOContext {
     let writer: AudioRingBuffer.Writer
+    let timed: AudioAnalysisPipeline.TapInput.Writer?
     /// Interleaved stereo for the sound effects' output, when they are on.
     let stereo: AudioRingBuffer.Writer?
     let scratch: UnsafeMutablePointer<Float>
     let scratchCapacity: Int
+    var rate = 0.0
     let stereoScratch: UnsafeMutablePointer<Float>?
 
-    init(writer: AudioRingBuffer.Writer, stereo: AudioRingBuffer.Writer? = nil, scratchCapacity: Int) {
+    init(writer: AudioRingBuffer.Writer, timed: AudioAnalysisPipeline.TapInput.Writer? = nil, stereo: AudioRingBuffer.Writer? = nil, scratchCapacity: Int) {
         self.writer = writer
+        self.timed = timed
         self.stereo = stereo
         self.scratchCapacity = scratchCapacity
         scratch = .allocate(capacity: scratchCapacity)
@@ -270,7 +276,7 @@ struct TapIOContext {
     /// Averages every channel of every buffer into mono and writes it to the
     /// ring. Taps deliver interleaved or separate channels depending on
     /// the device; both are handled.
-    func mix(_ list: UnsafePointer<AudioBufferList>) {
+    func mix(_ list: UnsafePointer<AudioBufferList>, hostTime: Double = 0, estimated: Bool = false) {
         let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: list))
         var frames = Int.max
         var channels = 0
@@ -297,7 +303,12 @@ struct TapIOContext {
                     }
                 }
             }
-            writer.write(scratch, count: count)
+            if let timed {
+                let offset = done > 0 && rate > 0 ? Double(done) / rate : 0
+                timed.write(scratch, count: count, hostTime: hostTime + offset, estimated: estimated)
+            } else {
+                writer.write(scratch, count: count)
+            }
             done += count
         }
     }
@@ -316,7 +327,12 @@ private func tapIOProc(
     guard let context = clientData?.assumingMemoryBound(to: TapIOContext.self) else { return noErr }
     // The analysis hears the sound as the app made it; the effects' output
     // gets its own copy in stereo.
-    context.pointee.mix(inputData)
+    let stamp = inputTime.pointee
+    let valid = stamp.mFlags.contains(.hostTimeValid) && stamp.mHostTime != 0
+    let hostTime = valid
+        ? Double(AudioConvertHostTimeToNanos(stamp.mHostTime)) / 1_000_000_000
+        : AudioClock.now()
+    context.pointee.mix(inputData, hostTime: hostTime, estimated: !valid)
     context.pointee.feed(inputData)
     return noErr
 }

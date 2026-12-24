@@ -107,8 +107,7 @@ public final class BrowserLyricsProvider: LyricsProvider, Sendable {
     /// tab sent them: the times to put the song's real lyrics at.
     public func heardWords(for query: LyricsQuery) -> (site: BrowserSite, words: [RecognizedWord])? {
         let heard = state.withLock { $0.heard }
-        let song = BridgeSong(title: query.title, artist: query.artist, album: query.album, duration: query.duration, trackID: query.spotifyTrackID)
-        return heard.first { Self.matches(song, $0.song, spotifyID: query.spotifyTrackID) }.map { ($0.site, $0.words) }
+        return heard.first { Self.matches(query, $0.song, site: $0.site) }.map { ($0.site, $0.words) }
     }
 
     /// Forgets everything (the bridge stopped).
@@ -134,8 +133,7 @@ public final class BrowserLyricsProvider: LyricsProvider, Sendable {
     /// The site's lyrics for this song, if a tab sent them.
     public func lookup(_ query: LyricsQuery) -> (site: BrowserSite, lyrics: SyncedLyrics)? {
         let entries = state.withLock { $0.entries }
-        let song = BridgeSong(title: query.title, artist: query.artist, album: query.album, duration: query.duration, trackID: query.spotifyTrackID)
-        guard let entry = entries.first(where: { Self.matches(song, $0.song, spotifyID: query.spotifyTrackID) }) else { return nil }
+        guard let entry = entries.first(where: { Self.matches(query, $0.song, site: $0.site) }) else { return nil }
         return (entry.site, entry.lyrics)
     }
 
@@ -163,12 +161,33 @@ public final class BrowserLyricsProvider: LyricsProvider, Sendable {
 
     // MARK: Matching
 
-    /// One song: the same Spotify recording when both name one, else the
-    /// same core title, agreeing artists and lengths within 3 s.
-    static func matches(_ a: BridgeSong, _ b: BridgeSong, spotifyID: String? = nil) -> Bool {
-        let idA = spotifyID ?? a.trackID.flatMap(BrowserSite.spotifyTrackID)
-        let idB = b.trackID.flatMap(BrowserSite.spotifyTrackID)
-        if let idA, let idB { return idA == idB }
+    /// A known recording must be proved by the site, including for
+    /// captions. Catalog fallback queries are never site recordings.
+    private static func matches(_ query: LyricsQuery, _ song: BridgeSong, site: BrowserSite) -> Bool {
+        guard !query.anyLength else { return false }
+        if let video = query.youtubeVideoID {
+            guard site == .youtube || site == .youtubeMusic else { return false }
+            return (song.trackID.flatMap(BrowserSite.youtubeVideoID) ?? song.url.flatMap(BrowserSite.youtubeVideoID)) == video
+        }
+        if let spotify = query.spotifyTrackID {
+            guard site == .spotify else { return false }
+            return (song.trackID.flatMap(BrowserSite.spotifyTrackID) ?? song.url.flatMap(BrowserSite.spotifyTrackID)) == spotify
+        }
+        if let id = query.browserTrackID {
+            return site.trackIdentifier(trackID: song.trackID, trackURL: song.url) == id
+        }
+        return matches(BridgeSong(title: query.title, artist: query.artist, duration: query.duration), song)
+    }
+
+    /// Keep different recordings from the same tab independently.
+    static func matches(_ a: BridgeSong, _ b: BridgeSong) -> Bool {
+        func id(_ song: BridgeSong) -> String? {
+            let raw = song.trackID?.nilIfEmpty
+            let url = song.url?.nilIfEmpty
+            return raw.flatMap(BrowserSite.spotifyTrackID) ?? raw.flatMap(BrowserSite.youtubeVideoID)
+                ?? url.flatMap(BrowserSite.spotifyTrackID) ?? url.flatMap(BrowserSite.youtubeVideoID) ?? raw ?? url
+        }
+        if let first = id(a), let second = id(b) { return first == second }
         let titleA = TrackMatching.coreTitle(a.title)
         guard !titleA.isEmpty, titleA == TrackMatching.coreTitle(b.title) else { return false }
         let artistA = TrackMatching.normalized(a.artist)

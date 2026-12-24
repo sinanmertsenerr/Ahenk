@@ -44,6 +44,7 @@ final class LyricsAutoSync {
     private let settings: AppSettings
     private var sessions: [String: LyricsSyncSession] = [:]
     private var capture: LyricsSyncCapture?
+    private var isMeasuring = false
     private var context: Context?
     private var watchdog: DispatchWorkItem?
     private var observers: [AnyObject] = []
@@ -73,7 +74,8 @@ final class LyricsAutoSync {
     /// What a capture belongs to.
     private struct Context {
         let session: String
-        let trackID: String
+        let tapGeneration: UInt64
+        var trackID: String { snapshot.track.id }
         let starts: [Double]
         let fingerprint: String
         let key: String
@@ -168,7 +170,10 @@ final class LyricsAutoSync {
             Trigger(
                 enabled: settings.lyrics.autoSync, phase: lyrics.phase, fingerprint: lyrics.lyrics?.timingFingerprint,
                 manual: lyrics.manualOffset, measured: lyrics.autoOffset, playing: nowPlaying.snapshot?.isPlaying ?? false,
-                anchor: nowPlaying.snapshot?.timestamp, listening: audio.hearsFollowedPlayer
+                anchor: nowPlaying.snapshot?.timestamp, listening: audio.hearsFollowedPlayer,
+                timingAuthority: lyrics.timingAuthority, trackID: nowPlaying.snapshot?.track.id, key: lyrics.query?.cacheKey,
+                songVideoKind: nowPlaying.snapshot?.songVideoKind, isPositionKnown: nowPlaying.snapshot?.isPositionKnown == true,
+                rate: nowPlaying.snapshot?.playbackRate, tapGeneration: audio.tapGeneration
             )
         }) { [weak self] _ in
             self?.evaluate()
@@ -179,7 +184,7 @@ final class LyricsAutoSync {
     func stop() {
         isStarted = false
         observers = []
-        cancel()
+        cancel("stopped")
         stopReading()
     }
 
@@ -192,17 +197,26 @@ final class LyricsAutoSync {
         var playing: Bool
         var anchor: Date?
         var listening: Bool
+        var timingAuthority: LyricsTimingAuthority
+        var trackID: String?
+        var key: String?
+        var songVideoKind: SongVideoKind?
+        var isPositionKnown: Bool
+        var rate: Double?
+        var tapGeneration: UInt64
     }
 
     /// Starts a window when everything allows one; stops one that no
     /// longer can finish.
     private func evaluate() {
+        guard isStarted else { return }
+        if let context, context.tapGeneration != audio.tapGeneration { cancel("tap rebuilt") }
         guard settings.lyrics.autoSync, lyrics.phase == .synced, let synced = lyrics.lyrics, let query = lyrics.query,
               lyrics.timingAuthority.allowsAutomaticCorrection, lyrics.manualOffset == nil, lyrics.autoOffset == nil,
-              let snapshot = nowPlaying.snapshot, snapshot.isPlaying, abs(snapshot.playbackRate - 1) < 0.01,
+              let snapshot = nowPlaying.snapshot, snapshot.isPlaying, snapshot.isPositionKnown, abs(snapshot.playbackRate - 1) < 0.01,
               !isSuspended()
         else {
-            cancel()
+            cancel("playback or timing no longer eligible")
             stopReading()
             return
         }
@@ -212,23 +226,25 @@ final class LyricsAutoSync {
         if readingAhead != nil, readingAhead != sessionKey { stopReading() }
         // A video whose player holds its sound ahead is read, not listened to.
         if Self.isVideo(snapshot), hearings[sessionKey]?.isSettled != true, let runner = readingRunner(sessionKey, snapshot: snapshot) {
-            cancel()
+            cancel("reading ahead")
             readAhead(sessionKey, snapshot: snapshot, lyrics: synced, query: query, fingerprint: fingerprint, runner: runner)
             return
         }
         stopReading()
         guard audio.hearsFollowedPlayer else {
-            cancel()
+            cancel("tap unavailable")
             return
         }
-        if let context, context.session != sessionKey || context.snapshot.track.id != snapshot.track.id { cancel() }
+        if let context, context.session != sessionKey || context.trackID != snapshot.track.id || context.snapshot.isMusicVideo != snapshot.isMusicVideo {
+            cancel("recording or timeline changed")
+        }
         // A seek is seen as it happens: the rest of the window is not waited for.
         if let context, capture != nil {
             let now = Date()
             let slip = snapshot.elapsed(at: now) - context.snapshot.elapsed(at: now)
             if abs(slip) >= Self.seekSlip {
                 log.info("The song moved \(String(format: "%+.1f", slip)) s during a sync window; the window is dropped")
-                cancel()
+                cancel("seek")
             }
         }
         var session = sessions[sessionKey] ?? LyricsSyncSession(key: key, fingerprint: fingerprint)
@@ -236,12 +252,12 @@ final class LyricsAutoSync {
             if sessions.count > 64 { sessions = [:] }
             sessions[sessionKey] = session
         }
-        guard capture == nil else { return }
+        guard capture == nil, !isMeasuring else { return }
         let starts = synced.lines.filter { LyricsTimeline.isSung($0.text) }.map(\.start)
         let position = snapshot.elapsed(at: Date())
         if Self.isVideo(snapshot), hearings[sessionKey]?.isSettled != true {
             if let (seconds, runner) = hearingWindow(sessionKey, from: position, snapshot: snapshot) {
-                var context = Context(session: sessionKey, trackID: snapshot.track.id, starts: starts, fingerprint: fingerprint, key: key, snapshot: snapshot)
+                var context = Context(session: sessionKey, tapGeneration: audio.tapGeneration, starts: starts, fingerprint: fingerprint, key: key, snapshot: snapshot)
                 context.words = (synced, query, runner)
                 begin(seconds: seconds, context: context)
                 let window = (hearings[sessionKey]?.windows ?? 0) + (hearings[sessionKey]?.waiting ?? 0) + 1
@@ -254,10 +270,10 @@ final class LyricsAutoSync {
         guard let seconds = LyricsSyncPlan.window(starts: starts, from: position, songEnd: snapshot.track.duration > 0 ? snapshot.track.duration : nil) else {
             return
         }
-        begin(seconds: seconds, context: Context(session: sessionKey, trackID: snapshot.track.id, starts: starts, fingerprint: fingerprint, key: key, snapshot: snapshot))
+        begin(seconds: seconds, context: Context(session: sessionKey, tapGeneration: audio.tapGeneration, starts: starts, fingerprint: fingerprint, key: key, snapshot: snapshot))
         session.beginWindow()
         sessions[sessionKey] = session
-        log.info("Listening for \(Int(seconds.rounded())) s to check the lyrics' timing (window \(session.attempts) of \(LyricsSyncSession.maximumWindows))")
+        log.info("Listening for \(Int(seconds.rounded())) s to check the lyrics' timing (window \(session.completedMeasurements + 1) of \(LyricsSyncSession.maximumWindows), \(session.abortedAttempts) aborted)")
     }
 
     /// Lends the analysed audio for `seconds`.
@@ -270,45 +286,62 @@ final class LyricsAutoSync {
         audio.listen(forLyrics: capture)
         let watchdog = DispatchWorkItem { [weak self] in
             guard let self, self.capture === capture else { return }
-            self.log.info("A sync window did not fill; giving it up")
-            self.discard()
+            self.discard("watchdog timeout")
         }
         self.watchdog = watchdog
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds + 6, execute: watchdog)
     }
 
-    private func cancel() {
-        guard capture != nil else { return }
+    private func cancel(_ reason: String) {
+        guard let context else { return }
         audio.listen(forLyrics: nil)
         watchdog?.cancel()
+        watchdog = nil
         capture = nil
-        context = nil
+        self.context = nil
+        if context.words == nil, var session = sessions[context.session] {
+            session.abortWindow()
+            sessions[context.session] = session
+            log.info("Sync cancelled (\(reason)), \(session.completedMeasurements) completed, \(session.abortedAttempts) aborted")
+        } else {
+            log.info("Video listening cancelled (\(reason))")
+        }
     }
 
-    private func discard() {
-        cancel()
+    private func discard(_ reason: String) {
+        cancel(reason)
         evaluate()
     }
 
     private func finished(_ capture: LyricsSyncCapture) {
-        guard capture === self.capture, let context, let start = capture.startHostTime else { return }
-        watchdog?.cancel()
-        self.capture = nil
-        self.context = nil
-        // The song must have played straight through the window.
-        guard let snapshot = nowPlaying.snapshot, snapshot.track.id == context.trackID, snapshot.isPlaying else {
-            evaluate()
+        guard capture === self.capture, let context else { return }
+        guard audio.tapGeneration == context.tapGeneration else { discard("tap rebuilt"); return }
+        guard !capture.hasDiscontinuity, let start = capture.startHostTime, !capture.samples.isEmpty else {
+            discard("PCM discontinuity")
             return
         }
+        // Recheck before dispatch. A callback can precede the change observer.
+        guard let snapshot = nowPlaying.snapshot, snapshot.track.id == context.trackID, snapshot.isPlaying,
+              snapshot.isPositionKnown, abs(snapshot.playbackRate - 1) < 0.01, audio.hearsFollowedPlayer,
+              snapshot.isMusicVideo == context.snapshot.isMusicVideo, settings.lyrics.autoSync, !isSuspended(),
+              lyrics.query?.cacheKey == context.key, lyrics.lyrics?.timingFingerprint == context.fingerprint,
+              lyrics.timingAuthority.allowsAutomaticCorrection, lyrics.manualOffset == nil, lyrics.autoOffset == nil else {
+            discard("recording, timing or playback changed")
+            return
+        }
+        // Tap samples precede the output route and effects. Measure against
+        // the source clock so neither delay becomes a persisted song offset.
         let startDate = Date().addingTimeInterval(start - AudioClock.now())
         let position = context.snapshot.elapsed(at: startDate)
-        let now = snapshot.elapsed(at: startDate)
-        let slip = now - position
+        let slip = snapshot.elapsed(at: startDate) - position
         guard abs(slip) < (context.words == nil ? Self.largestSlip : Self.largestHearingSlip) else {
-            log.info("The song moved \(String(format: "%+.1f", slip)) s during a sync window; it is not measured")
-            evaluate()
+            discard("position slipped by \(String(format: "%+.1f", slip)) s")
             return
         }
+        watchdog?.cancel()
+        watchdog = nil
+        self.capture = nil
+        self.context = nil
         let samples = capture.samples
         let rate = capture.sampleRate
         if context.words != nil {
@@ -321,6 +354,7 @@ final class LyricsAutoSync {
         let starts = context.starts
         let features = audio.store.currentFeatures()
         let beat = LyricsSyncSession.beatPeriod(bpm: features.bpm, confidence: features.tempoConfidence)
+        isMeasuring = true
         work.async { [weak self] in
             let diagnostics = LyricsSyncSession.measure(samples, sampleRate: rate, starts: starts, position: position, beatPeriod: beat)
             DispatchQueue.main.async {
@@ -330,17 +364,18 @@ final class LyricsAutoSync {
     }
 
     private func measured(_ window: LyricOffsetEstimator.Diagnostics, context: Context) {
-        guard var session = sessions[context.session] else { return }
+        isMeasuring = false
+        defer { evaluate() }
+        guard isStarted, var session = sessions[context.session] else { return }
         let offset = session.add(window)
         sessions[context.session] = session
-        log.info("Sync window: \(window.stage.rawValue), lead \(String(format: "%+.3f", window.leadSeconds)) s, z \(String(format: "%.1f", window.zScore))")
+        log.info("Sync window (\(session.completedMeasurements) completed, \(session.abortedAttempts) aborted): \(window.stage.rawValue), lead \(String(format: "%+.3f", window.leadSeconds)) s, z \(String(format: "%.1f", window.zScore))")
         if let offset {
             log.notice("Two windows agree: the lyrics run \(String(format: "%+.2f", -offset)) s off; corrected for this song")
             lyrics.applyMeasuredOffset(offset, fingerprint: context.fingerprint, for: context.key)
         } else if session.isFinished {
-            log.info("No agreement after \(session.attempts) windows; the lyrics keep their own timing")
+            log.info("No agreement after \(session.completedMeasurements) windows; the lyrics keep their own timing")
         }
-        evaluate()
     }
 
     // MARK: A video's words
@@ -349,9 +384,7 @@ final class LyricsAutoSync {
     /// page says; on YouTube itself, anything that is not the cover as a
     /// still. (An art track is the album's recording: the catalogs time it.)
     static func isVideo(_ snapshot: NowPlayingSnapshot) -> Bool {
-        let source = snapshot.track.source
-        guard source == .youtube || source == .youtubeMusic else { return false }
-        return snapshot.songVideoKind?.isMovingPicture ?? (source == .youtube)
+        snapshot.isMusicVideo
     }
 
     /// The next window for the video's words, counted; `nil` when there is
@@ -464,14 +497,19 @@ final class LyricsAutoSync {
         }
         hearings[session] = hearing
         // Nothing more is heard for a song that is settled.
-        if hearing.isSettled, self.context?.words != nil, self.context?.session == session { cancel() }
+        if hearing.isSettled, self.context?.words != nil, self.context?.session == session { cancel("video timing settled") }
         // The lyrics the words were looked up in must still be the ones shown.
-        guard let moved, lyrics.query == query, lyrics.lyrics?.timingFingerprint == fingerprint else {
+        guard isStarted, let moved, lyrics.query == query, lyrics.lyrics?.timingFingerprint == fingerprint,
+              lyrics.timingAuthority.allowsAutomaticCorrection, lyrics.manualOffset == nil, lyrics.choice == nil else {
             evaluate()
             return
         }
         let lyrics = self.lyrics
-        Task { await lyrics.adoptAligned(synced.shifted(by: moved), for: query) }
+        Task {
+            guard lyrics.query == query, lyrics.lyrics?.timingFingerprint == fingerprint,
+                  lyrics.timingAuthority.allowsAutomaticCorrection, lyrics.manualOffset == nil, lyrics.choice == nil else { return }
+            await lyrics.adoptAligned(synced.shifted(by: moved), for: query)
+        }
     }
 
     /// 0:42.

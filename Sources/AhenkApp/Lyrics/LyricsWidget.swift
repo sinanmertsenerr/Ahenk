@@ -31,7 +31,7 @@ struct LyricsWidget: View {
         ZStack(alignment: .bottom) {
             LyricsStage(
                 lyrics: lyrics, nowPlaying: lyrics.nowPlaying, settings: settings.lyrics, maximumFrameRate: frameRate,
-                soundDelay: effects?.soundDelay ?? 0
+                soundDelay: effects?.soundDelay ?? 0, audioOutputLatency: audio?.outputLatencySeconds ?? 0
             )
                 .opacity(lyrics.panel == nil ? 1 : 0)
                 .accessibilityLabel("Lyrics".l10n)
@@ -89,6 +89,7 @@ struct LyricsStage: NSViewRepresentable {
     /// Seconds the sound effects hold the sound back (wall-clock time);
     /// the lines wait as long.
     var soundDelay: TimeInterval = 0
+    var audioOutputLatency: TimeInterval = 0
 
     func makeNSView(context: Context) -> LyricsStageView {
         LyricsStageView(frame: .zero)
@@ -114,12 +115,8 @@ struct LyricsStage: NSViewRepresentable {
         )
         view.cover = nowPlaying.artwork?.image
         view.clock = snapshot.map {
-            // The delay is wall-clock time; the song moves `playbackRate`
-            // song seconds per second (a sped-up file or tab).
-            let held = soundDelay * ($0.playbackRate > 0 ? $0.playbackRate : 1)
-            return LyricsStageClock(
-                elapsed: $0.elapsedTime, anchor: $0.timestamp, rate: $0.playbackRate,
-                offset: lyrics.offset - held, duration: $0.track.duration
+            LyricsStageClock(
+                snapshot: $0, effectsDelay: soundDelay, outputLatency: audioOutputLatency, offset: lyrics.offset
             )
         }
     }

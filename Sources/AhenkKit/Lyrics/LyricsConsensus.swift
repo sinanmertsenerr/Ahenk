@@ -34,20 +34,34 @@ public enum LyricsConsensus {
     /// agree): the caller keeps its own order then.
     public static func pick(_ candidates: [Candidate]) -> Int? {
         guard candidates.count >= minimumCandidates else { return nil }
-        let timelines = candidates.map { timeline($0.lyrics) }
+        // Re-uploads can have different IDs and timestamp precision. Keep
+        // one vote and the best original index for each copy. The 30 ms
+        // tolerance is well below ordinary independent hand timing.
+        var timelines: [(index: Int, times: [String: TimeInterval])] = []
+        for (index, candidate) in candidates.enumerated() {
+            let times = timeline(candidate.lyrics)
+            if let copy = timelines.firstIndex(where: { duplicate($0.times, times) }) {
+                if candidate.score > candidates[timelines[copy].index].score {
+                    timelines[copy].index = index
+                }
+            } else {
+                timelines.append((index, times))
+            }
+        }
+        guard timelines.count >= minimumCandidates else { return nil }
 
         // Reference: per-line medians over the lines a majority shares (a
         // line only one candidate has would measure it against itself).
         var occurrences: [String: [TimeInterval]] = [:]
-        for timeline in timelines {
+        for (_, timeline) in timelines {
             for (text, start) in timeline { occurrences[text, default: []].append(start) }
         }
-        let majority = candidates.count / 2 + 1
+        let majority = timelines.count / 2 + 1
         let reference = occurrences.compactMapValues { starts in starts.count >= majority ? median(starts) : nil }
 
         // Each candidate's constant shift: the median of its deviations
         // shrugs off a few misplaced repeats.
-        let shifts: [(index: Int, shift: TimeInterval)] = timelines.enumerated().compactMap { index, timeline in
+        let shifts: [(index: Int, shift: TimeInterval)] = timelines.compactMap { index, timeline in
             let deviations = timeline.compactMap { text, start in reference[text].map { start - $0 } }
             guard deviations.count >= minimumSharedLines else { return nil }
             return (index, median(deviations))
@@ -64,6 +78,15 @@ public enum LyricsConsensus {
         return shifts.min {
             (abs($0.shift), -Double(candidates[$0.index].score)) < (abs($1.shift), -Double(candidates[$1.index].score))
         }?.index
+    }
+
+    private static func duplicate(_ a: [String: TimeInterval], _ b: [String: TimeInterval]) -> Bool {
+        let size = max(a.count, b.count)
+        guard size > 0 else { return true }
+        let matching = a.reduce(into: 0) { count, entry in
+            if let start = b[entry.key], abs(start - entry.value) <= 0.030 { count += 1 }
+        }
+        return matching * 10 >= size * 9
     }
 
     /// The first start of each normalized line text (repeats are ignored so

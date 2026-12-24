@@ -17,6 +17,12 @@ public final class LyricsSyncCapture: @unchecked Sendable {
     /// Host time of the first kept sample.
     public private(set) var startHostTime: Double?
     public private(set) var samples: [Float] = []
+    public private(set) var hasDiscontinuity = false
+    private var nextHostTime: Double?
+    private var previousTolerance = 0.0
+    private var receivedSamples = 0
+    private var minOrigin: Double?
+    private var maxOrigin: Double?
     private var factor = 1
     private var pending: [Float] = []
     private var isComplete = false
@@ -33,9 +39,46 @@ public final class LyricsSyncCapture: @unchecked Sendable {
     /// The window is full (the pump lets go of it).
     public var isFinished: Bool { isComplete }
 
+    /// Finish immediately on a break in the input. Consumers that only
+    /// understand complete windows must never process a partial recording.
+    func interrupt() {
+        guard !isComplete else { return }
+        hasDiscontinuity = true
+        samples.removeAll()
+        isComplete = true
+        onComplete(self)
+    }
+
     /// Adds `count` samples at `rate` whose first one played at `hostTime`.
-    public func append(_ chunk: UnsafePointer<Float>, count: Int, rate: Double, hostTime: Double) {
-        guard !isComplete, count > 0, rate > 0 else { return }
+    public func append(_ chunk: UnsafePointer<Float>, count: Int, rate: Double, hostTime: Double, tolerance: Double = 0.002) {
+        guard !isComplete, count > 0 else { return }
+        guard rate.isFinite, rate > 0, hostTime.isFinite, tolerance.isFinite, tolerance >= 0 else { interrupt(); return }
+        let origin = hostTime - Double(receivedSamples) / rate
+        if let nextHostTime {
+            let allowed = max(tolerance, previousTolerance)
+            if rate != sampleRate * Double(factor) {
+                interrupt()
+                return
+            }
+            if allowed <= 0.002 {
+                if abs(hostTime - nextHostTime) > allowed {
+                    interrupt()
+                    return
+                }
+            } else {
+                let low = min(minOrigin ?? origin, origin)
+                let high = max(maxOrigin ?? origin, origin)
+                if high - low > allowed {
+                    interrupt()
+                    return
+                }
+            }
+        }
+        minOrigin = min(minOrigin ?? origin, origin)
+        maxOrigin = max(maxOrigin ?? origin, origin)
+        previousTolerance = tolerance
+        nextHostTime = hostTime + Double(count) / rate
+        receivedSamples += count
         if startHostTime == nil {
             let ratio = (rate / Self.analysisRate).rounded()
             factor = ratio > 1 && rate.truncatingRemainder(dividingBy: ratio) == 0 ? Int(ratio) : 1
@@ -101,11 +144,15 @@ public enum LyricsSyncPlan {
 /// `maximumWindows` windows per song and run.
 public struct LyricsSyncSession: Sendable {
     public static let maximumWindows = 4
+    public static let maximumAbortedAttempts = 12
 
     public let key: String
     public let fingerprint: String
     public private(set) var windows: [LyricOffsetEstimator.Diagnostics] = []
-    public private(set) var attempts = 0
+    public var completedMeasurements: Int { windows.count }
+    public private(set) var abortedAttempts = 0
+    private var active = false
+    public var attempts: Int { completedMeasurements + abortedAttempts + (active ? 1 : 0) }
     /// The measured offset once two windows agreed (positive shows the
     /// lines earlier).
     public private(set) var offset: Double?
@@ -115,19 +162,28 @@ public struct LyricsSyncSession: Sendable {
         self.fingerprint = fingerprint
     }
 
-    public var isFinished: Bool { offset != nil || attempts >= Self.maximumWindows }
+    public var isFinished: Bool {
+        offset != nil || completedMeasurements >= Self.maximumWindows || abortedAttempts >= Self.maximumAbortedAttempts
+    }
 
-    /// A window starts. It counts against the budget even if it cannot be
-    /// measured in the end (a seek, a pause, the song changed).
     public mutating func beginWindow() {
-        attempts += 1
+        guard !isFinished else { return }
+        active = true
+    }
+
+    public mutating func abortWindow() {
+        guard active, !isFinished else { return }
+        active = false
+        abortedAttempts += 1
     }
 
     /// Adds a measured window; returns the offset when it settles the song.
     @discardableResult
     public mutating func add(_ window: LyricOffsetEstimator.Diagnostics) -> Double? {
+        guard !isFinished else { return nil }
+        active = false
         defer { windows.append(window) }
-        guard offset == nil, let estimate = LyricOffsetEstimator.consensus(priors: windows, current: window) else { return nil }
+        guard let estimate = LyricOffsetEstimator.consensus(priors: windows, current: window) else { return nil }
         // Lyrics that run early (positive lead) are shown later.
         offset = -estimate.leadSeconds
         return offset

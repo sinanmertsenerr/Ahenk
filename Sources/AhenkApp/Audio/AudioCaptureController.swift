@@ -7,6 +7,7 @@ struct AudioEngineStatus: Equatable, Sendable {
     var state: AudioCaptureState = .idle
     /// A process tap or the demo synthesizer feeds the analysis.
     var isRunning = false
+    var tapGeneration: UInt64 = 0
     /// Process objects in the running tap (0 for a tap on everything).
     var processCount = 0
     var sampleRate: Double = 0
@@ -71,6 +72,7 @@ final class AudioCaptureController: @unchecked Sendable {
     private var pendingHardwareChange: DispatchWorkItem?
     private var forceRebuild = false
     private var status = AudioEngineStatus()
+    private var tapGeneration: UInt64 = 0
     private var isStopped = false
 
     // Analysis queue.
@@ -318,7 +320,7 @@ final class AudioCaptureController: @unchecked Sendable {
         }
         do {
             var session = try ProcessTapSession(
-                scope: scope, ring: pipeline.ring,
+                scope: scope, ring: AudioRingBuffer(capacity: 1 << 17),
                 effects: SoundEffectTapRule.mutes(request: request, tapsProcesses: tapsProcesses, effectsFor: effects?.target, outputRuns: stereo != nil) ? stereo : nil
             )
             if session.isMuted, session.sampleRate != clockRate {
@@ -328,7 +330,7 @@ final class AudioCaptureController: @unchecked Sendable {
                 session.stop()
                 sink?.stopOutput()
                 sink = nil
-                session = try ProcessTapSession(scope: scope, ring: pipeline.ring)
+                session = try ProcessTapSession(scope: scope, ring: AudioRingBuffer(capacity: 1 << 17))
             }
             if !session.isMuted, let unused = sink {
                 unused.stopOutput()
@@ -340,7 +342,7 @@ final class AudioCaptureController: @unchecked Sendable {
             builtForEffects = wantsEffects
             status.lastFailure = nil
             policy.noteTapStarted(now: now)
-            startAnalysis(sampleRate: session.sampleRate, delay: session.outputLatency, feed: nil, target: request.target)
+            startAnalysis(sampleRate: session.sampleRate, delay: session.outputLatency, feed: nil, target: request.target, tap: session.input)
             installListeners()
             let what: String
             switch scope {
@@ -430,11 +432,12 @@ final class AudioCaptureController: @unchecked Sendable {
 
     // MARK: Analysis (analysis queue)
 
-    private func startAnalysis(sampleRate: Double, delay: Double, feed: DemoAudioFeed?, target: AudioTapTarget?, own: OwnAudioPacer? = nil) {
+    private func startAnalysis(sampleRate: Double, delay: Double, feed: DemoAudioFeed?, target: AudioTapTarget?, own: OwnAudioPacer? = nil, tap: AudioAnalysisPipeline.TapInput? = nil) {
+        tapGeneration += 1
         let gate = policy.isGateOpen
         analysisTarget = target
         analysis.async { [self] in
-            pipeline.configure(sampleRate: sampleRate)
+            pipeline.configure(sampleRate: sampleRate, tap: tap)
             baseDelay = delay
             pipeline.presentationDelay = delay + effectsDelay
             pipeline.setGate(open: gate, at: AudioClock.now())
@@ -549,6 +552,7 @@ final class AudioCaptureController: @unchecked Sendable {
 
     private func report() {
         var next = status
+        next.tapGeneration = tapGeneration
         next.state = policy.state
         next.isRunning = built != nil
         switch built?.scope {

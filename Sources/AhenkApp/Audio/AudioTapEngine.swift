@@ -21,6 +21,13 @@ final class AudioTapEngine {
     private(set) var permission: AudioCapturePermission = .unknown
     private(set) var status = AudioEngineStatus()
 
+    /// Hardware latency only. The local player has its own playback clock.
+    var outputLatencySeconds: TimeInterval {
+        status.isRunning && !isDemo && !status.isOwnPlayback ? status.presentationDelay : 0
+    }
+
+    var tapGeneration: UInt64 { status.tapGeneration }
+
     @ObservationIgnored let store = AudioFeatureStore()
     @ObservationIgnored let isDemo: Bool
     @ObservationIgnored private(set) lazy var ticker = AudioFeatureTicker(store: store)
@@ -45,7 +52,7 @@ final class AudioTapEngine {
         guard !isStarted else { return }
         isStarted = true
         controller.onStatus = { [weak self] status in
-            DispatchQueue.main.async { self?.status = status }
+            DispatchQueue.main.async { if self?.isStarted == true { self?.status = status } }
         }
         controller.setSensitivity(settings.audio.sensitivity)
         observers.append(ChangeObserver({ settings.audio.sensitivity }) { [weak self] sensitivity in
@@ -82,6 +89,7 @@ final class AudioTapEngine {
         if let activation { NotificationCenter.default.removeObserver(activation) }
         activation = nil
         controller.stop()
+        status = AudioEngineStatus(tapGeneration: tapGeneration)
     }
 
     // MARK: Permission

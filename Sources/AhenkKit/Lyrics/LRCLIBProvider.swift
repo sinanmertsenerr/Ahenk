@@ -63,7 +63,20 @@ public struct LRCLIBProvider: LyricsProvider {
         if let exact {
             let value = Self.result(from: exact)
             switch value {
-            case .synced, .instrumental: return value
+            case .synced:
+                // No independent majority. If search lists several uploads
+                // with exactly the same metadata as /get, retain the site's
+                // order among those ties, regardless of duplicate counts.
+                if let id = exact.id, let index = fuzzy.firstIndex(where: { $0.row.id == id }) {
+                    for candidate in fuzzy[..<index] {
+                        let row = candidate.row
+                        guard row.trackName == exact.trackName, row.artistName == exact.artistName,
+                              row.albumName == exact.albumName, row.duration == exact.duration else { continue }
+                        if case .synced(let lyrics) = Self.result(from: row) { return .synced(lyrics) }
+                    }
+                }
+                return value
+            case .instrumental: return value
             case .plain: exactFallback = value
             case .notFound: break
             }

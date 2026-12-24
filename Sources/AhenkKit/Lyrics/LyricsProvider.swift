@@ -10,40 +10,77 @@ public struct LyricsQuery: Sendable, Equatable, Hashable {
     /// `spotify:track:`), when the source exposes it. Unlike title and
     /// artist, it names the very master whose timing Spotify plays.
     public var spotifyTrackID: String?
+    public var youtubeVideoID: String?
+    public var isMusicVideo: Bool
+    /// Other browser sites identify a recording by its canonical page or site ID.
+    public private(set) var browserTrackID: String?
+    public var recordingID: String? { spotifyTrackID ?? youtubeVideoID ?? browserTrackID }
+
     /// The length is another recording's (a music video's, asked about as
     /// the song it plays): lyrics of any length are taken, the nearest
     /// first.
     public var anyLength = false
 
-    public init(title: String, artist: String, album: String? = nil, duration: TimeInterval? = nil, spotifyTrackID: String? = nil, anyLength: Bool = false) {
+    public init(
+        title: String, artist: String, album: String? = nil, duration: TimeInterval? = nil, spotifyTrackID: String? = nil,
+        youtubeVideoID: String? = nil, isMusicVideo: Bool = false, anyLength: Bool = false
+    ) {
         self.title = title
         self.artist = artist
         self.album = album
         self.duration = duration
         self.spotifyTrackID = Self.normalizedSpotifyTrackID(spotifyTrackID)
+        self.youtubeVideoID = youtubeVideoID.flatMap(BrowserSite.youtubeVideoID)
+        self.isMusicVideo = isMusicVideo
         self.anyLength = anyLength
     }
 
-    public init(track: Track) {
+    public init(track: Track, isMusicVideo: Bool = false) {
+        let youtube = track.source == .youtube || track.source == .youtubeMusic
         let spotify = track.source == .spotify || track.source == .spotifyWeb
         self.init(
             title: track.title,
             artist: track.artist,
             album: track.album.isEmpty ? nil : track.album,
             duration: track.duration > 0 ? track.duration : nil,
-            spotifyTrackID: spotify ? track.id : nil
+            spotifyTrackID: spotify ? track.id : nil,
+            youtubeVideoID: youtube ? track.id : nil,
+            isMusicVideo: isMusicVideo
         )
+        if !youtube, !spotify, let site = BrowserSite(source: track.source) {
+            if track.id.hasPrefix(site.rawValue + ":") {
+                browserTrackID = track.id
+            } else {
+                browserTrackID = site.trackIdentifier(trackID: nil, trackURL: track.id)
+            }
+        }
+    }
+
+    /// Duration tolerance is a reuse decision, not Equatable (a chain of
+    /// two-second refinements must not bridge two different recordings).
+    public func canReuseLyrics(for other: LyricsQuery) -> Bool {
+        if let a = duration, let b = other.duration, a > 0, b > 0, abs(a - b) > 3 { return false }
+        if let a = recordingID, let b = other.recordingID { return a == b }
+        guard TrackMatching.editionTitle(title) == TrackMatching.editionTitle(other.title) else { return false }
+        let a = TrackMatching.normalized(TrackMatching.artistCredit(artist))
+        let b = TrackMatching.normalized(TrackMatching.artistCredit(other.artist))
+        guard a.isEmpty || b.isEmpty || a == b else { return false }
+        guard let album, let otherAlbum = other.album else { return true }
+        return TrackMatching.normalized(album) == TrackMatching.normalized(otherAlbum)
     }
 
     /// The song's identity for the lyrics cache and the per-song store
-    /// (offsets, chosen versions). A Spotify ID outranks the metadata.
+    /// (offsets, chosen versions). Stable recording IDs outrank metadata.
     public var cacheKey: String {
         if let spotifyTrackID {
             return ["lyrics-v3", "spotify", spotifyTrackID].joined(separator: "\u{1}")
         }
+        if let youtubeVideoID {
+            return ["lyrics-v3", "youtube", youtubeVideoID, isMusicVideo ? "video" : "audio"].joined(separator: "\u{1}")
+        }
         let seconds = duration.map { String(Int($0.rounded())) } ?? "unknown"
         return [
-            "lyrics-v2",
+            isMusicVideo ? "lyrics-v3-video" : "lyrics-v2",
             title.trimmingCharacters(in: .whitespacesAndNewlines),
             artist.trimmingCharacters(in: .whitespacesAndNewlines),
             album?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
@@ -54,14 +91,11 @@ public struct LyricsQuery: Sendable, Equatable, Hashable {
     /// The query without the noise that breaks exact lookups: "(feat. …)",
     /// "[Explicit]", "- Remastered 2011", "- Live".
     public var sanitized: LyricsQuery {
-        LyricsQuery(
-            title: Self.cleanTitle(title),
-            artist: Self.cleanArtist(artist),
-            album: album.map(Self.cleanArtist),
-            duration: duration,
-            spotifyTrackID: spotifyTrackID,
-            anyLength: anyLength
-        )
+        var copy = self
+        copy.title = Self.cleanTitle(title)
+        copy.artist = Self.cleanArtist(artist)
+        copy.album = album.map(Self.cleanArtist)
+        return copy
     }
 
     /// A music video asked about as the song it plays, for when its own
@@ -170,6 +204,50 @@ public struct LyricsQuery: Sendable, Equatable, Hashable {
     public func durationMatches(_ candidate: TimeInterval) -> Bool {
         guard !anyLength, let duration, duration > 0, candidate > 0 else { return true }
         return abs(duration - candidate) <= 2
+    }
+}
+
+/// The identity observed by LyricsController, separate from the query
+/// used for an in-flight lookup. Duration comparisons stay anchored to the
+/// first known length, even across a sequence of small corrections.
+public struct LyricsRecordingIdentity: Equatable, Sendable {
+    public enum Change: Equatable, Sendable {
+        case unchanged
+        /// Keep catalog lyrics but recheck the recording's preferences and timing.
+        case refined
+        case replaced
+    }
+
+    public private(set) var query: LyricsQuery
+    private let source: MusicSource
+    private let kind: SongVideoKind?
+
+    public init(_ snapshot: NowPlayingSnapshot) {
+        query = LyricsQuery(track: snapshot.track, isMusicVideo: snapshot.isMusicVideo)
+        source = snapshot.track.source
+        kind = snapshot.songVideoKind
+    }
+
+    public mutating func update(to next: Self) -> Change {
+        let youtube: Set<MusicSource> = [.youtube, .youtubeMusic]
+        let sameID = query.recordingID != nil && query.recordingID == next.query.recordingID
+        let handoff = source == .otherApp || next.source == .otherApp || (youtube.contains(source) && youtube.contains(next.source))
+        guard source == next.source || sameID || handoff, query.canReuseLyrics(for: next.query) else {
+            self = next
+            return .replaced
+        }
+        // Do not lose an ID or classification during a metadata-only poll.
+        let gainedID = query.recordingID == nil && next.query.recordingID != nil
+        let classified = query.isMusicVideo != next.query.isMusicVideo && (next.kind != nil || gainedID)
+        let gainedCacheDuration = query.duration == nil && next.query.duration != nil && query.cacheKey != next.query.cacheKey
+        if gainedID || classified || gainedCacheDuration {
+            var updated = next
+            if updated.query.duration == nil { updated.query.duration = query.duration }
+            self = updated
+            return .refined
+        }
+        if query.duration == nil { query.duration = next.query.duration }
+        return .unchanged
     }
 }
 
