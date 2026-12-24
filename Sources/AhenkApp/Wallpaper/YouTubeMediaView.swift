@@ -43,14 +43,18 @@ final class YouTubeMediaView: WallpaperMediaView {
     private(set) var sampledRate: Double?
     private var lastSentRate: (rate: Double, at: ContinuousClock.Instant)?
     var corrections: Int { clockDriver.corrections }
-    var needsReacquisition: Bool { clockDriver.tracking.needsReacquisition }
-    private var playStartLead = 0.05
+    private var monitor = VideoSync.FrameMonitor()
+    private var sampledFrame: YouTubeEmbed.Frame?
+    private var playStartLead = 0.24
     private var lastSeekKind = "none"
     private var clockDriver = VideoSync.ClockDriver()
     private var lastPlayerState: YouTubeEmbed.PlayerState?
     private var isVideoElementBuffering = false
     var isBuffering: Bool {
-        lastPlayerState == .buffering || lastPlayerState == .unstarted || isVideoElementBuffering
+        if sampledFrame != nil {
+            return isVideoElementBuffering
+        }
+        return lastPlayerState == .buffering || lastPlayerState == .unstarted || isVideoElementBuffering
     }
     private var lastDuration: TimeInterval?
     private var settle: DispatchWorkItem?
@@ -449,6 +453,8 @@ final class YouTubeMediaView: WallpaperMediaView {
 
     override func resetSync() {
         super.resetSync()
+        monitor = VideoSync.FrameMonitor()
+        sampledFrame = nil
         lastSentRate = nil
         clockDriver.reset(restoringRate: clockDriver.nominalRate)
     }
@@ -520,42 +526,22 @@ final class YouTubeMediaView: WallpaperMediaView {
         let generation = syncGeneration
         // Read the actual element in its own WebKit frame. The parent
         // iframe API may still be reporting a previous time after a seek.
-        if let videoFrame {
-            let read = """
-            (() => {
-              const v = window.ahenkVideo;
-              if (!v || !v.isConnected) return null;
-              const buffering = v.seeking || v.readyState < 2;
-              return { time: buffering ? null : v.currentTime, at: Date.now(), paused: v.paused,
-                       buffering: buffering, duration: v.duration, rate: v.playbackRate };
-            })()
-            """
-            webView.evaluateJavaScript(read, in: videoFrame, in: .page) { [weak self, weak webView] result in
+        if videoFrame != nil {
+            Task { [weak self] in
                 guard let self else { answer(nil, nil); return }
-                guard let webView, self.syncGeneration == generation, self.webView === webView, !self.hasFailed else {
+                let frame = await self.directFrame()
+                guard self.syncGeneration == generation, self.isLoaded, !self.hasFailed else {
                     answer(nil, self.lastDuration)
                     return
                 }
-                guard case .success(let value) = result, let status = value as? [String: Any] else {
-                    if self.videoFrame === videoFrame { self.videoFrame = nil }
-                    self.sampledRate = nil
-                    answer(nil, self.lastDuration)
-                    return
-                }
-                self.isVideoElementBuffering = status["buffering"] as? Bool ?? false
-                self.sampledRate = status["rate"] as? Double
-                // Compare clocks at the same instant even when the main
-                // thread was busy between WebKit's sample and its reply.
-                var time = status["time"] as? Double
-                if let stamp = status["at"] as? Double, let rate = self.sampledRate,
-                   let value = time, status["paused"] as? Bool == false {
-                    let age = Date().timeIntervalSince1970 - stamp / 1000
-                    time = age < 0.15 ? value + max(0, age) * rate : nil
-                }
-                answer(time, status["duration"] as? Double ?? self.lastDuration)
+                self.sampledFrame = frame
+                self.sampledRate = frame?.rate
+                self.isVideoElementBuffering = frame.map { $0.seeking || $0.readyState < 2 } ?? true
+                answer(self.isVideoElementBuffering ? nil : frame?.time, frame?.duration ?? self.lastDuration)
             }
             return
         }
+        sampledFrame = nil
         sampledRate = nil
         webView.evaluateJavaScript("window.ahenk ? window.ahenk.status() : null") { [weak self, weak webView] result, _ in
             MainActor.assumeIsolated {
@@ -627,8 +613,9 @@ final class YouTubeMediaView: WallpaperMediaView {
           const v = window.ahenkVideo;
           if (!v || !v.isConnected || v.readyState < 2) return false;
           const t = \(String(format: "%.4f", target));
+          const neededEnd = Number.isFinite(v.duration) && v.duration > 0.2 ? Math.min(t + 2.0, v.duration - 0.1) : t + 2.0;
           for (let i = 0; i < v.buffered.length; i++) {
-            if (v.buffered.start(i) <= t && v.buffered.end(i) >= t + 2.0) {
+            if (v.buffered.start(i) <= t && v.buffered.end(i) >= neededEnd) {
               v.currentTime = t;
               return true;
             }
@@ -692,17 +679,17 @@ final class YouTubeMediaView: WallpaperMediaView {
                 fastSeek(to: position)
             case .pause:
                 controlElement("v.pause();")
-                run("window.ahenk && window.ahenk.pause()")
             case .play:
-                controlElement("v.playbackRate = \(nominal); v.play().catch(() => {});")
-                run("window.ahenk && window.ahenk.play()")
+                controlElement("if (Math.abs(v.playbackRate - \(nominal)) > 0.002) v.playbackRate = \(nominal); v.play().catch(() => {});")
             case .rate(let rate):
-                controlElement("v.playbackRate = \(rate);")
+                controlElement("if (Math.abs(v.playbackRate - \(rate)) > 0.002) v.playbackRate = \(rate);")
             case .finish(let outcome):
                 if case .locked(let errorMs) = outcome {
                     let discontinuity = pendingDiscontinuity
                     super.resetSync()
                     if discontinuity { pendingDiscontinuity = true }
+                    monitor = VideoSync.FrameMonitor()
+                    sampledFrame = nil
                     lastSentRate = nil
                     clockDriver.reset(restoringRate: nominal)
                     Self.log.info("Verified video reveal error \(errorMs) ms (\(prime.diagnosticPhase), \(String(format: "%.2f", seconds)) s)")
@@ -734,9 +721,16 @@ final class YouTubeMediaView: WallpaperMediaView {
         }
     }
 
-    /// Two-tier clock tracking: applies bounded smooth `.setRate` micro-slew
-    /// for minor drift and restores nominal rate on convergence, reserving hard
-    /// `.seek` for large offsets and explicit discontinuities.
+    func needsCover(time: Double?, target: Double, rate: Double, source: VideoSync.ClockSource = .bridge, now: Date) -> Bool {
+        let raw = time.flatMap { sampledFrame?.mediaTime ?? $0 }
+        return monitor.needsCover(
+            time: time, mediaTime: raw, presented: sampledFrame?.presented,
+            target: target, rate: rate, source: source, now: now
+        )
+    }
+
+    /// Only speed changes are safe on stage. A seek is a request for the
+    /// controller to cover the decoder and prime against a fresh song clock.
     @discardableResult
     func follow(
         time: TimeInterval?, target: TimeInterval?, duration: TimeInterval?,
@@ -755,11 +749,10 @@ final class YouTubeMediaView: WallpaperMediaView {
             break
         case .setRate(let desired):
             setPlaybackRate(desired, nominal: rate, catchingUp: true)
-        case .seek(let position, let resetRate):
+        case .seek(_, let resetRate):
             setPlaybackRate(resetRate, nominal: rate)
             let driftMs = (time != nil && target != nil) ? Int(((time! - target!) * 1000).rounded()) : 0
-            Self.log.info("Video clock correction #\(clockDriver.corrections), drift \(driftMs) ms")
-            seek(to: position)
+            Self.log.info("Video requested hidden correction #\(clockDriver.corrections), drift \(driftMs) ms")
         }
         return command
     }
@@ -775,7 +768,7 @@ final class YouTubeMediaView: WallpaperMediaView {
            let sampledRate, abs(clamped - sampledRate) <= 0.002 {
             return
         }
-        let script = "if (window.ahenkVideo) window.ahenkVideo.playbackRate = \(String(format: "%.4f", clamped))"
+        let script = "if (window.ahenkVideo && Math.abs(window.ahenkVideo.playbackRate - \(String(format: "%.4f", clamped))) > 0.002) window.ahenkVideo.playbackRate = \(String(format: "%.4f", clamped))"
         webView?.evaluateJavaScript(script, in: videoFrame, in: .page, completionHandler: nil)
         lastSentRate = (clamped, now)
     }

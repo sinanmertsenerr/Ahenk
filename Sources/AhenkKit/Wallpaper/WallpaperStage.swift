@@ -75,6 +75,7 @@ public struct WallpaperStage: Equatable, Sendable {
         public var keep: Set<String>
         /// What kept media does.
         public var playback: Playback
+        public var fade: TimeInterval
         /// Call `update` again then, even if no input changes.
         public var wakeAt: Date?
     }
@@ -94,6 +95,38 @@ public struct WallpaperStage: Equatable, Sendable {
     private var hiddenSince: Date?
 
     public init() {}
+
+    /// A decoder may seek only once it is completely behind the cover,
+    /// including the outgoing half of a crossfade.
+    public func canPrime(_ id: String) -> Bool {
+        front != id && back != id
+    }
+
+    /// Keep the same decoder and a prepared cover through a loss of sync.
+    /// With artwork disabled the desktop itself is the fallback.
+    public mutating func updateFollowingVideo(_ inputs: Inputs, artworkID: String?, now: Date) -> Plan {
+        guard let video = inputs.wanted else { return update(inputs, now: now) }
+        var next = inputs
+        if !inputs.ready.contains(video) {
+            next.wanted = artworkID ?? video
+            if front == video {
+                if artworkID == nil {
+                    reset()
+                    next.crossfade = 0
+                } else {
+                    next.crossfade = min(inputs.crossfade, 0.18)
+                }
+            }
+        } else if let artworkID, front == artworkID {
+            next.crossfade = min(inputs.crossfade, 0.35)
+        }
+        var plan = update(next, now: now)
+        if plan.isUp, inputs.isVisible, inputs.isEnabled, plan.opacity > 0 || plan.playback == .play {
+            plan.keep.insert(video)
+            if let artworkID { plan.keep.insert(artworkID) }
+        }
+        return plan
+    }
 
     public mutating func update(_ inputs: Inputs, now: Date) -> Plan {
         var wakes: [Date] = []
@@ -180,7 +213,7 @@ public struct WallpaperStage: Equatable, Sendable {
         let playback: Playback = inputs.isVisible && inputs.music == .playing && inputs.isEnabled ? .play : .pause
         return Plan(
             isUp: isUp, opacity: isShowing ? 1 : 0, front: isUp ? front : nil, back: isUp ? back : nil,
-            keep: isUp ? keep : [], playback: playback, wakeAt: wakes.min()
+            keep: isUp ? keep : [], playback: playback, fade: fade, wakeAt: wakes.min()
         )
     }
 

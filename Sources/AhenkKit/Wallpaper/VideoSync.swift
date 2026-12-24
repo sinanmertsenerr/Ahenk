@@ -28,6 +28,8 @@ public enum VideoSync {
 
     public static let clockInterval: TimeInterval = 0.25
     public static let frameTolerance: TimeInterval = 0.04
+    /// Below this distance a visible decoder can catch up without discarding its buffer.
+    public static let seekThreshold: TimeInterval = 0.75
     public enum ClockSource: Equatable, Hashable, Sendable {
         case bridge
         case mediaRemote
@@ -143,7 +145,6 @@ public enum VideoSync {
             let rate: Double
             let position: Double
             let fromDistance: Double
-            let fromDiscontinuity: Bool
         }
 
         private var drift: (positive: Bool, since: Date)?
@@ -156,6 +157,7 @@ public enum VideoSync {
         public private(set) var needsReacquisition = false
         private var landing: Landing?
         private var appliedRate: Double?
+        private var lastRateAt: Date?
         private var lastObservation: Date?
         private var rapidSettleUntil: Date?
         private var rapidSnapped = false
@@ -192,8 +194,7 @@ public enum VideoSync {
             let distance = abs(error)
             let coarse = source == .mediaRemote
             let deadband = coarse ? 0.12 : 0.05
-            let hardSeekThreshold = coarse ? 0.45 : 0.35
-            let rapidSettleThreshold = coarse ? 0.22 : 0.14
+            let hardSeekThreshold = VideoSync.seekThreshold
             if lastObservation == nil {
                 rapidSettleUntil = now.addingTimeInterval(2.5)
                 rapidSnapped = false
@@ -218,7 +219,7 @@ public enum VideoSync {
                 // residuals moving while waiting for a reliable latency sample.
                 guard age >= 0.45 else {
                     if distance >= hardSeekThreshold {
-                        return slew(error: error, rate: rate, catchingUp: distance > 0.35)
+                        return slew(error: error, rate: rate, catchingUp: distance > 0.35, now: now)
                     }
                     return restoreRate(rate)
                 }
@@ -237,13 +238,9 @@ public enum VideoSync {
                         lead = min(limit, max(0, lead + (latency - lead) * (coarse ? 0.6 : 0.75)))
                     }
                 }
-                let wasBigSeek = landing.fromDiscontinuity || landing.fromDistance + 1e-9 >= hardSeekThreshold
-                let madeProgress = landing.fromDistance >= 0.5
-                    ? distance < landing.fromDistance * 0.5
-                    : distance < landing.fromDistance - 0.05
-                if wasBigSeek, madeProgress, !rapidSnapped,
+                if distance < landing.fromDistance * 0.5, !rapidSnapped,
                    let rapidSettleUntil, now <= rapidSettleUntil,
-                   distance + 1e-9 >= rapidSettleThreshold {
+                   distance + 1e-9 >= hardSeekThreshold {
                     postSeekRapidSnap = true
                 }
             }
@@ -256,7 +253,7 @@ public enum VideoSync {
                 return restoreRate(rate)
             }
             settledSince = nil
-            if discontinuity || postSeekRapidSnap || distance + 1e-9 >= hardSeekThreshold {
+            if distance + 1e-9 >= hardSeekThreshold {
                 let age = lastCorrection.map { now.timeIntervalSince($0) } ?? .infinity
                 // Refill one slot after a quiet interval even if the decoder never
                 // reached the deadband. Sustained good lock refills all slots above.
@@ -269,14 +266,15 @@ public enum VideoSync {
                     attempts += 1
                     let wanted = target + min(lead, coarse ? 1.2 : 1.8) * rate
                     let position = duration.map { min(wanted, $0 - 0.1) } ?? wanted
-                    landing = Landing(target: target, rate: rate, position: position, fromDistance: distance, fromDiscontinuity: discontinuity)
+                    landing = Landing(target: target, rate: rate, position: position, fromDistance: distance)
                     appliedRate = nil
+                    lastRateAt = nil
                     return .seek(position)
                 }
                 // Backoff only limits seeks. Keep converging through the
                 // threshold into ordinary proportional control.
                 if drift?.positive != (error > 0) { drift = (error > 0, now) }
-                return slew(error: error, rate: rate, catchingUp: distance > 0.35)
+                return slew(error: error, rate: rate, catchingUp: distance > 0.35, now: now)
             }
             // Count elapsed time, not callbacks. Coarse clocks must agree
             // across more than one MediaRemote reporting interval.
@@ -285,22 +283,78 @@ public enum VideoSync {
                 return restoreRate(rate)
             }
             guard let drift, now.timeIntervalSince(drift.since) + 1e-9 >= (coarse ? 0.55 : 0.25) else { return .none }
-            return slew(error: error, rate: rate, catchingUp: false)
+            return slew(error: error, rate: rate, catchingUp: distance >= 0.30, now: now)
         }
 
-        private mutating func slew(error: Double, rate: Double, catchingUp: Bool) -> Action {
+        private mutating func slew(error: Double, rate: Double, catchingUp: Bool, now: Date) -> Action {
             let desired = VideoSync.clampedPlaybackRate(
                 rate * (1 - min(0.16, max(-0.16, error / 1.55))), nominal: rate, catchingUp: catchingUp
             )
-            if let appliedRate, abs(desired - appliedRate) < 0.005 { return .none }
+            if let appliedRate {
+                let sameDirection = (appliedRate - rate) * (desired - rate) > 0
+                if abs(desired - appliedRate) < 0.005 { return .none }
+                // Changing playbackRate in WebKit MSE incurs a ~220 ms stall.
+                // Hold the active slew steady in the same direction until the
+                // deadband restores nominal speed (at most 2 rate writes total).
+                if sameDirection { return .none }
+            }
             appliedRate = desired
+            lastRateAt = now
             return .setRate(desired)
         }
 
         private mutating func restoreRate(_ rate: Double) -> Action {
             guard appliedRate != nil else { return .none }
             appliedRate = nil
+            lastRateAt = nil
             return .setRate(rate)
+        }
+    }
+
+    /// Visible playback may stall despite an advancing JS clock. Track actual
+    /// presentation where available, and give an ignored rate change a bounded
+    /// opportunity to close the gap before retrying behind the cover.
+    public struct FrameMonitor: Sendable {
+        private var lastFrame: (time: Double, count: Int?, at: Date)?
+        private var missingSince: Date?
+        private var consecutiveMissing = 0
+        private var correction: (error: Double, at: Date)?
+
+        public init() {}
+
+        public mutating func needsCover(
+            time: Double?, mediaTime: Double? = nil, presented: Int?, target: Double, rate: Double,
+            source: ClockSource = .bridge, now: Date
+        ) -> Bool {
+            guard let time, time.isFinite else {
+                correction = nil
+                consecutiveMissing += 1
+                let since = missingSince ?? lastFrame?.at ?? now
+                missingSince = since
+                let elapsed = now.timeIntervalSince(since)
+                // Two consecutive missing samples cover at 500 ms; a single
+                // delayed probe timeout needs a longer gap before flashing the cover.
+                return elapsed >= (consecutiveMissing >= 2 ? 0.5 : 0.75)
+            }
+            missingSince = nil
+            consecutiveMissing = 0
+            let raw = (mediaTime.flatMap { $0.isFinite ? $0 : nil }) ?? time
+            if let lastFrame, raw == lastFrame.time || (presented != nil && presented == lastFrame.count) {
+                return now.timeIntervalSince(lastFrame.at) >= 0.5
+            }
+            lastFrame = (raw, presented, now)
+            let error = time - target
+            guard abs(error) >= 0.25 else {
+                correction = nil
+                return false
+            }
+            let checkWindow: TimeInterval = source == .mediaRemote ? 3.0 : 2.5
+            if let correction, correction.error.sign == error.sign {
+                guard now.timeIntervalSince(correction.at) >= checkWindow else { return false }
+                if abs(correction.error) - abs(error) < 0.06 * min(1, rate) { return true }
+            }
+            correction = (error, now)
+            return false
         }
     }
 
@@ -414,6 +468,9 @@ extension VideoSync {
             case following
         }
 
+        // Require sustained decoded motion, even when a single timestamp
+        // happens to agree right after a seek.
+        private static let revealWindow = 0.24
         private var phase = Phase.waiting
         private var seeks = 0
         private var deadline = 4.0
@@ -422,6 +479,7 @@ extension VideoSync {
         private var tightSince: Double?
         private var nearSince: Double?
         private var followingBehind: (since: Double, error: Double)?
+        private var lastRateAt: Double?
         public private(set) var playStartLead: Double
         public var diagnosticDeadline: Double { deadline }
         public var diagnosticPhase: String {
@@ -455,7 +513,7 @@ extension VideoSync {
                 && (frame.readyState >= 3 || (frame.readyState == 2 && frame.bufferedAhead >= 0.25))
             if !ready || frame.paused { resetEvidence() }
             if case .following = phase, ready, !frame.paused {
-                if let release = released, frame.mediaTime > release.position {
+                if let release = released, frame.mediaTime > release.position, now - release.at >= 0.45 {
                     let delay = now - release.at - (frame.time - release.position) / rate
                     playStartLead = 0.6 * playStartLead + 0.4 * min(0.60, max(0, delay))
                     released = nil
@@ -466,7 +524,7 @@ extension VideoSync {
                         && (frame.presented.map { $0 > (last.frame.presented ?? -1) } ?? true)
                     if frame.mediaTime < last.frame.mediaTime || frame.seekSerial != last.frame.seekSerial {
                         resetEvidence()
-                    } else if now - last.at > 0.45 {
+                    } else if now - last.at > 0.18 {
                         // A stalled clock or a long polling gap: previous
                         // near-lock evidence cannot vouch for this sample.
                         tightSince = nil
@@ -482,14 +540,14 @@ extension VideoSync {
                 }
                 // A duplicate poll can still drive rate and cue decisions,
                 // but even at the deadline it cannot prove the video moved.
-                if advanced, now - (tightSince ?? now) >= 0.12 {
+                if advanced, now - (tightSince ?? now) >= Self.revealWindow, frame.bufferedAhead >= 0.35 * rate {
                     return .finish(.locked(errorMs: Int((error * 1000).rounded())))
                 }
                 // A 25 fps decoder can return a duplicate on the deadline.
                 // Count only the interval proven by distinct frames, and
                 // recheck the live target even on that final duplicate.
                 if expired, abs(error) <= 0.25, let last = previous, let nearSince,
-                   now - last.at <= 0.08, last.at - nearSince >= 0.12 {
+                   now - last.at <= 0.08, last.at - nearSince >= Self.revealWindow, frame.bufferedAhead >= 0.35 * rate {
                     return .finish(.locked(errorMs: Int((error * 1000).rounded())))
                 }
             }
@@ -498,7 +556,7 @@ extension VideoSync {
 
             switch phase {
             case .waiting:
-                if abs(error) <= 0.15 {
+                if abs(error) <= 0.30 {
                     phase = .following
                     followingBehind = nil
                 } else if error > 0.30, error <= 1.2 * rate {
@@ -522,7 +580,7 @@ extension VideoSync {
                         let snap = max(0, position - frame.time)
                         let lead: Double
                         if Self.targetIsBuffered(error: error, ahead: frame.bufferedAhead) {
-                            lead = min(1.5 * rate, max(1.2 * rate, 1.2 * rate + min(0.3 * rate, snap)))
+                            lead = min(2.5 * rate, max(1.2 * rate, (1.0 + min(1.0, latency)) * rate + min(0.5 * rate, snap)))
                         } else {
                             lead = min(2.5 * rate, (1.2 + min(1.0, latency)) * rate + snap)
                         }
@@ -545,6 +603,7 @@ extension VideoSync {
                 phase = .following
                 followingBehind = nil
                 released = (now, frame.mediaTime)
+                lastRateAt = nil
                 return .play
             case .following:
                 // Capture may have finished or a map may have changed since
@@ -584,13 +643,34 @@ extension VideoSync {
                 return .pause
             }
             if frame.paused { return .play }
+            // Let WebKit's media pipeline resume cleanly after .play() before
+            // touching playbackRate; hammering playbackRate mid-resume flushes
+            // AVFoundation's render synchronizer and freezes AV1 decode.
+            if let release = released, now - release.at < 0.50 { return .wait }
             let desired: Double
             if error > tolerance {
-                desired = min(4, max(0.25, rate * (1 - min(0.25, error * 1.5))))
+                desired = min(4, max(0.25, rate * (1 - min(0.25, max(0.15, error * 1.5)))))
+            } else if error < -tolerance {
+                desired = min(4, max(0.25, rate * (1 + min(0.35, max(0.25, -error * 2)))))
             } else {
-                desired = min(4, max(0.25, rate * (1 + min(0.35, max(0, -error * 2)))))
+                desired = rate
             }
-            return abs(frame.rate - desired) > 0.01 ? .rate(desired) : .wait
+            if desired == rate {
+                if abs(frame.rate - rate) > 0.01 {
+                    lastRateAt = now
+                    return .rate(rate)
+                }
+                return .wait
+            }
+            // A rate change in WebKit MSE stalls ~220 ms; only engage for
+            // meaningful lag/lead and hold the rate long enough to pay back the stall.
+            let rateThreshold = max(tolerance, 0.12)
+            let rateCooledDown = lastRateAt.map { now - $0 >= 0.90 } ?? true
+            if abs(error) > rateThreshold, abs(frame.rate - desired) >= 0.05, rateCooledDown {
+                lastRateAt = now
+                return .rate(desired)
+            }
+            return .wait
         }
 
         /// Whether `target` lies inside the ahead-buffered range with margin.
@@ -605,6 +685,7 @@ extension VideoSync {
             deadline = max(deadline, min(7.5, now + 1.8))
             released = nil
             followingBehind = nil
+            lastRateAt = nil
             phase = .seeking(at: now, position: position, serial: serial)
             resetEvidence()
             return .cue(position)

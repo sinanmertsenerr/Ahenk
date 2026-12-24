@@ -137,75 +137,56 @@ struct VideoSyncAndMatchResilienceTests {
             #expect(followUp == .none, "settled within deadband needs no second seek")
         }
 
-        // 2. Slower cold first seek that lands 300 ms off (+0.30 s ahead on MediaRemote, -0.30 s behind on bridge):
-        //    calibrates lead AND triggers post-seek rapid settle immediately (not 15 s crawl!).
-        var bridgeSlow = VideoSync.Tracking()
-        guard case .seek = bridgeSlow.action(
-            time: 0.0, target: 44.0, duration: 210, rate: 1.0, now: t0, source: .bridge, discontinuity: true
-        ) else {
-            Issue.record("expected initial seek on bridge")
-            return
+        // A 300 ms residual teaches latency without triggering a second jump.
+        for source in [VideoSync.ClockSource.bridge, .mediaRemote] {
+            var tracker = VideoSync.Tracking()
+            let delta = source == .bridge ? -0.30 : 0.30
+            _ = tracker.action(time: 0, target: 44, duration: 210, rate: 1, now: t0, source: source, discontinuity: true)
+            #expect(tracker.action(time: nil, target: 44.2, duration: 210, rate: 1, now: t0 + 0.2, source: source, buffering: true) == .none)
+            #expect(tracker.action(time: 44.5 + delta, target: 44.5, duration: 210, rate: 1, now: t0 + 0.5, source: source) == .none)
+            #expect(abs(tracker.lead - (source == .bridge ? 0.475 : 0.07)) < 0.001)
+            guard case .setRate(let rate) = tracker.action(
+                time: 45.1 + delta, target: 45.1, duration: 210, rate: 1, now: t0 + 1.1, source: source
+            ) else { Issue.record("expected a rate correction"); return }
+            #expect((rate - 1) * delta < 0)
         }
-        // Buffering at t + 0.20, then landed 300 ms behind at t + 0.50.
-        #expect(bridgeSlow.action(time: nil, target: 44.20, duration: 210, rate: 1.0, now: t0 + 0.20, source: .bridge, buffering: true) == .none)
-        guard case .seek(let polishPos) = bridgeSlow.action(
-            time: 44.20, target: 44.50, duration: 210, rate: 1.0, now: t0 + 0.50, source: .bridge
-        ) else {
-            Issue.record("expected immediate post-seek rapid snap for 300 ms residual on bridge")
-            return
-        }
-        // Bridge EWMA adds 75% of the measured 300 ms residual.
-        #expect(abs(polishPos - 44.975) < 0.001)
-
-        var mrOvershoot = VideoSync.Tracking()
-        guard case .seek = mrOvershoot.action(
-            time: 0.0, target: 44.0, duration: 210, rate: 1.0, now: t0, source: .mediaRemote, discontinuity: true
-        ) else {
-            Issue.record("expected initial seek on MediaRemote")
-            return
-        }
-        // Landed 300 ms AHEAD at t + 0.50 -> calibrates MediaRemote lead down to 0.07 and snaps back immediately!
-        guard case .seek(let mrPolish) = mrOvershoot.action(
-            time: 44.80, target: 44.50, duration: 210, rate: 1.0, now: t0 + 0.50, source: .mediaRemote
-        ) else {
-            Issue.record("expected immediate post-seek rapid snap for +300 ms overshoot on MediaRemote")
-            return
-        }
-        #expect(abs(mrPolish - 44.57) < 0.001)
     }
 
-    @Test("A 450 ms error snaps immediately via seek on both bridge and MediaRemote clocks")
-    func errorOf450MsSnapsViaSeekOnBothClocks() {
-        let t0 = Date(timeIntervalSinceReferenceDate: 900_000_000)
-
+    @Test("The four recorded drifts converge without a visible seek or a cover transition")
+    func visibleDrift() {
+        let start = Date(timeIntervalSinceReferenceDate: 900_000_000)
         for source in [VideoSync.ClockSource.bridge, .mediaRemote] {
-            for delta in [-0.45, 0.45] {
-                var tracker = VideoSync.Tracking()
-                let action = tracker.action(
-                    time: 50.0 + delta, target: 50.0, duration: 210, rate: 1.0, now: t0, source: source
-                )
-                guard case .seek = action else {
-                    Issue.record("expected immediate .seek for \(delta) s error on \(source), got \(action)")
-                    return
+            for delta in [0.26, 0.351, 0.353, 0.45, 0.499, 0.685, 0.749] {
+                for sign in [-1.0, 1.0] {
+                    var driver = VideoSync.ClockDriver()
+                    var monitor = VideoSync.FrameMonitor()
+                    var residual = sign * delta
+                    var speed = 1.0
+                    var rateChanges = 0
+                    for tick in 0...32 {
+                        let seconds = Double(tick) * VideoSync.clockInterval
+                        let target = 50 + seconds
+                        let time = target + residual
+                        #expect(monitor.needsCover(time: time, presented: tick, target: target, rate: 1, source: source, now: start + seconds) == false)
+                        let command = driver.step(time: time, target: target, duration: 210, rate: 1, sampledRate: speed,
+                                                  now: start + seconds, source: source, discontinuity: tick == 0)
+                        if case .setRate(let next) = command {
+                            speed = next
+                            rateChanges += 1
+                        }
+                        #expect((0.84...1.16).contains(speed))
+                        residual += (speed - 1) * VideoSync.clockInterval
+                    }
+                    #expect(driver.corrections == 0 && speed == 1 && rateChanges <= 2)
+                    #expect(abs(residual) <= (source == .bridge ? 0.05 : 0.12) + 1e-9)
                 }
             }
+            for delta in [-0.75, 0.75] {
+                var tracker = VideoSync.Tracking()
+                guard case .seek = tracker.action(time: 50 + delta, target: 50, duration: 210, rate: 1, now: start, source: source)
+                else { Issue.record("750 ms should request hidden alignment"); return }
+            }
         }
-
-        // 350 ms snaps immediately on bridge, while staying in micro-slew tier on MediaRemote (< 450 ms).
-        var bridge = VideoSync.Tracking()
-        guard case .seek = bridge.action(time: 50.35, target: 50.0, duration: 210, rate: 1.0, now: t0, source: .bridge) else {
-            Issue.record("expected immediate .seek for 350 ms error on bridge")
-            return
-        }
-        var mr = VideoSync.Tracking()
-        #expect(mr.action(time: 50.35, target: 50.0, duration: 210, rate: 1.0, now: t0, source: .mediaRemote) == .none)
-        guard case .setRate(let rate) = mr.action(
-            time: 50.95, target: 50.60, duration: 210, rate: 1.0, now: t0 + 0.60, source: .mediaRemote
-        ) else {
-            Issue.record("expected micro-slew .setRate for 350 ms error on MediaRemote")
-            return
-        }
-        #expect(rate < 1.0 && rate >= 0.88)
     }
 
     @Test("Small 150-250 ms steady-state drift converges smoothly in ~2 s via ±12% slew with zero seeks")
@@ -318,14 +299,14 @@ struct VideoSyncAndMatchResilienceTests {
             return
         }
         #expect(abs(position - (16.2 + 0.25 + 0.947 * 0.75)) < 0.0001)
-        #expect(sample(2.8, -0.626) == .setRate(1.16))
+        #expect(sample(2.8, -0.826) == .setRate(1.16))
         rate = 1.16
-        guard case .seek = sample(7.3, -0.626) else {
+        guard case .seek = sample(7.3, -0.826) else {
             Issue.record("expected third seek after cooldown")
             return
         }
         rate = 1
-        var residual = -0.626
+        var residual = -0.826
         for tick in 0...32 {
             switch sample(8.9 + Double(tick) * 0.25, residual) {
             case .seek: Issue.record("exhausted budget must slew")

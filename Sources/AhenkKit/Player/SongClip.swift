@@ -267,6 +267,20 @@ public struct SongClipMap: Codable, Equatable, Sendable {
         return position
     }
 
+    /// Next point where the mapped picture moves. A video may omit the
+    /// beginning, an interlude or the end of the recording.
+    public func nextMovingSongPosition(at song: TimeInterval) -> TimeInterval? {
+        guard let first = segments.first else { return song }
+        if let end = sharedEndSong, song >= end { return nil }
+        if song < first.song - first.video { return first.song - first.video }
+        let index = segments.lastIndex { $0.song <= song } ?? 0
+        if index + 1 < segments.count {
+            let next = segments[index + 1]
+            if videoPosition(song: song) >= next.video { return next.song }
+        }
+        return song
+    }
+
     /// Shift every segment by the same measured residual, preserving cuts.
     /// A negative correction may trim the start of the first shared stretch.
     func shifted(by residual: Double) -> SongClipMap? {

@@ -231,6 +231,7 @@ final class WallpaperController {
     // Music.
     @ObservationIgnored private var music: WallpaperMusic = .stopped(since: .distantPast)
     @ObservationIgnored private var lastPosition: (elapsed: TimeInterval, at: Date, rate: Double)?
+    @ObservationIgnored private var pausedJump = false
 
     // Visibility.
     @ObservationIgnored private var screensAsleep = false
@@ -479,6 +480,7 @@ final class WallpaperController {
                 transitioned = true
                 requestIdentity = identity
                 lastPosition = nil
+                pausedJump = false
                 startLookup(next, snapshot: snapshot)
             } else if let previous = request, previous != next {
                 request = next
@@ -502,6 +504,7 @@ final class WallpaperController {
                 request = nil
                 requestIdentity = nil
                 lastPosition = nil
+                pausedJump = false
                 cancelSessionTasks()
                 coordinator.endSession()
                 found = []
@@ -520,7 +523,12 @@ final class WallpaperController {
             let position = snapshot.elapsed(at: now)
             if let last = lastPosition {
                 let expected = last.elapsed + now.timeIntervalSince(last.at) * last.rate
-                if music == .playing && (!wasPlaying || abs(expected - position) > 1.5) {
+                let jumped = abs(expected - position) >= VideoSync.seekThreshold
+                if music != .playing {
+                    if jumped { pausedJump = true }
+                } else if !wasPlaying || jumped {
+                    let needsCover = jumped || (!wasPlaying && pausedJump)
+                    pausedJump = false
                     let generation = coordinator.generation
                     for screen in screens.values {
                         let activeIDs = Set([screen.front, wanted?.id].compactMap { $0 })
@@ -528,6 +536,11 @@ final class WallpaperController {
                             if let view = screen.media[id], view.ownerGeneration == generation {
                                 view.resetSync()
                                 view.markDiscontinuity()
+                                if needsCover, id == wanted?.id, view is YouTubeMediaView,
+                                   syncMode(of: view.candidate) == .followsSong {
+                                    screen.ready.remove(id)
+                                    primeTasks.removeValue(forKey: "\(screen.id)|\(id)")?.cancel()
+                                }
                             }
                         }
                     }
@@ -1033,6 +1046,7 @@ final class WallpaperController {
             view.setLoops(syncMode(of: candidate) != .followsSong)
             view.resetSync()
             view.markDiscontinuity()
+            primeTasks.removeValue(forKey: "\(screen.id)|\(candidate.id)")?.cancel()
             if let youtube = view as? YouTubeMediaView, !youtube.isReady {
                 // The player is still booting with the pre-map start: queue a
                 // seek to the verified place so it does not buffer from zero.
@@ -1335,19 +1349,36 @@ final class WallpaperController {
             }
         }
         for screen in screens.values {
-            let needsPrime = wanted.map {
-                $0.isEmbedded && syncMode(of: $0) == .followsSong && !screen.ready.contains($0.id)
+            let follows = wanted.map {
+                $0.isEmbedded && syncMode(of: $0) == .followsSong
             } ?? false
             let artwork = offer.first { $0.kind == .artwork && !coordinator.failed.contains($0.id) }
-            let stageID = needsPrime ? artwork?.id ?? wanted?.id : wanted?.id
+            var canPrime = true
+            if follows, let wanted,
+               let snapshot = nowPlaying.snapshot, snapshot.isPositionKnown, music == .playing {
+                let id = wanted.id
+                let song = VideoSync.audibleSong(snapshot, at: now, delay: audibleDelay())
+                let youtubeDuration = (screen.media[id] as? YouTubeMediaView)?.duration
+                let gap = inactiveVideoWindow(for: wanted, videoDuration: youtubeDuration, song: song)
+                if gap.inactive {
+                    canPrime = false
+                    if screen.ready.remove(id) != nil {
+                        screen.media[id]?.resetSync()
+                    }
+                    primeTasks.removeValue(forKey: "\(screen.id)|\(id)")?.cancel()
+                    if let next = gap.wakeSong, snapshot.playbackRate > 0 {
+                        let at = now.addingTimeInterval((next - song) / snapshot.playbackRate)
+                        nextWake = min(nextWake ?? at, at)
+                    }
+                }
+            }
             let inputs = WallpaperStage.Inputs(
-                isEnabled: isEnabled(on: screen), music: music, returnsOnPause: wallpaper.returnsOnPause, wanted: stageID,
+                isEnabled: isEnabled(on: screen), music: music, returnsOnPause: wallpaper.returnsOnPause, wanted: wanted?.id,
                 ready: screen.ready, isVisible: isVisible(screen), crossfade: wallpaper.crossfadeDuration
             )
-            var stagePlan = screen.stage.update(inputs, now: now)
-            if needsPrime, let wanted, inputs.isEnabled, inputs.isVisible, music == .playing {
-                stagePlan.keep.insert(wanted.id)
-            }
+            let stagePlan = follows
+                ? screen.stage.updateFollowingVideo(inputs, artworkID: artwork?.id, now: now)
+                : screen.stage.update(inputs, now: now)
             apply(stagePlan, to: screen, power: plan, now: now)
             if let at = stagePlan.wakeAt { nextWake = min(nextWake ?? at, at) }
             // A clip that loaded while hidden behind artwork reveals as soon as
@@ -1357,7 +1388,7 @@ final class WallpaperController {
                youtube.isReady, !screen.ready.contains(wanted.id),
                youtube.ownerGeneration == generation {
                 if syncMode(of: youtube.candidate) == .followsSong {
-                    guard music == .playing, inputs.isEnabled, inputs.isVisible else { continue }
+                    guard canPrime, music == .playing, inputs.isEnabled, inputs.isVisible else { continue }
                     let key = "\(screen.id)|\(wanted.id)"
                     if primeTasks[key] == nil {
                         primeAndShow(youtube, candidateID: wanted.id, on: screen, generation: generation)
@@ -1395,7 +1426,7 @@ final class WallpaperController {
     }
 
     private func apply(_ plan: WallpaperStage.Plan, to screen: WallpaperScreen, power: WallpaperPowerPlan, now: Date) {
-        let fade = settings.wallpaper.crossfadeDuration
+        let fade = plan.fade
         let preloadID = (isEnabled(on: screen) && isVisible(screen) && (music == .playing || plan.isUp)) ? preloadCandidate?.id : nil
         let keep = preloadID.map { plan.keep.union([$0]) } ?? plan.keep
         let windowUp = plan.isUp || preloadID != nil
@@ -1439,15 +1470,29 @@ final class WallpaperController {
         if let front = plan.front, let view = screen.media[front] {
             if screen.front != front {
                 let crossfades = screen.front != nil && plan.back != nil
+                let backPresentation = plan.back.flatMap { screen.media[$0]?.layer?.presentation()?.opacity }
                 screen.window.content.bringToFront(view)
                 if crossfades {
+                    let startAlpha: CGFloat
+                    if let backPresentation, backPresentation < 0.99, view is CoverMotionView {
+                        startAlpha = CGFloat(max(0, min(1, 1 - backPresentation)))
+                    } else {
+                        startAlpha = 0
+                    }
+                    NSAnimationContext.runAnimationGroup { context in
+                        context.duration = 0
+                        view.animator().alphaValue = startAlpha
+                    }
                     NSAnimationContext.runAnimationGroup { context in
                         context.duration = fade
                         context.allowsImplicitAnimation = true
                         view.animator().alphaValue = 1
                     }
                 } else {
-                    view.alphaValue = 1
+                    NSAnimationContext.runAnimationGroup { context in
+                        context.duration = 0
+                        view.animator().alphaValue = 1
+                    }
                 }
                 screen.front = front
             }
@@ -1459,7 +1504,12 @@ final class WallpaperController {
             // 8-bit alpha floor so WebKit does not throttle frames before reveal.
             view.alphaValue = (view is YouTubeMediaView && music == .playing && (id == wanted?.id || id == preloadID)) ? 0.01 : 0
         }
-        if let back = plan.back { screen.media[back]?.alphaValue = 1 }
+        if let back = plan.back, let backView = screen.media[back] {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0
+                backView.animator().alphaValue = 1
+            }
+        }
         let shouldPlay = (plan.playback == .play) || (preloadID != nil && isVisible(screen) && music == .playing && isEnabled(on: screen))
         for view in screen.media.values {
             view.apply(power)
@@ -1467,7 +1517,8 @@ final class WallpaperController {
             if !shouldPlay || view.candidate.id != wanted?.id {
                 primeTasks.removeValue(forKey: "\(screen.id)|\(view.candidate.id)")?.cancel()
             }
-            view.setPlaying(shouldPlay)
+            let hiddenCover = view is CoverMotionView && view.candidate.id != plan.front && view.candidate.id != plan.back
+            view.setPlaying(shouldPlay && !hiddenCover)
         }
         if !windowUp, screen.window.isVisible {
             screen.menuBarStrip.hide()
@@ -1523,7 +1574,7 @@ final class WallpaperController {
               let screen = screens[screenID], let view = screen.media[id],
               view.ownerGeneration == generation
         else { return }
-        if let youtube = view as? YouTubeMediaView {
+        if view is YouTubeMediaView {
             // Start matching on the first playable frame, without polling
             // for a player that was previously still loading.
             hearClip(view.candidate)
@@ -1533,9 +1584,8 @@ final class WallpaperController {
                 return
             }
             if syncMode(of: view.candidate) == .followsSong {
-                if music == .playing, wanted?.id == id, isEnabled(on: screen), isVisible(screen) {
-                    primeAndShow(youtube, candidateID: id, on: screen, generation: generation)
-                }
+                // Use the same cover, cut and visibility gates as a re-sync.
+                refresh()
                 return
             }
         }
@@ -1546,7 +1596,8 @@ final class WallpaperController {
         let key = "\(screen.id)|\(id)"
         // A missing song clock is not a decoder failure. The next snapshot
         // calls refresh again when the browser has a reliable position.
-        guard primeTasks[key] == nil, nowPlaying.snapshot?.isPositionKnown == true else { return }
+        guard primeTasks[key] == nil, screen.stage.canPrime(id),
+              nowPlaying.snapshot?.isPositionKnown == true else { return }
         primeTasks[key] = Task { [weak self, weak screen, weak youtube] in
             guard let self, let screen, let youtube else { return }
             defer {
@@ -1556,6 +1607,7 @@ final class WallpaperController {
                 !Task.isCancelled && self.coordinator.generation == generation
                     && youtube.ownerGeneration == generation && self.screens[screen.id] === screen
                     && screen.media[id] === youtube && self.music == .playing && self.wanted?.id == id
+                    && screen.stage.canPrime(id) && !screen.ready.contains(id)
                     && self.preloadCandidate?.id != id && self.isVisible(screen) && self.isEnabled(on: screen)
                     && self.syncMode(of: youtube.candidate) == .followsSong
             }
@@ -1646,12 +1698,29 @@ final class WallpaperController {
         (clipMaps[candidate.id] ?? clipGuesses[candidate.id])?.videoPosition(song: song) ?? song
     }
 
+    /// Whether the video has no moving picture at `song` (omitted intro, cut
+    /// interlude, past `sharedEndSong`, or past the video's own end).
+    private func inactiveVideoWindow(
+        for candidate: WallpaperCandidate, videoDuration: TimeInterval?, song: TimeInterval
+    ) -> (inactive: Bool, wakeSong: TimeInterval?) {
+        let map = clipMaps[candidate.id] ?? clipGuesses[candidate.id]
+        if let map {
+            let next = map.nextMovingSongPosition(at: song)
+            if next != song { return (true, next) }
+        }
+        if let duration = videoDuration ?? candidate.duration, duration > 1 {
+            let position = map?.videoPosition(song: song) ?? song
+            if position >= duration - 0.5 { return (true, nil) }
+        }
+        return (false, nil)
+    }
+
     /// While a following video shows and the song plays, compare the two
     /// more frequently for the direct YouTube media clock.
     private func updateSync() {
         let generation = coordinator.generation
         let followers = screens.values.compactMap { screen -> WallpaperMediaView? in
-            guard isVisible(screen), let front = screen.front, front == wanted?.id, let view = screen.media[front],
+            guard isVisible(screen), let front = screen.front, front == wanted?.id, screen.ready.contains(front), let view = screen.media[front],
                   view.ownerGeneration == generation, syncMode(of: view.candidate) == .followsSong else { return nil }
             return view
         }
@@ -1682,7 +1751,7 @@ final class WallpaperController {
         else { return }
         let generation = coordinator.generation
         for screen in screens.values {
-            guard isVisible(screen), let front = screen.front, front == wanted?.id, let view = screen.media[front],
+            guard isVisible(screen), let front = screen.front, front == wanted?.id, screen.ready.contains(front), let view = screen.media[front],
                   view.ownerGeneration == generation, syncMode(of: view.candidate) == .followsSong
             else { continue }
             view.syncGeneration &+= 1
@@ -1726,8 +1795,6 @@ final class WallpaperController {
                     }
                     return
                 }
-                guard let time, time.isFinite else { return }
-
                 let song = VideoSync.audibleSong(snapshot, at: now, delay: self.audibleDelay())
                 let map = self.clipMaps[front] ?? self.clipGuesses[front]
                 if let map, map.segments.count > 1 {
@@ -1738,6 +1805,37 @@ final class WallpaperController {
                     view.lastSegmentIndex = segmentIndex
                 }
                 let wanted = map?.videoPosition(song: song) ?? song
+                let duration = length ?? view.candidate.duration
+                if let youtube {
+                    // The visible decoder may change speed, never position.
+                    // Reuse it under the cover once the fade has completed.
+                    var cover = self.inactiveVideoWindow(for: view.candidate, videoDuration: duration, song: song).inactive
+                    if !cover {
+                        cover = youtube.needsCover(
+                            time: time, target: wanted, rate: snapshot.playbackRate, source: clockSource, now: now
+                        )
+                    }
+                    if !cover, let time, time.isFinite {
+                        if precise {
+                            let command = youtube.follow(
+                                time: time, target: wanted, duration: duration,
+                                rate: snapshot.playbackRate, now: now,
+                                source: clockSource, buffering: youtube.isBuffering,
+                                discontinuity: view.consumeDiscontinuity()
+                            )
+                            if case .seek = command { cover = true }
+                        } else {
+                            cover = abs(time - wanted) >= VideoSync.seekThreshold
+                        }
+                    }
+                    if cover {
+                        screen.ready.remove(front)
+                        youtube.resetSync()
+                        self.refresh()
+                    }
+                    return
+                }
+                guard let time, time.isFinite else { return }
                 let error = time - wanted
                 let ended = map?.sharedEndSong.map { song >= $0 } ?? false
                 let stalled = view.motion.stalled(at: wanted, now: now)
@@ -1745,9 +1843,8 @@ final class WallpaperController {
                     if !view.isHeld {
                         view.isHeld = true
                         view.awaitsLanding = false
-                        youtube?.track(rate: snapshot.playbackRate)
                         view.hold(true)
-                        if abs(error) > (precise ? VideoSync.frameTolerance : VideoSync.mappedTolerance) {
+                        if abs(error) > VideoSync.mappedTolerance {
                             view.seek(to: wanted)
                         }
                     }
@@ -1758,25 +1855,6 @@ final class WallpaperController {
                     view.hold(false)
                     view.resetSync()
                     view.markDiscontinuity()
-                }
-                let duration = length ?? view.candidate.duration
-                if let youtube, precise {
-                    let discontinuity = view.consumeDiscontinuity()
-                    youtube.follow(
-                        time: time, target: wanted, duration: duration,
-                        rate: snapshot.playbackRate, now: now,
-                        source: clockSource, buffering: youtube.isBuffering,
-                        discontinuity: discontinuity
-                    )
-                    if youtube.needsReacquisition {
-                        screen.ready.remove(front)
-                        screen.stage = WallpaperStage()
-                        screen.front = nil
-                        youtube.alphaValue = 0
-                        youtube.resetSync()
-                        self.refresh()
-                    }
-                    return
                 }
                 if let last = view.lastJump, now.timeIntervalSince(last) < VideoSync.settleTime { return }
                 if view.awaitsLanding {

@@ -197,7 +197,7 @@ public enum YouTubeEmbed {
 
 extension YouTubeEmbed {
     /// Sample the element in the video's own WKFrameInfo. Keep the frame
-    /// callback alive only during priming, including subsequent re-cues.
+    /// callback alive while priming or checking the visible playback clock.
     public static let frameProbe = """
     (() => {
       const v = window.ahenkVideo;
@@ -209,7 +209,7 @@ extension YouTubeEmbed {
       }
       const p = v.ahenkProbe;
       if (v.requestVideoFrameCallback) {
-        p.until = nowMs + 500;
+        p.until = nowMs + 1000;
         if (p.running && !v.paused && !v.seeking && p.lastAt && nowMs - p.lastAt > 750) {
           if (p.handle && v.cancelVideoFrameCallback) {
             try { v.cancelVideoFrameCallback(p.handle); } catch (e) {}
@@ -239,7 +239,7 @@ extension YouTubeEmbed {
         if (v.buffered.start(i) <= t + 0.05 && v.buffered.end(i) >= t - 0.05)
           ahead = Math.max(0, v.buffered.end(i) - t);
       }
-      return { time: t, at: Date.now(), readyState: v.readyState, seeking: v.seeking,
+      return { time: t, duration: Number.isFinite(v.duration) ? v.duration : null, at: Date.now(), readyState: v.readyState, seeking: v.seeking,
                paused: v.paused, rate: v.playbackRate, bufferedAhead: ahead, serial: p.serial,
                presented: v.requestVideoFrameCallback ? p.frames : null };
     })()
@@ -247,7 +247,8 @@ extension YouTubeEmbed {
 
     public struct Frame: Sendable {
         /// Raw element time proves progression independently of IPC jitter.
-        let mediaTime: Double
+        public let mediaTime: Double
+        public let duration: Double?
         public let time: Double
         public let rate: Double
         public let readyState: Int
@@ -266,6 +267,7 @@ extension YouTubeEmbed {
                   let ahead = status["bufferedAhead"] as? Double else { return nil }
             let age = now.timeIntervalSince1970 - stamp / 1000
             guard (-0.02...0.25).contains(age) else { return nil }
+            duration = (status["duration"] as? Double).flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
             mediaTime = time
             self.time = time + (paused || seeking ? 0 : max(0, age) * rate)
             self.rate = rate

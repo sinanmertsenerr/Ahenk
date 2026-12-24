@@ -429,6 +429,90 @@ struct VideoSyncTests {
 
 @Suite("Wallpaper: crossfades and visibility")
 struct WallpaperStageTests {
+    @Test("A seek waits behind the artwork fade and reuses the same decoder")
+    func hiddenSeek() throws {
+        var stage = WallpaperStage()
+        let now = Date(timeIntervalSince1970: 100)
+        var input = WallpaperStage.Inputs(music: .playing, wanted: "video", ready: ["art"])
+        let startup = stage.updateFollowingVideo(input, artworkID: "art", now: now)
+        #expect(startup.front == "art" && stage.canPrime("video"))
+        #expect(startup.keep == ["art", "video"])
+        input.ready.insert("video")
+        let showing = stage.updateFollowingVideo(input, artworkID: "art", now: now + 1)
+        #expect(showing.front == "video" && showing.back == "art")
+        let playing = stage.updateFollowingVideo(input, artworkID: "art", now: now + 2)
+        #expect(playing.back == nil && playing.keep == ["art", "video"])
+        input.ready.remove("video")
+        let covered = stage.updateFollowingVideo(input, artworkID: "art", now: now + 3)
+        #expect(covered.front == "art" && covered.back == "video" && !stage.canPrime("video"))
+        let end = try #require(covered.wakeAt)
+        #expect(end == now + 3 + 0.18)
+        let waiting = stage.updateFollowingVideo(input, artworkID: "art", now: end)
+        #expect(stage.canPrime("video") && waiting.back == nil && waiting.front == "art")
+        #expect(waiting.keep == ["art", "video"] && waiting.playback == .play)
+        input.ready.insert("video")
+        let restored = stage.updateFollowingVideo(input, artworkID: "art", now: now + 5)
+        #expect(restored.front == "video" && restored.fade == 0.35 && !stage.canPrime("video"))
+        input.ready.remove("video")
+        let desktop = stage.updateFollowingVideo(input, artworkID: nil, now: now + 6)
+        #expect(desktop.front == nil && desktop.opacity == 0 && desktop.keep == ["video"])
+        #expect(stage.canPrime("video") && desktop.playback == .play)
+
+        // A short pause while priming behind artwork keeps both decoder and cover alive until pauseGrace expires.
+        var pausedStage = WallpaperStage()
+        var pausedInput = WallpaperStage.Inputs(music: .playing, wanted: "video", ready: ["art"])
+        _ = pausedStage.updateFollowingVideo(pausedInput, artworkID: "art", now: now)
+        pausedInput.music = .paused(since: now + 1)
+        let duringGrace = pausedStage.updateFollowingVideo(pausedInput, artworkID: "art", now: now + 2)
+        #expect(duringGrace.playback == .pause && duringGrace.opacity == 1 && duringGrace.keep == ["art", "video"])
+        let meltingOut = pausedStage.updateFollowingVideo(pausedInput, artworkID: "art", now: now + 4.1)
+        #expect(meltingOut.opacity == 0 && !meltingOut.keep.contains("video"))
+    }
+
+    @Test("Frames, stalls and an ignored speed adjustment are checked independently")
+    func frameProgress() {
+        let now = Date()
+        var monitor = VideoSync.FrameMonitor()
+        func covered(
+            _ elapsed: Double, _ count: Int?, _ time: Double?, mediaTime: Double? = nil,
+            source: VideoSync.ClockSource = .bridge
+        ) -> Bool {
+            monitor.needsCover(
+                time: time, mediaTime: mediaTime, presented: count,
+                target: 10 + elapsed, rate: 1, source: source, now: now + elapsed
+            )
+        }
+        // Frozen presented count covers at 500 ms.
+        #expect(!covered(0, 1, 10))
+        #expect(!covered(0.25, 1, 10.25))
+        #expect(covered(0.5, 1, 10.5))
+        // Frozen mediaTime covers even if IPC-compensated time nudges forward.
+        monitor = .init()
+        #expect(!covered(0, nil, 10.02, mediaTime: 10.0))
+        #expect(!covered(0.25, nil, 10.06, mediaTime: 10.0))
+        #expect(covered(0.5, nil, 10.09, mediaTime: 10.0))
+        // Two consecutive missing samples cover at 500 ms; one isolated delayed probe timeout does not false-cover.
+        monitor = .init()
+        #expect(!covered(0, nil, 10))
+        #expect(!covered(0.25, nil, nil))
+        #expect(!covered(0.5, nil, 10.5))
+        #expect(!covered(1.01, nil, nil))
+        #expect(covered(1.25, nil, nil))
+        // A single long probe gap (>= 750 ms) still covers.
+        monitor = .init()
+        #expect(!covered(0, nil, 10))
+        #expect(covered(0.75, nil, nil))
+        // Ignored rate change covers at 2.5 s on bridge and waits 3.0 s on MediaRemote.
+        monitor = .init()
+        #expect(!covered(0, 1, 9.5))
+        #expect(!covered(1.5, 38, 11))
+        #expect(covered(2.5, 62, 12))
+        monitor = .init()
+        #expect(!covered(0, 1, 9.5, source: .mediaRemote))
+        #expect(!covered(2.5, 62, 12, source: .mediaRemote))
+        #expect(covered(3.0, 75, 12.5, source: .mediaRemote))
+    }
+
     let t0 = Date(timeIntervalSinceReferenceDate: 800_000_000)
 
     @Test("It waits for frames, fades in, crossfades to the next pick and melts back after a pause")

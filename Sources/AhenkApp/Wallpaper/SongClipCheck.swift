@@ -31,8 +31,14 @@ enum SongClipCheck {
         let size = clockTest ? CGSize(width: 960, height: 540) : CGSize(width: 302, height: 170)
         var full = SongClip.hearingPlan
         full.maximumVideoSide = 1920
-        let window = NSWindow(contentRect: NSRect(origin: NSPoint(x: -30_000, y: -30_000), size: size), styleMask: [.borderless], backing: .buffered, defer: false)
+        let origin = clockTest ? (NSScreen.main?.frame.origin ?? .zero) : NSPoint(x: -30_000, y: -30_000)
+        let window = NSWindow(contentRect: NSRect(origin: origin, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
+        window.ignoresMouseEvents = true
+        if clockTest {
+            window.level = WallpaperWindow.level
+            window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        }
         window.alphaValue = 0.01
         // Exercise a cold start or a later section of the same recording.
         let songAt = ProcessInfo.processInfo.environment["AHENK_CLIP_START"].flatMap(Double.init) ?? 20
@@ -66,7 +72,10 @@ enum SongClipCheck {
         // Reproduce a cached map at desktop resolution. A few in-sync
         // samples immediately after a seek cannot establish smooth playback.
         if clockTest {
-            await media.primeClock { (start + Date().timeIntervalSince(started), 1) }
+            let outcome = await media.primeClock { (start + Date().timeIntervalSince(started), 1) }
+            guard case .locked(let revealErrorMs) = outcome else {
+                throw SmokeFailure("clock: prime did not lock (\(outcome))")
+            }
             let before = media.corrections
             let visible = Date()
             var errors: [Double] = []
@@ -80,8 +89,8 @@ enum SongClipCheck {
                 } else { missing += 1 }
                 try await Task.sleep(for: .seconds(VideoSync.clockInterval))
             }
-            let note = String(format: "clock: %d visible corrections, %d missing, %d samples, peak %.0f ms after warmup",
-                              media.corrections - before, missing, errors.count, (errors.max() ?? 99) * 1000)
+            let note = String(format: "clock: reveal %+d ms, %d visible corrections, %d missing, %d samples, peak %.0f ms after warmup",
+                              revealErrorMs, media.corrections - before, missing, errors.count, (errors.max() ?? 99) * 1000)
             guard errors.count >= 100, media.corrections == before, (errors.max() ?? 99) < 0.1 else { throw SmokeFailure(note) }
             return note
         }

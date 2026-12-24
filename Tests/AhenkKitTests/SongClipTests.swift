@@ -6,6 +6,19 @@ import Testing
 
 @Suite("The song's clip in the player")
 struct SongClipTests {
+    @Test("The cover stays up where the clip has no moving picture for the song")
+    func missingScenes() throws {
+        let map = try #require(SongClipMap(segments: [
+            .init(video: 0, song: 3, duration: 10),
+            .init(video: 10, song: 17, duration: 15)
+        ]))
+        #expect(map.nextMovingSongPosition(at: 0) == 3)
+        #expect(map.nextMovingSongPosition(at: 8) == 8)
+        #expect(map.nextMovingSongPosition(at: 13) == 17)
+        #expect(map.nextMovingSongPosition(at: 17) == 17)
+        #expect(map.nextMovingSongPosition(at: 32) == nil)
+    }
+
     private func playing(_ source: MusicSource, kind: ContentKind = .music, video: SongVideoKind? = nil, title: String = "Velvet Harbor Lights", artist: String = "Orchid Telemetry") -> NowPlayingSnapshot {
         NowPlayingSnapshot(
             track: Track(id: source == .youtubeMusic ? "https://music.youtube.com/watch?v=ahenkMock01" : "id-1", source: source, title: title, artist: artist, duration: 214),
