@@ -421,6 +421,14 @@ extension VideoSync {
         private var tightSince: Double?
         private var nearSince: Double?
         public private(set) var playStartLead: Double
+        public var diagnosticPhase: String {
+            switch phase {
+            case .waiting: "waiting(\(seeks))"
+            case .seeking: "seeking(\(seeks))"
+            case .holding: "holding(\(seeks))"
+            case .following: "following(\(seeks))"
+            }
+        }
 
         public init(playStartLead: Double = 0.05) {
             self.playStartLead = playStartLead
@@ -438,7 +446,8 @@ extension VideoSync {
             }
             let error = frame.time - target
             let tolerance = source == .bridge ? 0.06 : 0.12
-            let ready = !buffering && !frame.seeking && frame.readyState >= 3 && frame.bufferedAhead >= 0.05
+            let ready = !buffering && !frame.seeking && frame.bufferedAhead >= 0.05
+                && (frame.readyState >= 3 || (frame.readyState == 2 && frame.bufferedAhead >= 0.25))
             if !ready || frame.paused { resetEvidence() }
             if case .following = phase, ready, !frame.paused {
                 if let release = released, frame.mediaTime > release.position {
@@ -453,10 +462,10 @@ extension VideoSync {
                         // Polling may be faster than frame delivery. Duplicates
                         // never count as evidence and cannot pass the deadline.
                         if frame.mediaTime < last.frame.mediaTime || frame.seekSerial != last.frame.seekSerial
-                            || now - last.at > 0.15 { resetEvidence() }
+                            || now - last.at > 0.45 { resetEvidence() }
                         return expired ? .finish(.retryable) : .wait
                     }
-                    if now - last.at > 0.20 { resetEvidence() }
+                    if now - last.at > 0.45 { resetEvidence() }
                 }
                 previous = (now, frame)
                 tightSince = abs(error) <= tolerance ? tightSince ?? now : nil
@@ -501,13 +510,18 @@ extension VideoSync {
                     return cue(target + rate, at: now, serial: frame.seekSerial)
                 }
             }
-            if error > tolerance, error <= 2.5, released == nil {
+            if error > 0.30, error <= 2.5, released == nil {
                 phase = .holding
                 resetEvidence()
                 return .pause
             }
             if frame.paused { return .play }
-            let desired = min(4, max(0.25, rate * (1 + min(0.35, max(0, -error * 2)))))
+            let desired: Double
+            if error > tolerance {
+                desired = min(4, max(0.25, rate * (1 - min(0.25, error * 1.5))))
+            } else {
+                desired = min(4, max(0.25, rate * (1 + min(0.35, max(0, -error * 2)))))
+            }
             return abs(frame.rate - desired) > 0.01 ? .rate(desired) : .wait
         }
 

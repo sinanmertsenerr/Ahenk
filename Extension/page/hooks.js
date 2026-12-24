@@ -71,7 +71,7 @@
       if (!state.stalled.has(element) || element.seeking || element.readyState < 2
           || element.currentTime === state.stalled.get(element)) return;
       state.stalled.delete(element);
-    } else if (name === 'waiting' || name === 'stalled' || name === 'seeking') {
+    } else if (name === 'seeking' || (name === 'waiting' && element.readyState < 3)) {
       state.stalled.set(element, element.currentTime);
     } else if (name === 'playing' || name === 'seeked' || name === 'emptied') {
       state.stalled.delete(element);
@@ -89,7 +89,7 @@
     if (index >= 0) state.media.splice(index, 1);
     if (!observed.has(element)) {
       observed.add(element);
-      for (const name of ['play', 'pause', 'playing', 'seeking', 'seeked', 'waiting', 'stalled', 'timeupdate', 'ratechange', 'emptied', 'ended']) {
+      for (const name of ['play', 'pause', 'playing', 'seeking', 'seeked', 'waiting', 'timeupdate', 'ratechange', 'emptied', 'ended']) {
         element.addEventListener(name, mediaChanged, { passive: true });
       }
       for (const name of ['durationchange', 'loadedmetadata', 'volumechange']) {

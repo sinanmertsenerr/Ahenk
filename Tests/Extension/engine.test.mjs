@@ -419,15 +419,26 @@ test('sample time is read beside currentTime, before expensive metadata and capa
   env.retire();
 });
 
-test('urgent events bypass debounce, freeze on stalls and report a paused 80 ms seek', async () => {
+test('urgent events bypass debounce, freeze on genuine stalls, ignore MSE network stalled, and report a paused 80 ms seek', async () => {
   const env = createYouTubeMusicEnv({ currentTime: 15 });
-  for (const event of ['waiting', 'stalled', 'seeking']) {
+  // HTML5 'stalled' fires whenever MSE stops downloading ahead on a full buffer (readyState >= 3);
+  // playback continues smoothly and MUST NOT report a fake pause.
+  env.media.readyState = 4;
+  await env.event('stalled');
+  assert.equal(env.latestState().state, 'playing', 'MSE network stalled with readyState 4 must stay playing');
+  assert.equal(env.latestState().rate, 1);
+
+  for (const event of ['waiting', 'seeking']) {
+    if (event === 'waiting') env.media.readyState = 2;
+    else env.media.seeking = true;
     await env.event(event);
     assert.equal(env.latestState().state, 'paused', event);
     assert.equal(env.latestState().rate, 0);
     env.advance(2000);
     env.resync();
     assert.equal(env.latestState().position, 15);
+    env.media.readyState = 4;
+    env.media.seeking = false;
     await env.event(event === 'seeking' ? 'seeked' : 'playing');
     assert.equal(env.latestState().state, 'playing');
   }

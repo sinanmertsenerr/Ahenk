@@ -249,7 +249,7 @@ extension YouTubeEmbed {
                   let stamp = status["at"] as? Double, let serial = status["serial"] as? Int,
                   let ahead = status["bufferedAhead"] as? Double else { return nil }
             let age = now.timeIntervalSince1970 - stamp / 1000
-            guard (-0.01...0.15).contains(age) else { return nil }
+            guard (-0.02...0.25).contains(age) else { return nil }
             mediaTime = time
             self.time = time + (paused || seeking ? 0 : max(0, age) * rate)
             self.rate = rate

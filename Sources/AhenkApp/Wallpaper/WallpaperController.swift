@@ -1350,7 +1350,7 @@ final class WallpaperController {
 
     private func apply(_ plan: WallpaperStage.Plan, to screen: WallpaperScreen, power: WallpaperPowerPlan) {
         let fade = settings.wallpaper.crossfadeDuration
-        let preloadID = (isEnabled(on: screen) && isVisible(screen) && music == .playing) ? preloadCandidate?.id : nil
+        let preloadID = (isEnabled(on: screen) && isVisible(screen) && (music == .playing || plan.isUp)) ? preloadCandidate?.id : nil
         let keep = preloadID.map { plan.keep.union([$0]) } ?? plan.keep
         let windowUp = plan.isUp || preloadID != nil
         // Let go of what is no longer needed.
@@ -1402,7 +1402,9 @@ final class WallpaperController {
             screen.front = nil
         }
         for (id, view) in screen.media where id != plan.front && id != plan.back {
-            view.alphaValue = 0
+            // Keep hidden priming YouTube views minimally composited so WebKit
+            // does not throttle requestVideoFrameCallback before reveal.
+            view.alphaValue = (view is YouTubeMediaView && music == .playing && (id == wanted?.id || id == preloadID)) ? 0.002 : 0
         }
         if let back = plan.back { screen.media[back]?.alphaValue = 1 }
         let shouldPlay = (plan.playback == .play) || (preloadID != nil && isVisible(screen) && music == .playing && isEnabled(on: screen))

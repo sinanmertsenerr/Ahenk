@@ -194,7 +194,7 @@
     else if (sessionState === 'playing' || sessionState === 'paused') playing = sessionState === 'playing';
     else playing = !!(timing && timing.playing);
     const stalled = timing?.buffering || (element && (!isYouTube || element.isConnected)
-      && (element.readyState < 2 || element.seeking || hooks.state.stalled?.has(element)));
+      && (element.readyState < 2 || element.seeking || (element.readyState < 3 && hooks.state.stalled?.has(element))));
     if (stalled) playing = false;
     const matchesDuration = element && Number.isFinite(element.duration) && element.duration > 0
       && (!timing?.duration || Math.abs(element.duration - timing.duration) <= 2.5);

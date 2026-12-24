@@ -640,6 +640,7 @@ final class YouTubeMediaView: WallpaperMediaView {
                 controlElement("v.pause();")
             case .play:
                 controlElement("v.playbackRate = \(nominal); v.play().catch(() => {});")
+                run("window.ahenk && window.ahenk.play()")
             case .rate(let rate):
                 controlElement("v.playbackRate = \(rate);")
             case .finish(let outcome):
@@ -649,7 +650,11 @@ final class YouTubeMediaView: WallpaperMediaView {
                     clockDriver.reset(restoringRate: nominal)
                     Self.log.info("Verified video reveal error \(errorMs) ms")
                 } else {
+                    let errMs = (frame != nil && current != nil) ? "\(Int(((frame!.time - current!.position) * 1000).rounded())) ms" : "nil"
+                    let ahead = frame.map { String(format: "%.2f s", $0.bufferedAhead) } ?? "nil"
+                    Self.log.info("Video prime \(String(describing: outcome)): phase=\(prime.diagnosticPhase), err=\(errMs), readyState=\(frame?.readyState ?? -1), paused=\(frame?.paused.description ?? "?"), seeking=\(frame?.seeking.description ?? "?"), ahead=\(ahead), presented=\(frame?.presented.map(String.init) ?? "nil"), videoFrame=\(videoFrame != nil), playerState=\(String(describing: lastPlayerState))")
                     controlElement("v.play().catch(() => {});")
+                    run("window.ahenk && window.ahenk.play()")
                 }
                 return outcome
             }
