@@ -194,3 +194,71 @@ public enum YouTubeEmbed {
         }
     }
 }
+
+extension YouTubeEmbed {
+    /// Sample the element in the video's own WKFrameInfo. Keep the frame
+    /// callback alive only during priming, including subsequent re-cues.
+    public static let frameProbe = """
+    (() => {
+      const v = window.ahenkVideo;
+      if (!v || !v.isConnected) return null;
+      if (!v.ahenkProbe) {
+        const p = v.ahenkProbe = { serial: 0, frames: 0, running: false };
+        v.addEventListener('seeking', () => { p.serial++; });
+      }
+      const p = v.ahenkProbe;
+      if (v.requestVideoFrameCallback) {
+        p.until = performance.now() + 500;
+        if (!p.running) {
+          p.running = true;
+          v.requestVideoFrameCallback(function count(now, metadata) {
+            p.frames++;
+            if (now < p.until) v.requestVideoFrameCallback(count);
+            else p.running = false;
+          });
+        }
+      }
+      let ahead = 0;
+      for (let i = 0; i < v.buffered.length; i++) {
+        if (v.buffered.start(i) <= v.currentTime && v.buffered.end(i) >= v.currentTime)
+          ahead = v.buffered.end(i) - v.currentTime;
+      }
+      return { time: v.currentTime, at: Date.now(), readyState: v.readyState, seeking: v.seeking,
+               paused: v.paused, rate: v.playbackRate, bufferedAhead: ahead, serial: p.serial,
+               presented: v.requestVideoFrameCallback ? p.frames : null };
+    })()
+    """
+
+    public struct Frame: Sendable {
+        /// Raw element time proves progression independently of IPC jitter.
+        let mediaTime: Double
+        public let time: Double
+        public let rate: Double
+        public let readyState: Int
+        public let seeking: Bool
+        public let paused: Bool
+        public let bufferedAhead: Double
+        public let presented: Int?
+        public let seekSerial: Int
+
+        public init?(status: [String: Any], now: Date) {
+            guard let time = status["time"] as? Double, time.isFinite, time >= 0,
+                  let rate = status["rate"] as? Double, rate.isFinite, rate > 0,
+                  let readyState = status["readyState"] as? Int,
+                  let seeking = status["seeking"] as? Bool, let paused = status["paused"] as? Bool,
+                  let stamp = status["at"] as? Double, let serial = status["serial"] as? Int,
+                  let ahead = status["bufferedAhead"] as? Double else { return nil }
+            let age = now.timeIntervalSince1970 - stamp / 1000
+            guard (-0.01...0.15).contains(age) else { return nil }
+            mediaTime = time
+            self.time = time + (paused || seeking ? 0 : max(0, age) * rate)
+            self.rate = rate
+            self.readyState = readyState
+            self.seeking = seeking
+            self.paused = paused
+            bufferedAhead = ahead
+            presented = status["presented"] as? Int
+            seekSerial = serial
+        }
+    }
+}

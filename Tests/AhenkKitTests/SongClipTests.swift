@@ -189,7 +189,7 @@ struct SongClipTests {
         #expect(SongClip.possibleOffsets(songDuration: 0, videoDuration: 150) == nil)
         // Confidence distinguishes provisional close-length guesses from large-gap pending clips (e.g. TEXAS 106 s vs 202 s).
         let closeGuess = SongClip.guess(songDuration: 186, videoDuration: 188)
-        #expect(closeGuess?.confidence == .provisional && closeGuess?.isVerified == false && closeGuess?.needsDelayedReveal == false)
+        #expect(closeGuess?.confidence == .provisional && closeGuess?.isVerified == false && closeGuess?.needsDelayedReveal == true)
         let texasGuess = SongClip.guess(songDuration: 106, videoDuration: 202)
         #expect(texasGuess?.confidence == .pending && texasGuess?.isVerified == false && texasGuess?.needsDelayedReveal == true)
     }
@@ -268,5 +268,23 @@ struct SongClipTests {
         b.playbackRate = 0
         #expect(SongClip.songKey(a) == SongClip.songKey(b))
         #expect(SongClip.songKey(a) != SongClip.songKey(playing(.spotify, title: "Quiet Engines")))
+    }
+
+    @Test("Clip words use matching provider times independent of presentation nudges")
+    func alignmentLines() {
+        let track = Track(id: "sp:1", source: .spotify, title: "Low Life", artist: "Future", duration: 313)
+        var query = LyricsQuery(track: track)
+        let lyrics = SyncedLyrics(lines: [.init(start: 12.5, text: "one")])
+        func lines(_ authority: LyricsTimingAuthority) -> [LyricLine] {
+            SongClip.alignmentLines(lyrics, query: query, authority: authority, track: track)
+        }
+        #expect(lines(.unverified).isEmpty)
+        #expect(lines(.canonicalRecording) == lyrics.lines)
+        #expect(lines(.providerMatched) == lyrics.lines)
+        query.artist = "Another artist"
+        #expect(lines(.canonicalRecording).isEmpty)
+        query.artist = track.artist
+        query.title = "Low Life (Live)"
+        #expect(lines(.canonicalRecording).isEmpty)
     }
 }

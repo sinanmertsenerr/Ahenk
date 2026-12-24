@@ -184,12 +184,15 @@ final class WallpaperController {
     @ObservationIgnored private let power: PowerMonitor
     @ObservationIgnored private let demo: DemoProvider?
     @ObservationIgnored private let lookups: WallpaperLookups
+    @ObservationIgnored private let audibleDelay: @MainActor () -> TimeInterval
     /// Finds where a song falls in its clip (`nil` in the demo and in checks).
     @ObservationIgnored private let clipTiming: SongClipTiming?
     /// The song's place in each of its clips (by candidate), once known.
     @ObservationIgnored private var clipMaps: [String: SongClipMap] = [:]
     @ObservationIgnored private var pairingTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var clipTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var capturingAudio: Set<String> = []
+    @ObservationIgnored private var refinementTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var hearingRetryTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var embedTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var primeTasks: [String: Task<Void, Never>] = [:]
@@ -249,8 +252,9 @@ final class WallpaperController {
     init(
         settings: AppSettings, nowPlaying: NowPlayingModel, power: PowerMonitor, demo: DemoProvider?, lookups: WallpaperLookups,
         songOverride: (title: String, artist: String, duration: Double)? = nil, forcedKind: WallpaperCandidate.Kind? = nil,
-        clipTiming: SongClipTiming? = nil
+        clipTiming: SongClipTiming? = nil, audibleDelay: @escaping @MainActor () -> TimeInterval = { 0 }
     ) {
+        self.audibleDelay = audibleDelay
         self.clipTiming = clipTiming
         self.settings = settings
         self.nowPlaying = nowPlaying
@@ -342,6 +346,9 @@ final class WallpaperController {
         pairingTasks = [:]
         clipTasks.values.forEach { $0.cancel() }
         clipTasks = [:]
+        capturingAudio = []
+        refinementTasks.values.forEach { $0.cancel() }
+        refinementTasks = [:]
         hearingRetryTasks.values.forEach { $0.cancel() }
         hearingRetryTasks = [:]
         primeTasks.values.forEach { $0.cancel() }
@@ -457,24 +464,32 @@ final class WallpaperController {
             music = .stopped(since: now)
         }
         var transitioned = false
-        // A new song (or new terms, clip/song switch, player switch, or settled duration) looks things up again.
+        // A stronger clock, stable ID or settled metadata can arrive while
+        // the first lookup, pairing and player are already in flight.
         if let snapshot, follows, settings.wallpaper.enabled {
             let next = makeRequest(snapshot)
-            let stableTrackID = next.trackID.hasPrefix("meta:") ? "" : next.trackID
-            let playerKey = PlayerID(snapshot: snapshot).description
-            let identity = [
-                next.songKey, next.artist, next.source.rawValue, playerKey, stableTrackID,
-                next.isPlayingClip ? "clip" : "song", settings.wallpaper.preferredSource.rawValue,
-            ].joined(separator: "|")
-            let durationChanged = request.map { current in
-                (current.duration <= 0 && next.duration > 0)
-                    || (current.duration > 0 && next.duration > 0 && abs(current.duration - next.duration) > 3)
-            } ?? false
-            if identity != requestIdentity || durationChanged || coordinator.trackChanged(comparedTo: snapshot) {
+            let identity = settings.wallpaper.preferredSource.rawValue
+            if identity != requestIdentity || request?.isPlayingClip != next.isPlayingClip
+                || !coordinator.updateSession(snapshot: snapshot) {
                 transitioned = true
                 requestIdentity = identity
                 lastPosition = nil
                 startLookup(next, snapshot: snapshot)
+            } else if let previous = request, previous != next {
+                request = next
+                artistName = next.artist
+                isArtistTyped = next.artist != next.reportedArtist
+                if !previous.isSearchable, next.isSearchable {
+                    startSearches(next, generation: coordinator.generation)
+                }
+                for candidate in found where candidate.kind == .songVideo {
+                    if clipGuesses[candidate.id]?.offset == 0 || clipGuesses[candidate.id] == nil,
+                       clipVideoID(candidate) != nil,
+                       let guess = SongClip.guess(songDuration: next.duration, videoDuration: candidate.duration) {
+                        clipGuesses[candidate.id] = guess
+                    }
+                    prepareClip(candidate)
+                }
             }
         } else if snapshot == nil || !follows || !settings.wallpaper.enabled {
             if request != nil || coordinator.session != nil {
@@ -503,9 +518,12 @@ final class WallpaperController {
                 if music == .playing && (!wasPlaying || abs(expected - position) > 1.5) {
                     let generation = coordinator.generation
                     for screen in screens.values {
-                        if let front = screen.front, let view = screen.media[front], view.ownerGeneration == generation {
-                            view.resetSync()
-                            view.markDiscontinuity()
+                        let activeIDs = Set([screen.front, wanted?.id].compactMap { $0 })
+                        for id in activeIDs {
+                            if let view = screen.media[id], view.ownerGeneration == generation {
+                                view.resetSync()
+                                view.markDiscontinuity()
+                            }
                         }
                     }
                     needsSync = true
@@ -585,14 +603,19 @@ final class WallpaperController {
         } else {
             if wallpaper.useMusicVideos, let tab = request.tabVideo { found.append(tab) }
             if wallpaper.useArtworkFallback { found.append(.artwork) }
-            if wallpaper.useMotionArtwork, lookups.motion != nil, lookups.catalog != nil, request.isSearchable {
-                pending.insert(.motionArtwork)
-                lookupTasks.append(Task { [weak self] in await self?.findMotionArtwork(request, generation: generation) })
-            }
-            if wallpaper.useMusicVideos, lookups.videos != nil, request.isSearchable {
-                pending.formUnion([.songVideo, .artistVideo])
-                lookupTasks.append(Task { [weak self] in await self?.findVideos(request, generation: generation) })
-            }
+            startSearches(request, generation: generation)
+        }
+    }
+
+    private func startSearches(_ request: WallpaperRequest, generation: UInt64) {
+        let wallpaper = settings.wallpaper
+        if wallpaper.useMotionArtwork, lookups.motion != nil, lookups.catalog != nil, request.isSearchable {
+            pending.insert(.motionArtwork)
+            lookupTasks.append(Task { [weak self] in await self?.findMotionArtwork(request, generation: generation) })
+        }
+        if wallpaper.useMusicVideos, lookups.videos != nil, request.isSearchable {
+            pending.formUnion([.songVideo, .artistVideo])
+            lookupTasks.append(Task { [weak self] in await self?.findVideos(request, generation: generation) })
         }
         Self.log.info("Looking up the wallpaper for the playing song (\(pending.map(\.rawValue).sorted().joined(separator: ", ")))")
         patience?.cancel()
@@ -669,7 +692,7 @@ final class WallpaperController {
         }
         guard !Task.isCancelled, coordinator.generation == generation else { return }
 
-        let resolution = WallpaperSyncCoordinator.resolveMusicMatch(outcome: outcome, request: asked)
+        let resolution = WallpaperSyncCoordinator.resolveMusicMatch(outcome: outcome, request: self.request ?? asked)
         if resolution.shouldStop {
             // Cancelled lookup must stop cleanly without entering fallback search.
             return
@@ -741,7 +764,7 @@ final class WallpaperController {
     }
 
     private func add(_ candidates: [WallpaperCandidate], for request: WallpaperRequest, generation: UInt64) {
-        guard generation == coordinator.generation, request == self.request, !candidates.isEmpty else { return }
+        guard generation == coordinator.generation, !candidates.isEmpty else { return }
         var added: [WallpaperCandidate] = []
         for candidate in candidates where !found.contains(where: { $0.id == candidate.id }) {
             found.append(candidate)
@@ -793,9 +816,8 @@ final class WallpaperController {
         guard let clipTiming, let id = clipVideoID(candidate), clipMaps[candidate.id] == nil, clipTasks[candidate.id] == nil,
               !clipsToHear.contains(candidate.id), let track = nowPlaying.snapshot?.track
         else { return }
-        if let guess = SongClip.guess(songDuration: track.duration, videoDuration: candidate.duration) {
-            clipGuesses[candidate.id] = guess
-        }
+        clipGuesses[candidate.id] = SongClip.guess(songDuration: track.duration, videoDuration: candidate.duration)
+            ?? SongClipMap(offset: 0, confidence: .provisional)
         switch clipTiming.known(track: track, videoID: id) {
         case .map(let map):
             clipMaps[candidate.id] = map
@@ -821,7 +843,10 @@ final class WallpaperController {
         else { return }
         let generation = coordinator.generation
         pairingTasks[candidate.id] = Task { [weak self] in
-            let outcome = await clipTiming.askResult(track: track, videoID: id, videoDuration: candidate.duration)
+            let outcome = await clipTiming.askResult(track: track, videoID: id, videoDuration: candidate.duration) {
+                guard let self, self.coordinator.generation == generation else { return nil }
+                return self.nowPlaying.snapshot?.track
+            }
             guard let self, !Task.isCancelled, self.coordinator.generation == generation else { return }
             self.pairingTasks[candidate.id] = nil
             let (accepted, shouldRetryNow) = self.coordinator.finishPairing(
@@ -833,8 +858,10 @@ final class WallpaperController {
                 // The site can describe scene cuts that one audio window
                 // cannot. Prefer it even when audio alignment is still running.
                 self.clipTasks.removeValue(forKey: candidate.id)?.cancel()
+                self.capturingAudio.remove(candidate.id)
                 self.hearingRetryTasks.removeValue(forKey: candidate.id)?.cancel()
                 self.clipFound(map, for: candidate, generation: generation)
+                self.refinePairingIfReady(candidate)
             case .noPairing:
                 break
             case .transient:
@@ -842,6 +869,30 @@ final class WallpaperController {
                     self.startPairing(candidate, videoID: id, track: track, isRetry: true)
                 }
             }
+        }
+    }
+
+    /// Schedule once per live pairing, independently of the reveal gate.
+    private func refinePairingIfReady(_ candidate: WallpaperCandidate) {
+        let key = candidate.id
+        guard let clipTiming, clipTiming.canRefine, refinementTasks[key] == nil,
+              coordinator.pairingState[key] == .verified, let map = clipMaps[key],
+              let id = clipVideoID(candidate), let media = hearingPlayer(of: candidate),
+              screens.values.contains(where: { $0.media[key] === media && $0.ready.contains(key) }) else { return }
+        let generation = coordinator.generation
+        refinementTasks[key] = Task { [weak self, weak media] in
+            guard let media else { return }
+            let refined = await clipTiming.refine(map, videoID: id, media: media) { [weak self] in
+                guard let self, self.coordinator.generation == generation, self.clipMaps[key] == map,
+                      let snapshot = self.nowPlaying.snapshot, self.coordinator.session?.matches(snapshot) == true else { return nil }
+                return snapshot
+            }
+            guard let self, !Task.isCancelled, let refined, self.coordinator.generation == generation,
+                  self.clipMaps[key] == map else { return }
+            // Preserve the controller's current slew and seek budget.
+            self.clipMaps[key] = refined
+            self.needsSync = true
+            self.refresh()
         }
     }
 
@@ -874,6 +925,11 @@ final class WallpaperController {
                 player: { [weak self] in
                     guard let self, self.coordinator.generation == generation else { return nil }
                     return self.hearingPlayer(of: candidate)
+                },
+                capturing: { [weak self] active in
+                    guard let self, self.coordinator.generation == generation, !Task.isCancelled else { return }
+                    if active { self.capturingAudio.insert(candidate.id) }
+                    else { self.capturingAudio.remove(candidate.id) }
                 }
             ) { [weak self] likely in
                 guard let self, !Task.isCancelled, self.coordinator.generation == generation,
@@ -947,7 +1003,7 @@ final class WallpaperController {
     }
 
     private func finish(_ kind: WallpaperCandidate.Kind, for request: WallpaperRequest, generation: UInt64) {
-        guard generation == coordinator.generation, request == self.request, pending.remove(kind) != nil else { return }
+        guard generation == coordinator.generation, pending.remove(kind) != nil else { return }
         if pending.isEmpty {
             let videos = found.filter { $0.kind.isVideo }.count
             Self.log.info("Wallpaper lookups done: \(videos) video\(videos == 1 ? "" : "s") for the playing song")
@@ -971,11 +1027,11 @@ final class WallpaperController {
             }
             return
         }
-        let asked = request
         embedTasks[candidate.id] = Task { [weak self] in
             let info = await search.embedInfo(of: id)
-            guard let self, !Task.isCancelled, self.coordinator.generation == generation, self.request == asked else { return }
+            guard let self, !Task.isCancelled, self.coordinator.generation == generation else { return }
             self.embedTasks[candidate.id] = nil
+            let asked = self.request
             let titleMismatch: Bool
             if candidate.kind == .songVideo, let asked, !asked.isPlayingClip,
                asked.tabVideo?.id != candidate.id,
@@ -1064,11 +1120,15 @@ final class WallpaperController {
         // clips hidden behind artwork while preloading and aligning in background.
         let target: (visible: WallpaperCandidate?, preload: WallpaperCandidate?, wakeAt: Date?)
         if let choice {
-            let isManual = (pick == choice.id || pinned == choice.id)
+            let isManual = pick == choice.id || pinned == choice.id
+            let aligning = pairingTasks[choice.id] != nil || clipTasks[choice.id] != nil || clipNeedsHearing(choice)
+            let estimate = clipGuesses[choice.id]
+            let guess = estimate.flatMap { _ in SongClip.guess(songDuration: request?.duration ?? 0, videoDuration: choice.duration) }
             target = coordinator.presentationTarget(
                 choice: choice, ordered: ordered, allowsVideo: plan.allowsVideo,
-                map: clipMaps[choice.id], guess: clipGuesses[choice.id],
-                isManualPick: isManual, now: now
+                map: clipMaps[choice.id] ?? estimate, guess: guess,
+                isManualPick: (isManual && !aligning) || !wallpaper.followSong, now: now,
+                provisionalDeadline: aligning ? WallpaperSyncCoordinator.provisionalGrace : 0
             )
         } else {
             target = (nil, nil, nil)
@@ -1137,6 +1197,9 @@ final class WallpaperController {
             screens[id] = screen
         }
         for (id, screen) in screens where !seen.contains(id) {
+            for candidateID in screen.media.keys {
+                primeTasks.removeValue(forKey: "\(id)|\(candidateID)")?.cancel()
+            }
             screen.close()
             screens[id] = nil
         }
@@ -1210,12 +1273,40 @@ final class WallpaperController {
         let wallpaper = settings.wallpaper
         var nextWake: Date? = delayedRevealWakeAt
         let generation = coordinator.generation
+        // Outgoing views may crossfade, but a reused ID must get fresh
+        // callbacks, decoder state and readiness in the new generation.
+        let requested = Set([wanted?.id, preloadCandidate?.id, WallpaperCandidate.artwork.id].compactMap { $0 })
         for screen in screens.values {
+            for id in requested {
+                guard let stale = screen.media[id], stale.ownerGeneration != generation else { continue }
+                if screen.stage.front == id || screen.stage.back == id {
+                    screen.stage = WallpaperStage()
+                    screen.front = nil
+                }
+                stale.tearDown()
+                stale.removeFromSuperview()
+                screen.media[id] = nil
+                screen.ready.remove(id)
+                if let player = players[id], player.users <= 0 {
+                    player.tearDown()
+                    players[id] = nil
+                }
+            }
+        }
+        for screen in screens.values {
+            let needsPrime = wanted.map {
+                $0.isEmbedded && syncMode(of: $0) == .followsSong && !screen.ready.contains($0.id)
+            } ?? false
+            let artwork = offer.first { $0.kind == .artwork && !coordinator.failed.contains($0.id) }
+            let stageID = needsPrime ? artwork?.id ?? wanted?.id : wanted?.id
             let inputs = WallpaperStage.Inputs(
-                isEnabled: isEnabled(on: screen), music: music, returnsOnPause: wallpaper.returnsOnPause, wanted: wanted?.id,
+                isEnabled: isEnabled(on: screen), music: music, returnsOnPause: wallpaper.returnsOnPause, wanted: stageID,
                 ready: screen.ready, isVisible: isVisible(screen), crossfade: wallpaper.crossfadeDuration
             )
-            let stagePlan = screen.stage.update(inputs, now: now)
+            var stagePlan = screen.stage.update(inputs, now: now)
+            if needsPrime, let wanted, inputs.isEnabled, inputs.isVisible, music == .playing {
+                stagePlan.keep.insert(wanted.id)
+            }
             apply(stagePlan, to: screen, power: plan)
             if let at = stagePlan.wakeAt { nextWake = min(nextWake ?? at, at) }
             // A clip that loaded while hidden behind artwork reveals as soon as
@@ -1224,7 +1315,8 @@ final class WallpaperController {
                let youtube = screen.media[wanted.id] as? YouTubeMediaView,
                youtube.isReady, !screen.ready.contains(wanted.id),
                youtube.ownerGeneration == generation {
-                if music == .playing, syncMode(of: youtube.candidate) == .followsSong {
+                if syncMode(of: youtube.candidate) == .followsSong {
+                    guard music == .playing, inputs.isEnabled, inputs.isVisible else { continue }
                     let key = "\(screen.id)|\(wanted.id)"
                     if primeTasks[key] == nil {
                         primeAndShow(youtube, candidateID: wanted.id, on: screen, generation: generation)
@@ -1316,6 +1408,10 @@ final class WallpaperController {
         let shouldPlay = (plan.playback == .play) || (preloadID != nil && isVisible(screen) && music == .playing && isEnabled(on: screen))
         for view in screen.media.values {
             view.apply(power)
+            view.setLoops(syncMode(of: view.candidate) != .followsSong)
+            if !shouldPlay || view.candidate.id != wanted?.id {
+                primeTasks.removeValue(forKey: "\(screen.id)|\(view.candidate.id)")?.cancel()
+            }
             view.setPlaying(shouldPlay)
         }
         if !windowUp, screen.window.isVisible {
@@ -1335,10 +1431,11 @@ final class WallpaperController {
             view = YouTubeMediaView(
                 candidate: candidate, videoID: id, start: start, loops: !follows, plan: power, frame: frame,
                 hearsSound: clipNeedsHearing(candidate)
+                    || (coordinator.pairingState[candidate.id] == .verified && clipTiming?.canRefine == true)
             )
         case .stream(let url), .file(let url):
             let shared = players[candidate.id] ?? {
-                let made = SharedVideoPlayer(candidate: candidate, url: url, plan: power)
+                let made = SharedVideoPlayer(candidate: candidate, url: url, plan: power, loops: !follows)
                 made.onFailure = { [weak self] failure in self?.mediaFailed(candidate.id, failure, generation: generation) }
                 players[candidate.id] = made
                 if follows { made.seek(to: startPosition(lead: 0.3, duration: candidate.duration, in: candidate)) }
@@ -1380,8 +1477,10 @@ final class WallpaperController {
             if preloadCandidate?.id == id {
                 return
             }
-            if music == .playing, syncMode(of: view.candidate) == .followsSong {
-                primeAndShow(youtube, candidateID: id, on: screen, generation: generation)
+            if syncMode(of: view.candidate) == .followsSong {
+                if music == .playing, wanted?.id == id, isEnabled(on: screen), isVisible(screen) {
+                    primeAndShow(youtube, candidateID: id, on: screen, generation: generation)
+                }
                 return
             }
         }
@@ -1390,38 +1489,52 @@ final class WallpaperController {
 
     private func primeAndShow(_ youtube: YouTubeMediaView, candidateID id: String, on screen: WallpaperScreen, generation: UInt64) {
         let key = "\(screen.id)|\(id)"
-        primeTasks.removeValue(forKey: key)?.cancel()
-        let session = coordinator.session
+        guard primeTasks[key] == nil else { return }
         primeTasks[key] = Task { [weak self, weak screen, weak youtube] in
-            guard let self, let youtube else { return }
-            await youtube.primeClock { [weak self, weak youtube] in
-                guard let self, let youtube, !Task.isCancelled,
-                      self.coordinator.generation == generation,
-                      youtube.ownerGeneration == generation,
-                      self.music == .playing,
-                      let session,
-                      let snapshot = self.nowPlaying.snapshot,
-                      snapshot.isPositionKnown,
-                      session.matches(snapshot),
-                      self.preloadCandidate?.id != id
-                else { return nil }
-                let position = self.wantedPosition(in: youtube.candidate, song: snapshot.elapsed(at: Date()))
-                return (position, snapshot.playbackRate, VideoSync.clockSource(for: snapshot))
+            guard let self, let screen, let youtube else { return }
+            defer {
+                if !Task.isCancelled { self.primeTasks[key] = nil }
             }
-            guard let screen, !Task.isCancelled,
-                  self.coordinator.generation == generation,
-                  youtube.ownerGeneration == generation,
-                  screen.media[id] === youtube,
-                  self.preloadCandidate?.id != id
-            else { return }
-            self.primeTasks[key] = nil
-            self.showReadyMedia(id, on: screen, generation: generation)
+            @MainActor func current() -> Bool {
+                !Task.isCancelled && self.coordinator.generation == generation
+                    && youtube.ownerGeneration == generation && self.screens[screen.id] === screen
+                    && screen.media[id] === youtube && self.music == .playing && self.wanted?.id == id
+                    && self.preloadCandidate?.id != id && self.isVisible(screen) && self.isEnabled(on: screen)
+                    && self.syncMode(of: youtube.candidate) == .followsSong
+            }
+            for attempt in 0..<3 {
+                guard current() else { return }
+                let outcome = await youtube.primeClock(canSeek: {
+                    !youtube.hearsSound || !self.capturingAudio.contains(id)
+                }) {
+                    guard current(), let snapshot = self.nowPlaying.snapshot, snapshot.isPositionKnown,
+                          self.coordinator.session?.matches(snapshot) == true else { return nil }
+                    let song = VideoSync.audibleSong(snapshot, at: Date(), delay: self.audibleDelay())
+                    return (self.wantedPosition(in: youtube.candidate, song: song),
+                            snapshot.playbackRate, VideoSync.clockSource(for: snapshot))
+                }
+                guard current() else { return }
+                switch outcome {
+                case .locked:
+                    if youtube.pendingDiscontinuity { continue }
+                    self.showReadyMedia(id, on: screen, generation: generation)
+                    return
+                case .cancelled:
+                    return
+                case .unavailable, .retryable:
+                    if attempt < 2 { try? await Task.sleep(for: .milliseconds(200)) }
+                }
+            }
+            if current() {
+                self.mediaFailed(id, .thisVideo("could not verify advancing video frames in sync"), generation: generation)
+            }
         }
     }
 
     private func showReadyMedia(_ id: String, on screen: WallpaperScreen, generation: UInt64) {
         guard generation == coordinator.generation, screen.media[id]?.ownerGeneration == generation else { return }
         screen.ready.insert(id)
+        if let candidate = screen.media[id]?.candidate { refinePairingIfReady(candidate) }
         if syncMode(of: candidate(id)) == .followsSong { needsSync = true }
         refresh()
     }
@@ -1461,7 +1574,7 @@ final class WallpaperController {
 
     private func startPosition(lead: TimeInterval, duration: TimeInterval?, in candidate: WallpaperCandidate) -> TimeInterval {
         guard let snapshot = nowPlaying.snapshot, snapshot.isPositionKnown else { return 0 }
-        return VideoSync.startPosition(songPosition: wantedPosition(in: candidate, song: snapshot.elapsed(at: Date())), lead: lead, videoDuration: duration)
+        return VideoSync.startPosition(songPosition: wantedPosition(in: candidate, song: VideoSync.audibleSong(snapshot, at: Date(), delay: audibleDelay())), lead: lead, videoDuration: duration)
     }
 
     /// Where the candidate's video is when the song is at `song`.
@@ -1531,6 +1644,10 @@ final class WallpaperController {
 
                 let now = Date()
                 let youtube = view as? YouTubeMediaView
+                // A seek invalidates the held MSE run. Whisper transcription
+                // and caption waiting do not own the audio capture window.
+                if youtube?.hearsSound == true, self.capturingAudio.contains(front),
+                   self.clipMaps[front]?.isVerified != true { return }
                 let precise = youtube?.sampledRate != nil
                 let clockSource = VideoSync.clockSource(for: snapshot)
 
@@ -1547,7 +1664,7 @@ final class WallpaperController {
                 }
                 guard let time, time.isFinite else { return }
 
-                let song = snapshot.elapsed(at: now)
+                let song = VideoSync.audibleSong(snapshot, at: now, delay: self.audibleDelay())
                 let map = self.clipMaps[front] ?? self.clipGuesses[front]
                 if let map, map.segments.count > 1 {
                     let segmentIndex = map.segments.lastIndex { $0.song <= song } ?? 0
@@ -1580,17 +1697,6 @@ final class WallpaperController {
                 }
                 let duration = length ?? view.candidate.duration
                 if let youtube, precise {
-                    // Keep the sound buffer intact while measuring the
-                    // first offset. Apply a provisional caption match at
-                    // normal seek precision until the comparison returns.
-                    if youtube.hearsSound, self.clipTasks[front] != nil {
-                        if abs(error) > VideoSync.driftTolerance,
-                           view.lastJump.map({ now.timeIntervalSince($0) > 1 }) ?? true {
-                            view.lastJump = now
-                            view.seek(to: wanted)
-                        }
-                        return
-                    }
                     let discontinuity = view.consumeDiscontinuity()
                     youtube.follow(
                         time: time, target: wanted, duration: duration,
@@ -1598,6 +1704,14 @@ final class WallpaperController {
                         source: clockSource, buffering: youtube.isBuffering,
                         discontinuity: discontinuity
                     )
+                    if youtube.needsReacquisition {
+                        screen.ready.remove(front)
+                        screen.stage = WallpaperStage()
+                        screen.front = nil
+                        youtube.alphaValue = 0
+                        youtube.resetSync()
+                        self.refresh()
+                    }
                     return
                 }
                 if let last = view.lastJump, now.timeIntervalSince(last) < VideoSync.settleTime { return }

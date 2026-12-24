@@ -364,4 +364,28 @@ struct AudioClipAlignerTests {
         #expect(match.isConfident)
         #expect(abs(match.offset - offset) <= 0.035, "expected +3.5 s at 1.25x, got \(match.offset)")
     }
+
+    @Test("Acoustic refinement measures the residual in the active segment and preserves cuts")
+    func narrowRefinement() throws {
+        let map = try #require(SongClipMap(segments: [
+            .init(video: 1.02, song: 0, duration: 30),
+            .init(video: 40, song: 30, duration: 60)
+        ]))
+        let pcm = makeMusic(seconds: 8, seed: 177)
+        let song = HeldSound(start: 40, sampleRate: Self.sampleRate, samples: pcm)
+        // At song time 40 the site map predicts video time 50.
+        let clip = HeldSound(start: 48, sampleRate: Self.sampleRate, samples: makeClip(
+            from: pcm, offset: 2.346, clipDuration: 12, distortClip: false
+        ))
+        let refined = try #require(AudioClipAligner.refine(map, song: song, clip: clip))
+        #expect(refined.isVerified && refined.segments.count == 2)
+        #expect(abs(refined.videoPosition(song: 1) - 2.366) < 0.001)
+        #expect(abs(refined.videoPosition(song: 40) - 50.346) < 0.001)
+        #expect(refined.sharedEndSong == map.sharedEndSong)
+        #expect(AudioClipAligner.refine(refined, song: song, clip: clip) == nil)
+        #expect(map.shifted(by: 0.08) == nil && map.shifted(by: -2.001) == nil)
+        #expect(map.shifted(by: -2)?.videoPosition(song: 40) == 48)
+        let crossesCut = HeldSound(start: 26, sampleRate: Self.sampleRate, samples: pcm)
+        #expect(AudioClipAligner.refine(map, song: crossesCut, clip: clip) == nil)
+    }
 }

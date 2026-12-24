@@ -52,13 +52,13 @@ public enum VideoSync {
         return .mediaRemote
     }
 
-    /// Clamps a decoder micro-slew rate safely within ±12% of the song's nominal
+    /// Clamps a decoder slew to ±12% (±16% during seek backoff) of the song's nominal
     /// rate and within valid HTMLMediaElement bounds (`0.25...4.0`).
-    public static func clampedPlaybackRate(_ desired: Double, nominal: Double) -> Double {
+    public static func clampedPlaybackRate(_ desired: Double, nominal: Double, catchingUp: Bool = false) -> Double {
         let base = nominal.isFinite && nominal > 0 ? min(4.0, max(0.25, nominal)) : 1.0
         guard desired.isFinite, desired > 0 else { return base }
-        let low = max(0.25, base * 0.88)
-        let high = min(4.0, base * 1.12)
+        let low = max(0.25, base * (catchingUp ? 0.84 : 0.88))
+        let high = min(4.0, base * (catchingUp ? 1.16 : 1.12))
         return min(high, max(low, desired))
     }
 
@@ -124,7 +124,7 @@ public enum VideoSync {
                 }
                 return .none
             case .setRate(let desired):
-                let clamped = VideoSync.clampedPlaybackRate(desired, nominal: base)
+                let clamped = VideoSync.clampedPlaybackRate(desired, nominal: base, catchingUp: true)
                 appliedRate = abs(clamped - base) <= 0.001 ? nil : clamped
                 return .setRate(clamped)
             case .seek(let position):
@@ -141,6 +141,7 @@ public enum VideoSync {
         private struct Landing: Sendable {
             let target: Double
             let rate: Double
+            let position: Double
             let fromDistance: Double
             let fromDiscontinuity: Bool
         }
@@ -149,7 +150,10 @@ public enum VideoSync {
         private var lastCorrection: Date?
         private var attempts = 0
         private var settledSince: Date?
-        private var lead = 0.18
+        public private(set) var lead = 0.25
+        private var failedLandings = 0
+        /// An unresponsive decoder needs a fresh hidden cue, not more visible seeks.
+        public private(set) var needsReacquisition = false
         private var landing: Landing?
         private var appliedRate: Double?
         private var lastObservation: Date?
@@ -187,7 +191,7 @@ public enum VideoSync {
             let error = time - target
             let distance = abs(error)
             let coarse = source == .mediaRemote
-            let deadband = coarse ? 0.14 : 0.06
+            let deadband = coarse ? 0.12 : 0.05
             let hardSeekThreshold = coarse ? 0.45 : 0.35
             let rapidSettleThreshold = coarse ? 0.22 : 0.14
             if lastObservation == nil {
@@ -200,6 +204,8 @@ public enum VideoSync {
             lastObservation = now
             if discontinuity {
                 attempts = 0
+                failedLandings = 0
+                needsReacquisition = false
                 landing = nil
                 lastCorrection = nil
                 rapidSettleUntil = now.addingTimeInterval(2.5)
@@ -208,16 +214,27 @@ public enum VideoSync {
             var postSeekRapidSnap = false
             if let landing, let lastCorrection {
                 let age = now.timeIntervalSince(lastCorrection)
-                guard age >= 0.45 else { return .none }
+                // A fresh frame can still be the pre-seek frame. Keep large
+                // residuals moving while waiting for a reliable latency sample.
+                guard age >= 0.45 else {
+                    if distance >= hardSeekThreshold {
+                        return slew(error: error, rate: rate, catchingUp: distance > 0.35)
+                    }
+                    return restoreRate(rate)
+                }
                 self.landing = nil
-                if age < 1.5, rate == landing.rate, distance < 0.75 {
-                    let targetDrift = abs(target - landing.target - age * rate)
-                    if !coarse, targetDrift < 0.08 {
-                        lead = min(0.60, max(0, lead - error / rate))
-                    } else if coarse, targetDrift < 0.25, distance > 0.10 {
-                        // Bounded damped calibration so MediaRemote never stays
-                        // stuck ahead or behind after a landing overshoot.
-                        lead = min(0.45, max(0, lead - (error / rate) * 0.6))
+                // Subtract media played since the actual command from wall time.
+                // An intervening song seek, stale reply or ignored command teaches nothing.
+                let targetDrift = abs(target - landing.target - age * rate)
+                if age <= 4, rate == landing.rate, targetDrift < (coarse ? 0.25 : 0.08) {
+                    if distance > 2.5, distance >= landing.fromDistance - 0.10 {
+                        failedLandings += 1
+                        needsReacquisition = failedLandings >= 2
+                    } else {
+                        failedLandings = 0
+                        let latency = age - (time - landing.position) / rate
+                        let limit = coarse ? 1.2 : 1.8
+                        lead = min(limit, max(0, lead + (latency - lead) * (coarse ? 0.6 : 0.75)))
                     }
                 }
                 let wasBigSeek = landing.fromDiscontinuity || landing.fromDistance + 1e-9 >= hardSeekThreshold
@@ -232,25 +249,34 @@ public enum VideoSync {
             }
             if distance <= deadband + 1e-9 {
                 drift = nil
+                failedLandings = 0
+                needsReacquisition = false
                 if settledSince == nil { settledSince = now }
                 if let settledSince, now.timeIntervalSince(settledSince) >= 1 { attempts = 0 }
                 return restoreRate(rate)
             }
             settledSince = nil
             if discontinuity || postSeekRapidSnap || distance + 1e-9 >= hardSeekThreshold {
-                drift = nil
-                guard attempts < 3 else { return restoreRate(rate) }
-                if !postSeekRapidSnap,
-                   let lastCorrection, now.timeIntervalSince(lastCorrection) < (attempts == 1 ? 2 : 6) {
-                    return restoreRate(rate)
+                let age = lastCorrection.map { now.timeIntervalSince($0) } ?? .infinity
+                // Refill one slot after a quiet interval even if the decoder never
+                // reached the deadband. Sustained good lock refills all slots above.
+                if attempts >= 3, age >= 12 { attempts = 2 }
+                let cooldown: TimeInterval = attempts == 0 ? 0 : (attempts == 1 ? 2 : 6)
+                if attempts < 3, postSeekRapidSnap || age >= cooldown {
+                    drift = nil
+                    if postSeekRapidSnap { rapidSnapped = true }
+                    lastCorrection = now
+                    attempts += 1
+                    let wanted = target + min(lead, coarse ? 1.2 : 1.8) * rate
+                    let position = duration.map { min(wanted, $0 - 0.1) } ?? wanted
+                    landing = Landing(target: target, rate: rate, position: position, fromDistance: distance, fromDiscontinuity: discontinuity)
+                    appliedRate = nil
+                    return .seek(position)
                 }
-                if postSeekRapidSnap { rapidSnapped = true }
-                lastCorrection = now
-                attempts += 1
-                landing = Landing(target: target, rate: rate, fromDistance: distance, fromDiscontinuity: discontinuity)
-                appliedRate = nil
-                let position = target + lead * rate
-                return .seek(duration.map { min(position, $0 - 0.1) } ?? position)
+                // Backoff only limits seeks. Keep converging through the
+                // threshold into ordinary proportional control.
+                if drift?.positive != (error > 0) { drift = (error > 0, now) }
+                return slew(error: error, rate: rate, catchingUp: distance > 0.35)
             }
             // Count elapsed time, not callbacks. Coarse clocks must agree
             // across more than one MediaRemote reporting interval.
@@ -259,7 +285,13 @@ public enum VideoSync {
                 return restoreRate(rate)
             }
             guard let drift, now.timeIntervalSince(drift.since) + 1e-9 >= (coarse ? 0.55 : 0.25) else { return .none }
-            let desired = rate * (1 - min(0.12, max(-0.12, error / 1.8)))
+            return slew(error: error, rate: rate, catchingUp: false)
+        }
+
+        private mutating func slew(error: Double, rate: Double, catchingUp: Bool) -> Action {
+            let desired = VideoSync.clampedPlaybackRate(
+                rate * (1 - min(0.16, max(-0.16, error / 1.55))), nominal: rate, catchingUp: catchingUp
+            )
             if let appliedRate, abs(desired - appliedRate) < 0.005 { return .none }
             appliedRate = desired
             return .setRate(desired)
@@ -270,6 +302,27 @@ public enum VideoSync {
             appliedRate = nil
             return .setRate(rate)
         }
+    }
+
+    /// Keep an ended native decoder paused across refreshes until a real seek.
+    public struct NativePlayback: Sendable {
+        public var loops: Bool
+        public var wantsPlaying = false
+        public private(set) var holdingEnd = false
+        public var shouldPlay: Bool { wantsPlaying && !holdingEnd }
+        public init(loops: Bool = true) { self.loops = loops }
+
+        public mutating func reachedEnd() -> Bool {
+            holdingEnd = !loops
+            return loops
+        }
+
+        public mutating func didSeek() { holdingEnd = false }
+    }
+
+    public static func audibleSong(_ snapshot: NowPlayingSnapshot, at now: Date, delay: TimeInterval) -> TimeInterval {
+        let rate = snapshot.playbackRate
+        return max(0, snapshot.elapsed(at: now) - max(0, delay) * (rate.isFinite && rate > 0 ? rate : 0))
     }
 
     /// Refreshes can be closer together than a timer tick. Repeated
@@ -330,5 +383,146 @@ public enum VideoSync {
         }
         guard abs(videoPosition - target) > tolerance else { return nil }
         return min(target + max(0, lead), last)
+    }
+}
+
+public enum PrimeOutcome: Equatable, Sendable {
+    case locked(errorMs: Int)
+    case retryable
+    case unavailable
+    case cancelled
+}
+
+extension VideoSync {
+    /// Hidden decoder control. All timestamps are seconds since the start
+    /// of this attempt on a monotonic clock. The target is re-read on every
+    /// sample so a seek, rate change or new segment cannot release a stale cue.
+    public struct Priming: Sendable {
+        public enum Step: Equatable, Sendable {
+            case wait
+            case cue(Double)
+            case pause
+            case play
+            case rate(Double)
+            case finish(PrimeOutcome)
+        }
+
+        private enum Phase: Sendable {
+            case waiting
+            case seeking(at: Double, position: Double, serial: Int)
+            case holding
+            case following
+        }
+
+        private var phase = Phase.waiting
+        private var seeks = 0
+        private var released: (at: Double, position: Double)?
+        private var previous: (at: Double, frame: YouTubeEmbed.Frame)?
+        private var tightSince: Double?
+        private var nearSince: Double?
+        public private(set) var playStartLead: Double
+
+        public init(playStartLead: Double = 0.05) {
+            self.playStartLead = playStartLead
+        }
+
+        public mutating func step(
+            at now: Double, frame: YouTubeEmbed.Frame?, target: Double?, rate: Double, source: ClockSource,
+            buffering: Bool = false, canSeek: Bool = true
+        ) -> Step {
+            let expired = now >= 4
+            guard let target, target.isFinite, target >= 0, rate.isFinite, rate > 0,
+                  let frame, frame.time.isFinite, frame.time >= 0 else {
+                resetEvidence()
+                return expired ? .finish(.unavailable) : .wait
+            }
+            let error = frame.time - target
+            let tolerance = source == .bridge ? 0.06 : 0.12
+            let ready = !buffering && !frame.seeking && frame.readyState >= 3 && frame.bufferedAhead >= 0.05
+            if !ready || frame.paused { resetEvidence() }
+            if case .following = phase, ready, !frame.paused {
+                if let release = released, frame.mediaTime > release.position {
+                    let delay = now - release.at - (frame.time - release.position) / rate
+                    playStartLead = 0.6 * playStartLead + 0.4 * min(0.25, max(0, delay))
+                    released = nil
+                }
+                if let last = previous {
+                    let advanced = frame.mediaTime > last.frame.mediaTime && frame.seekSerial == last.frame.seekSerial
+                        && (frame.presented.map { $0 > (last.frame.presented ?? -1) } ?? true)
+                    if !advanced {
+                        // Polling may be faster than frame delivery. Duplicates
+                        // never count as evidence and cannot pass the deadline.
+                        if frame.mediaTime < last.frame.mediaTime || frame.seekSerial != last.frame.seekSerial
+                            || now - last.at > 0.15 { resetEvidence() }
+                        return expired ? .finish(.retryable) : .wait
+                    }
+                    if now - last.at > 0.20 { resetEvidence() }
+                }
+                previous = (now, frame)
+                tightSince = abs(error) <= tolerance ? tightSince ?? now : nil
+                nearSince = abs(error) <= 0.25 ? nearSince ?? now : nil
+                if now - (tightSince ?? now) >= 0.12 || (expired && now - (nearSince ?? now) >= 0.12) {
+                    return .finish(.locked(errorMs: Int((error * 1000).rounded())))
+                }
+            }
+            guard !expired else { return .finish(.retryable) }
+            guard ready else { return .wait }
+
+            switch phase {
+            case .waiting:
+                if canSeek { return cue(target + rate, at: now, serial: frame.seekSerial) }
+                phase = .following
+            case .seeking(let sent, let position, let serial):
+                // The iframe API queues seekTo. Ignore pre-command samples.
+                guard frame.seekSerial != serial || now - sent >= 0.25 else { return .wait }
+                if canSeek, seeks < 3 {
+                    if error < -0.25 {
+                        let latency = now - sent
+                        let snap = max(0, position - frame.time)
+                        return cue(target + min(2.5 * rate, (0.75 + latency) * rate + snap), at: now, serial: frame.seekSerial)
+                    }
+                    if error > 2.5 {
+                        return cue(target + rate, at: now, serial: frame.seekSerial)
+                    }
+                }
+                phase = .following
+            case .holding:
+                if canSeek, seeks < 3, error > 2.5 || error < -0.5 {
+                    return cue(target + rate, at: now, serial: frame.seekSerial)
+                }
+                if error > playStartLead * rate, frame.paused { return .wait }
+                phase = .following
+                released = (now, frame.mediaTime)
+                return .play
+            case .following:
+                // Capture may have finished or a map may have changed since
+                // the first sample. Large jumps need a fresh hidden cue.
+                if canSeek, seeks < 3, abs(error) > 2.5 {
+                    return cue(target + rate, at: now, serial: frame.seekSerial)
+                }
+            }
+            if error > tolerance, error <= 2.5, released == nil {
+                phase = .holding
+                resetEvidence()
+                return .pause
+            }
+            if frame.paused { return .play }
+            let desired = min(4, max(0.25, rate * (1 + min(0.35, max(0, -error * 2)))))
+            return abs(frame.rate - desired) > 0.01 ? .rate(desired) : .wait
+        }
+
+        private mutating func cue(_ position: Double, at now: Double, serial: Int) -> Step {
+            seeks += 1
+            released = nil
+            phase = .seeking(at: now, position: position, serial: serial)
+            resetEvidence()
+            return .cue(position)
+        }
+
+        private mutating func resetEvidence() {
+            previous = nil
+            tightSince = nil
+            nearSince = nil
+        }
     }
 }

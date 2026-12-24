@@ -41,6 +41,8 @@ final class YouTubeMediaView: WallpaperMediaView {
     private(set) var sampledRate: Double?
     private var lastSentRate: (rate: Double, at: ContinuousClock.Instant)?
     var corrections: Int { clockDriver.corrections }
+    var needsReacquisition: Bool { clockDriver.tracking.needsReacquisition }
+    private var playStartLead = 0.05
     private var clockDriver = VideoSync.ClockDriver()
     private var lastPlayerState: YouTubeEmbed.PlayerState?
     private var isVideoElementBuffering = false
@@ -480,7 +482,7 @@ final class YouTubeMediaView: WallpaperMediaView {
     override func seek(to seconds: TimeInterval) {
         guard seconds.isFinite else { return }
         start = max(0, seconds)
-        run("window.ahenk && window.ahenk.seek(\(String(format: "%.2f", start)))")
+        run("window.ahenk && window.ahenk.seek(\(String(format: "%.4f", start)))")
     }
 
     override func setLoops(_ loops: Bool) {
@@ -489,6 +491,7 @@ final class YouTubeMediaView: WallpaperMediaView {
         if loops {
             clockDriver.reset(restoringRate: 1)
             setPlaybackRate(1, nominal: 1)
+            if wantsPlaying { run("window.ahenk && window.ahenk.play()") }
         }
         run("window.ahenk && window.ahenk.setLoops(\(loops ? "true" : "false"))")
     }
@@ -569,74 +572,94 @@ final class YouTubeMediaView: WallpaperMediaView {
         }
     }
 
-    /// Align the first decoded frames while the previous picture is
-    /// still on screen. A slow network or missing audio never blocks
-    /// presentation indefinitely. Nil means the map is still pending or
-    /// the track session is no longer live.
-    func primeClock(_ target: () -> (position: Double, rate: Double, source: VideoSync.ClockSource)?) async {
-        let began = ContinuousClock.now
-        var aligned = 0
-        var snappedInitial = false
-        var snappedSecond = false
-        var firstSnapAt: ContinuousClock.Instant?
-        while isLoaded, wantsPlaying, !loops, !Task.isCancelled {
-            let budget: Duration = snappedInitial ? .milliseconds(1500) : .milliseconds(1050)
-            if began.duration(to: .now) >= budget { return }
-            if target() == nil {
-                if began.duration(to: .now) >= .milliseconds(700) { return }
-                try? await Task.sleep(for: .milliseconds(25))
-                continue
-            }
-            let time: Double? = await withCheckedContinuation { continuation in
-                position { value, _ in continuation.resume(returning: value) }
-            }
-            guard isLoaded, wantsPlaying, !loops, !Task.isCancelled, let current = target() else { return }
-            if let time, sampledRate != nil {
-                let error = abs(time - current.position)
-                let needsInitialSnap = !snappedInitial && error > 0.15
-                if needsInitialSnap { snappedInitial = true }
-                let command = follow(
-                    time: time, target: current.position, duration: lastDuration,
-                    rate: current.rate, now: Date(), source: current.source,
-                    buffering: isBuffering, discontinuity: needsInitialSnap
-                )
-                var didSeek = false
-                if case .seek = command {
-                    didSeek = true
-                    if firstSnapAt == nil {
-                        firstSnapAt = .now
-                        snappedInitial = true
-                    } else {
-                        snappedSecond = true
-                    }
-                } else if snappedInitial, !snappedSecond, !isBuffering,
-                          let snapAt = firstSnapAt, snapAt.duration(to: .now) >= .milliseconds(450),
-                          error > 0.14 {
-                    snappedSecond = true
-                    let retry = follow(
-                        time: time, target: current.position, duration: lastDuration,
-                        rate: current.rate, now: Date(), source: current.source,
-                        buffering: false, discontinuity: true
-                    )
-                    if case .seek = retry { didSeek = true }
+    /// The iframe API's cached clock cannot prove a frame was presented.
+    /// Bound each read as well as the overall attempt in case WebKit hangs.
+    private func directFrame() async -> YouTubeEmbed.Frame? {
+        guard let webView, let videoFrame else { return nil }
+        return await withCheckedContinuation { continuation in
+            var pending: CheckedContinuation<YouTubeEmbed.Frame?, Never>? = continuation
+            webView.evaluateJavaScript(YouTubeEmbed.frameProbe, in: videoFrame, in: .page) { [weak self] result in
+                guard let reply = pending else { return }
+                pending = nil
+                guard self?.videoFrame === videoFrame, case .success(let value) = result,
+                      let status = value as? [String: Any] else {
+                    reply.resume(returning: nil)
+                    return
                 }
-                let settleTolerance = current.source == .mediaRemote ? 0.12 : 0.06
-                aligned = (!didSeek && error <= settleTolerance) ? aligned + 1 : 0
-                if aligned >= 2 { return }
-            } else if let time, !snappedInitial, abs(time - current.position) > 0.5 {
-                snappedInitial = true
-                firstSnapAt = .now
-                seek(to: current.position)
-                aligned = 0
-            } else {
-                aligned = 0
+                reply.resume(returning: YouTubeEmbed.Frame(status: status, now: Date()))
             }
-            try? await Task.sleep(for: .milliseconds(40))
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                pending?.resume(returning: nil)
+                pending = nil
+            }
         }
     }
 
-    /// Convenience overload defaulting to `.bridge` clock precision.
-    func primeClock(_ target: () -> (position: Double, rate: Double)?) async {
+    private func controlElement(_ command: String) {
+        guard let videoFrame else { return }
+        let script = "(() => { const v = window.ahenkVideo; if (v && v.isConnected) { \(command) } })()"
+        webView?.evaluateJavaScript(script, in: videoFrame, in: .page, completionHandler: nil)
+    }
+
+    @discardableResult
+    func primeClock(canSeek: () -> Bool = { true }, _ target: () -> (position: Double, rate: Double, source: VideoSync.ClockSource)?) async -> PrimeOutcome {
+        let began = ContinuousClock.now
+        var prime = VideoSync.Priming(playStartLead: playStartLead)
+        var nominal = clockDriver.nominalRate
+        var generation = syncGeneration
+        defer {
+            playStartLead = prime.playStartLead
+            if wantsPlaying, !loops, !Task.isCancelled {
+                track(rate: nominal)
+            }
+        }
+        while isLoaded, wantsPlaying, !loops, !hasFailed, !Task.isCancelled {
+            let frame = await directFrame()
+            guard isLoaded, wantsPlaying, !loops, !hasFailed, !Task.isCancelled else { break }
+            if generation != syncGeneration {
+                // A verified map superseded a guess during this attempt.
+                // Discard the old samples without extending the deadline.
+                generation = syncGeneration
+                prime = VideoSync.Priming(playStartLead: prime.playStartLead)
+            }
+            let current = target()
+            let elapsed = began.duration(to: .now).components
+            let seconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+            if let frame { sampledRate = frame.rate }
+            if let rate = current?.rate, rate.isFinite, rate > 0 { nominal = min(4, max(0.25, rate)) }
+            let step = prime.step(
+                at: seconds, frame: frame, target: current?.position, rate: nominal,
+                source: current?.source ?? .bridge, buffering: lastPlayerState == .buffering, canSeek: canSeek()
+            )
+            switch step {
+            case .wait: break
+            case .cue(let position):
+                track(rate: nominal)
+                seek(to: position)
+            case .pause:
+                controlElement("v.pause();")
+            case .play:
+                controlElement("v.playbackRate = \(nominal); v.play().catch(() => {});")
+            case .rate(let rate):
+                controlElement("v.playbackRate = \(rate);")
+            case .finish(let outcome):
+                if case .locked(let errorMs) = outcome {
+                    super.resetSync()
+                    lastSentRate = nil
+                    clockDriver.reset(restoringRate: nominal)
+                    Self.log.info("Verified video reveal error \(errorMs) ms")
+                } else {
+                    controlElement("v.play().catch(() => {});")
+                }
+                return outcome
+            }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        return .cancelled
+    }
+
+    @discardableResult
+    func primeClock(_ target: () -> (position: Double, rate: Double)?) async -> PrimeOutcome {
         await primeClock { target().map { ($0.position, $0.rate, .bridge) } }
     }
 
@@ -660,7 +683,7 @@ final class YouTubeMediaView: WallpaperMediaView {
         case .none:
             break
         case .setRate(let desired):
-            setPlaybackRate(desired, nominal: rate)
+            setPlaybackRate(desired, nominal: rate, catchingUp: true)
         case .seek(let position, let resetRate):
             setPlaybackRate(resetRate, nominal: rate)
             let driftMs = (time != nil && target != nil) ? Int(((time! - target!) * 1000).rounded()) : 0
@@ -670,11 +693,11 @@ final class YouTubeMediaView: WallpaperMediaView {
         return command
     }
 
-    /// Clamps playback rate safely around `nominal` (within ±12%) and applies
+    /// Clamps playback rate safely around `nominal` and applies
     /// it only to the muted wallpaper video element.
-    func setPlaybackRate(_ rate: Double, nominal: Double) {
+    func setPlaybackRate(_ rate: Double, nominal: Double, catchingUp: Bool = false) {
         guard let videoFrame, rate.isFinite, rate > 0 else { return }
-        let clamped = VideoSync.clampedPlaybackRate(rate, nominal: nominal)
+        let clamped = VideoSync.clampedPlaybackRate(rate, nominal: nominal, catchingUp: catchingUp)
         let now = ContinuousClock.now
         if let lastSentRate, abs(clamped - lastSentRate.rate) <= 0.002,
            lastSentRate.at.duration(to: now) < .milliseconds(200),

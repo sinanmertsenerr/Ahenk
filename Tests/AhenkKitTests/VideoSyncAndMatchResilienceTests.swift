@@ -75,11 +75,11 @@ struct VideoSyncAndMatchResilienceTests {
         }
         #expect(slewSeeks == 0, "minor drift must converge via micro-slew without hard seeks")
         #expect(slewAdjustments > 0, "minor drift should trigger bounded micro-slew")
-        #expect(abs(videoPos - (10.0 + 59.75)) <= 0.06, "micro-slew should converge inside 60 ms deadband")
+        #expect(abs(videoPos - (10.0 + 59.75)) <= 0.06, "micro-slew should converge inside 50 ms deadband")
         #expect(appliedRate == 1.0, "nominal rate should be restored once inside deadband")
 
         // 3. MediaRemote clock (-270 ms / +236 ms) never hard-seeks over 60 s (bounded micro-slew only),
-        //    and jitter inside MediaRemote's 140 ms deadband stays completely silent (0 seeks, 0 rate changes).
+        //    and jitter inside MediaRemote's 120 ms deadband stays completely silent (0 seeks, 0 rate changes).
         var mrOsc = VideoSync.Tracking()
         var mrOscSeeks = 0
         for step in 0..<(60 * 4) {
@@ -106,7 +106,7 @@ struct VideoSyncAndMatchResilienceTests {
                 time: target + error, target: target, duration: 210, rate: 1.0,
                 now: start.addingTimeInterval(elapsed), source: .mediaRemote
             )
-            #expect(action == .none, "MediaRemote jitter inside 140 ms deadband must remain quiet")
+            #expect(action == .none, "MediaRemote jitter inside 120 ms deadband must remain quiet")
         }
     }
 
@@ -114,8 +114,8 @@ struct VideoSyncAndMatchResilienceTests {
     func fastLockOnFrom44SecondOffsetSettlesWithoutOvershoot() {
         let t0 = Date(timeIntervalSinceReferenceDate: 900_000_000)
 
-        // 1. Fast Apple Silicon decoder (~160 ms seek latency) on both bridge and MediaRemote:
-        //    initial lead = 0.18 lands within 20 ms immediately (never +300 ms ahead!).
+        // 1. Fast Apple Silicon decoder (~210 ms seek latency) on both bridge and MediaRemote:
+        //    initial lead = 0.25 lands within 40 ms immediately (never +300 ms ahead!).
         for source in [VideoSync.ClockSource.bridge, .mediaRemote] {
             var tracker = VideoSync.Tracking()
             guard case .seek(let firstTarget) = tracker.action(
@@ -124,13 +124,13 @@ struct VideoSyncAndMatchResilienceTests {
                 Issue.record("expected initial seek from 44 s offset on \(source)")
                 return
             }
-            #expect(abs(firstTarget - 44.18) < 0.001, "initial lead must be 0.18 s, not 0.42 s")
+            #expect(abs(firstTarget - 44.25) < 0.001)
 
             // Buffering frames while seeking must NOT wipe landing state.
             #expect(tracker.action(time: nil, target: 44.10, duration: 210, rate: 1.0, now: t0 + 0.10, source: source, buffering: true) == .none)
 
-            // Decoder completes seek in 160 ms -> video is at firstTarget at t0 + 0.16, so at t0 + 0.50 it is at 44.52.
-            let landedVideo = firstTarget + (0.50 - 0.16)
+            // Decoder completes seek in 210 ms, leaving 40 ms residual.
+            let landedVideo = firstTarget + (0.50 - 0.21)
             let songTarget = 44.50
             #expect(abs(landedVideo - songTarget) < 0.08, "must settle within < 80 ms without +300 ms overshoot")
             let followUp = tracker.action(time: landedVideo, target: songTarget, duration: 210, rate: 1.0, now: t0 + 0.50, source: source)
@@ -154,8 +154,8 @@ struct VideoSyncAndMatchResilienceTests {
             Issue.record("expected immediate post-seek rapid snap for 300 ms residual on bridge")
             return
         }
-        // Calibrated lead = 0.18 - (-0.30) = 0.48 -> polish seeks to 44.50 + 0.48 = 44.98.
-        #expect(abs(polishPos - 44.98) < 0.001)
+        // Bridge EWMA adds 75% of the measured 300 ms residual.
+        #expect(abs(polishPos - 44.975) < 0.001)
 
         var mrOvershoot = VideoSync.Tracking()
         guard case .seek = mrOvershoot.action(
@@ -164,14 +164,14 @@ struct VideoSyncAndMatchResilienceTests {
             Issue.record("expected initial seek on MediaRemote")
             return
         }
-        // Landed 300 ms AHEAD at t + 0.50 -> calibrates MediaRemote lead down to 0.0 and snaps back immediately!
+        // Landed 300 ms AHEAD at t + 0.50 -> calibrates MediaRemote lead down to 0.07 and snaps back immediately!
         guard case .seek(let mrPolish) = mrOvershoot.action(
             time: 44.80, target: 44.50, duration: 210, rate: 1.0, now: t0 + 0.50, source: .mediaRemote
         ) else {
             Issue.record("expected immediate post-seek rapid snap for +300 ms overshoot on MediaRemote")
             return
         }
-        #expect(abs(mrPolish - 44.50) < 0.001, "calibrated MediaRemote lead must drop to 0 after +300 ms overshoot")
+        #expect(abs(mrPolish - 44.57) < 0.001)
     }
 
     @Test("A 450 ms error snaps immediately via seek on both bridge and MediaRemote clocks")
@@ -212,7 +212,7 @@ struct VideoSyncAndMatchResilienceTests {
     func smallSteadyStateDriftConvergesFastViaSlew() {
         let t0 = Date(timeIntervalSinceReferenceDate: 900_000_000)
 
-        // Bridge clock: -200 ms drift converges inside 60 ms deadband in <= 2.5 s with 0 seeks.
+        // Bridge clock: -200 ms drift converges inside 50 ms deadband in <= 2.5 s with 0 seeks.
         var bridge = VideoSync.Tracking()
         var videoPos = 30.0 - 0.200
         var rate = 1.0
@@ -238,7 +238,7 @@ struct VideoSyncAndMatchResilienceTests {
         #expect(seeks == 0)
         #expect(settledAt != nil && settledAt! <= 2.5, "200 ms bridge drift should converge within 2.5 s (actual: \(String(describing: settledAt)))")
 
-        // MediaRemote clock: +240 ms drift converges inside 140 ms deadband in <= 2.25 s with 0 seeks.
+        // MediaRemote clock: +240 ms drift converges inside 120 ms deadband in <= 2.25 s with 0 seeks.
         var mr = VideoSync.Tracking()
         var mrPos = 30.0 + 0.240
         var mrRate = 1.0
@@ -265,7 +265,7 @@ struct VideoSyncAndMatchResilienceTests {
         #expect(mrSettledAt != nil && mrSettledAt! <= 2.25, "240 ms MediaRemote drift should converge within 2.25 s (actual: \(String(describing: mrSettledAt)))")
     }
 
-    @Test("VideoSync requires known position, caps repeated unsuccessful seeks, and resets on discontinuity")
+    @Test("VideoSync requires known position, backs off repeated unsuccessful seeks, and resets on discontinuity")
     func videoSyncGuardsAndBackoff() {
         let t0 = Date(timeIntervalSinceReferenceDate: 900_000_000)
         var tracker = VideoSync.Tracking()
@@ -275,28 +275,84 @@ struct VideoSyncAndMatchResilienceTests {
         #expect(tracker.action(time: 10, target: nil, duration: 200, rate: 1, now: t0) == .none)
         #expect(tracker.action(time: 10, target: 20, duration: 200, rate: 1, now: t0, buffering: true) == .none)
 
-        // Repeated unsuccessful large-drift seeks back off (2 s, then 6 s) and cap at 3 attempts.
+        // Repeated unsuccessful large-drift seeks back off (2 s, then 6 s) and switch to slewing.
         guard case .seek = tracker.action(time: 5, target: 20, duration: 200, rate: 1, now: t0) else {
             Issue.record("expected initial hard seek")
             return
         }
-        #expect(tracker.action(time: 5, target: 21, duration: 200, rate: 1, now: t0 + 1.0) == .none, "backoff before 2 s")
+        #expect(tracker.action(time: 5, target: 21, duration: 200, rate: 1, now: t0 + 1.0) == .setRate(1.16), "slew during 2 s backoff")
         guard case .seek = tracker.action(time: 5, target: 22, duration: 200, rate: 1, now: t0 + 2.0) else {
             Issue.record("expected second seek after 2 s backoff")
             return
         }
-        #expect(tracker.action(time: 5, target: 27, duration: 200, rate: 1, now: t0 + 7.0) == .none, "backoff before 6 s")
+        #expect(tracker.action(time: 5, target: 27, duration: 200, rate: 1, now: t0 + 7.0) == .setRate(1.16), "slew during 6 s backoff")
         guard case .seek = tracker.action(time: 5, target: 28, duration: 200, rate: 1, now: t0 + 8.0) else {
             Issue.record("expected third seek after 6 s backoff")
             return
         }
-        // Attempt cap reached: no fourth seek even long afterwards.
-        #expect(tracker.action(time: 5, target: 50, duration: 200, rate: 1, now: t0 + 30.0) == .none)
+        #expect(tracker.action(time: 5, target: 29, duration: 200, rate: 1, now: t0 + 9) == .setRate(1.16))
+        guard case .seek = tracker.action(time: 5, target: 50, duration: 200, rate: 1, now: t0 + 30) else {
+            Issue.record("seek budget must replenish without a lock")
+            return
+        }
         // Explicit discontinuity clears backoff/cap and seeks immediately.
         guard case .seek = tracker.action(time: 5, target: 80, duration: 200, rate: 1, now: t0 + 31.0, discontinuity: true) else {
             Issue.record("discontinuity should reset cap and allow immediate seek")
             return
         }
+    }
+
+    @Test("Trap House learns a 947 ms residual and slews through exhausted seek budget")
+    func trapHouse() {
+        let t0 = Date(timeIntervalSinceReferenceDate: 1234)
+        var driver = VideoSync.ClockDriver()
+        var rate = 1.0
+        func sample(_ elapsed: Double, _ error: Double) -> VideoSync.ClockDriver.Command {
+            let target = 15 + elapsed
+            return driver.step(time: target + error, target: target, duration: 200, rate: 1,
+                               sampledRate: rate, now: t0 + elapsed)
+        }
+        #expect(sample(0, -5.465) == .seek(position: 15.25, resetRate: 1))
+        guard case .seek(let position, _) = sample(1.2, -0.947) else {
+            Issue.record("expected a calibrated second cue")
+            return
+        }
+        #expect(abs(position - (16.2 + 0.25 + 0.947 * 0.75)) < 0.0001)
+        #expect(sample(2.8, -0.626) == .setRate(1.16))
+        rate = 1.16
+        guard case .seek = sample(7.3, -0.626) else {
+            Issue.record("expected third seek after cooldown")
+            return
+        }
+        rate = 1
+        var residual = -0.626
+        for tick in 0...32 {
+            switch sample(8.9 + Double(tick) * 0.25, residual) {
+            case .seek: Issue.record("exhausted budget must slew")
+            case .none: break
+            case .setRate(let next): rate = next
+            }
+            if tick == 0 { #expect(rate == 1.16) }
+            #expect((0.84...1.16).contains(rate))
+            residual += (rate - 1) * 0.25
+        }
+        #expect(abs(residual) <= 0.05 && rate == 1)
+        #expect(driver.corrections == 3)
+        guard case .seek = sample(17.2, -4) else { Issue.record("settling must restore seek budget"); return }
+    }
+
+    @Test("Repeated ignored seeks escalate, and a moved song cannot bias latency")
+    func ignoredSeeks() {
+        var tracker = VideoSync.Tracking()
+        let t0 = Date(timeIntervalSinceReferenceDate: 1234)
+        for t in [0.0, 0.5, 2, 2.5] {
+            _ = tracker.action(time: 5 + t, target: 20 + t, duration: 200, rate: 1, now: t0 + t)
+        }
+        #expect(tracker.needsReacquisition)
+        #expect(tracker.lead == 0.25)
+        _ = tracker.action(time: 10, target: 50, duration: 200, rate: 1, now: t0 + 3, discontinuity: true)
+        _ = tracker.action(time: 50, target: 53, duration: 200, rate: 1, now: t0 + 3.5)
+        #expect(!tracker.needsReacquisition && tracker.lead == 0.25)
     }
 
     @Test("RequestThrottle refunds cancelled reservations so rapid metadata refinement never exhausts budget")

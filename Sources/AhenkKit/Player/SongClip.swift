@@ -85,6 +85,19 @@ public enum SongClip {
         abs(shift.seconds) < smallestOffset ? 0 : shift.seconds
     }
 
+    /// Only provider timestamps for this recording are alignment evidence.
+    /// UI offsets (including manual nudges) belong to lyric presentation.
+    public static func alignmentLines(
+        _ lyrics: SyncedLyrics, query: LyricsQuery, authority: LyricsTimingAuthority, track: Track
+    ) -> [LyricLine] {
+        guard authority != .unverified, !TrackMatching.normalized(query.artist).isEmpty,
+              !TrackMatching.editionTitle(query.title).isEmpty,
+              WallpaperSongStore.songKey(title: query.title, artist: query.artist)
+                == WallpaperSongStore.songKey(title: track.title, artist: track.artist)
+        else { return [] }
+        return lyrics.lines
+    }
+
     /// A clip that is only heard (the live check) is asked for at no more than 480p.
     public static let hearingPlan = WallpaperPowerPlan(quality: .full, reason: .normal, maximumVideoSide: 854, peakBitRate: 0, animationFrameRate: 30)
 
@@ -114,15 +127,22 @@ public struct SongClipMap: Codable, Equatable, Sendable {
     public enum Confidence: String, Codable, Sendable {
         /// Keep artwork up while aligning, subject to the caller's deadline.
         case pending
-        /// A plausible starting position that may be shown while aligning.
+        /// A plausible starting position subject to a short pairing grace period.
         case provisional
         case verified
     }
 
     public private(set) var confidence: Confidence
     public var isVerified: Bool { confidence == .verified }
-    public var needsDelayedReveal: Bool { confidence == .pending }
+    public var needsDelayedReveal: Bool { !isVerified }
     public var segments: [Segment]
+
+    /// Word matches can guide the hidden player but cannot verify a recording.
+    public var provisional: Self {
+        var copy = self
+        copy.confidence = .provisional
+        return copy
+    }
 
     /// The song runs through the clip from `offset` seconds into it.
     /// `sharedSeconds` is how much of the two actually overlaps (as far as
@@ -247,6 +267,22 @@ public struct SongClipMap: Codable, Equatable, Sendable {
         return position
     }
 
+    /// Shift every segment by the same measured residual, preserving cuts.
+    /// A negative correction may trim the start of the first shared stretch.
+    func shifted(by residual: Double) -> SongClipMap? {
+        guard isVerified, residual.isFinite, abs(residual) > 0.08 + 1e-9, abs(residual) <= 2 else { return nil }
+        var moved = segments
+        for index in moved.indices {
+            let start = moved[index].video + residual
+            let trim = max(0, -start)
+            guard trim < moved[index].duration else { return nil }
+            moved[index].video = max(0, start)
+            moved[index].song += trim
+            moved[index].duration -= trim
+        }
+        return SongClipMap(segments: moved)
+    }
+
     /// Where the last shared stretch ends in the song, when it is known.
     public var sharedEndSong: TimeInterval? {
         guard let last = segments.last, last.duration < Self.unknownSharedSeconds else { return nil }
@@ -287,7 +323,7 @@ public struct SongClipMaps: Sendable {
     static func key(videoID: String, track: Track) -> String {
         let recording = SongClip.recordingID(track) ?? ""
         let song = WallpaperSongStore.songKey(title: track.title, artist: track.artist)
-        return "clip-map:v4:\(recording)|\(videoID)|\(song)|\(track.duration.rounded())"
+        return "clip-map:v5:\(recording)|\(videoID)|\(song)|\(track.duration.rounded())"
     }
 
     public func known(videoID: String, track: Track) -> Known? {

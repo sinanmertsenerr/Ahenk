@@ -318,6 +318,20 @@ struct MotionArtworkTests {
 
 @Suite("Wallpaper: following the song")
 struct VideoSyncTests {
+    @Test("Shared native decoder holds its final frame through refresh until a seek")
+    func nativeEnd() {
+        var playback = VideoSync.NativePlayback(loops: false)
+        playback.wantsPlaying = true
+        #expect(playback.reachedEnd() == false)
+        playback.wantsPlaying = false
+        playback.wantsPlaying = true
+        #expect(playback.holdingEnd && !playback.shouldPlay)
+        playback.didSeek()
+        #expect(playback.shouldPlay)
+        playback.loops = true
+        #expect(playback.reachedEnd() && playback.shouldPlay)
+    }
+
     @Test("The decoder follows sustained drift, ignores jitter and limits repeated seeks")
     func tracking() {
         var clock = VideoSync.Tracking()
@@ -337,7 +351,7 @@ struct VideoSyncTests {
         #expect(correction(0.12, at: 2.0) == nil)
         #expect(correction(0.12, at: 2.5) == nil)
         #expect(correction(0.01, at: 2.75) == nil)
-        #expect(correction(-8.2, at: 3) == 20.18)
+        #expect(correction(-8.2, at: 3) == 20.25)
     }
 
     @Test("A frame of drift after startup does not trigger a visible seek")
@@ -361,15 +375,15 @@ struct VideoSyncTests {
         func seek(_ time: Double, _ target: Double, _ age: Double) -> Double? {
             clock.correction(time: time, target: target, duration: 199, rate: 1, now: now.addingTimeInterval(age))
         }
-        #expect(seek(8, 10, 0) == 10.18)
+        #expect(seek(8, 10, 0) == 10.25)
         #expect(seek(10.18, 10.25, 0.25) == nil)
-        // The first seek landed 120 ms ahead. Allow 60 ms next time.
+        // The first seek landed 120 ms ahead. The EWMA keeps 160 ms next time.
         #expect(seek(10.87, 10.75, 0.75) == nil)
         #expect(seek(11.12, 11, 1) == nil)
         var learned = clock
         let next = learned.action(time: 11.12, target: 30, duration: 199, rate: 1, now: now.addingTimeInterval(1), discontinuity: true)
         guard case .seek(let position) = next else { Issue.record("expected a seek"); return }
-        #expect(abs(position - 30.06) < 0.001)
+        #expect(abs(position - 30.16) < 0.001)
         #expect(seek(11.75, 11.75, 1.75) == nil)
         #expect(seek(12, 198.88, 2) == 198.9)
     }

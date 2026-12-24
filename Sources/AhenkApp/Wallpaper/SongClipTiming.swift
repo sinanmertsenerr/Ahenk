@@ -7,8 +7,7 @@ import Foundation
 ///    extension (`BridgePlaybackRouter.clipResult`, exact, about a second).
 /// 2. The clip's own captions AND incremental audio correlation racing in
 ///    parallel so neither blocks the other:
-///    - Captions: read against the song's timed lyrics (wins immediately if
-///      ready before audio).
+///    - Captions: read against the song's timed lyrics (provisional).
 ///    - Bridge PCM (`BrowserBridgeServer.heldSoundResult`) or process-tap
 ///      system audio correlated incrementally from `AudioClipAligner.minimumOverlapSeconds`
 ///      (4 s) upward, adapted to mid-song starts and long cinematic intros.
@@ -84,11 +83,15 @@ final class SongClipTiming {
     /// YouTube Music's own pairing of the clip with its song, distinguishing
     /// transient transport/capability failures from genuine `.noPairing` so
     /// late `.clip` capability or reconnects can trigger a bounded retry.
-    func askResult(track: Track, videoID: String, videoDuration: TimeInterval? = nil) async -> ClipPairingOutcome {
+    func askResult(
+        track: Track, videoID: String, videoDuration: TimeInterval? = nil,
+        liveTrack: @MainActor () -> Track? = { nil }
+    ) async -> ClipPairingOutcome {
         guard let bridge else { return .transient(.disconnected) }
         let started = Date()
         let result = await bridge.clipResult(ofVideo: videoID)
         guard !Task.isCancelled else { return .transient(.timedOut) }
+        let track = liveTrack() ?? track
         let outcome = ClipPairingOutcome.resolve(result, track: track, videoID: videoID, videoDuration: videoDuration)
         switch outcome {
         case .mapped(let map):
@@ -116,21 +119,62 @@ final class SongClipTiming {
         return nil
     }
 
-    /// Races incremental audio alignment (bridge PCM / system process tap) and
-    /// independent caption alignment in parallel so whichever locks first wins
-    /// immediately; falls back to Whisper when neither locks.
+    var canRefine: Bool {
+        songSound != nil || (listenToSystemAudio != nil && systemAudioPermission?() == true)
+    }
+
+    /// Optional one-window check after the site pairing is already in use.
+    /// Reading held bytes never seeks either player.
+    func refine(
+        _ map: SongClipMap, videoID: String, media: YouTubeMediaView,
+        snapshot: @MainActor () -> NowPlayingSnapshot?
+    ) async -> SongClipMap? {
+        guard media.hearsSound, media.isReady, let before = snapshot(), before.isPlaying,
+              before.isPositionKnown, !Task.isCancelled else { return nil }
+        let song: HeldSound
+        let rate: Double
+        if let songSound, holdsSongSound?(before) == true,
+           case .sound(let chunk) = await songSound(before, before.elapsed(at: Date()), 7) {
+            song = chunk
+            rate = 1
+        } else {
+            guard !Task.isCancelled, let listenToSystemAudio, systemAudioPermission?() == true,
+                  let window = await listenToSystemAudio(6), let after = snapshot(), after.isPlaying,
+                  after.isPositionKnown, abs(before.playbackRate - after.playbackRate) < 0.01 else { return nil }
+            let start = before.elapsed(at: window.beganAt)
+            guard abs(start - after.elapsed(at: window.beganAt)) <= 0.08 else { return nil }
+            song = HeldSound(start: start, sampleRate: window.sampleRate, samples: window.samples)
+            rate = before.playbackRate
+        }
+        let from = max(0, map.videoPosition(song: song.start) - 2)
+        guard !Task.isCancelled,
+              case .sound(let clip) = await media.sound(from: from, seconds: min(15, song.seconds * rate + 4)),
+              !Task.isCancelled else { return nil }
+        let refined = await Task.detached(priority: .utility) {
+            AudioClipAligner.refine(map, song: song, clip: clip, songPlaybackRate: rate)
+        }.value
+        guard !Task.isCancelled, let refined, let track = snapshot()?.track else { return nil }
+        maps.remember(.map(refined), videoID: videoID, track: track)
+        log.notice("Refined YouTube Music pairing from the clip's audio")
+        return refined
+    }
+
+    /// Captions guide playback while independent audio verification continues.
     func hear(
         track: Track, videoID: String, videoDuration: TimeInterval?,
         snapshot: @escaping @MainActor () -> NowPlayingSnapshot?,
         player: @escaping @MainActor () -> YouTubeMediaView?,
+        capturing: @escaping @MainActor (Bool) -> Void = { _ in },
         onLikely: @escaping @MainActor (SongClipMap) -> Void
     ) async -> (map: SongClipMap?, mayRetry: Bool) {
         let range = SongClip.possibleOffsets(songDuration: track.duration, videoDuration: videoDuration)
         let allowed = range ?? (-4...60)
 
         let raceOutcome = await ClipAlignmentEngine.race(
-            audio: { @Sendable in
-                await self.runAudioAlignment(
+            audio: { @MainActor in
+                capturing(true)
+                defer { capturing(false) }
+                return await self.runAudioAlignment(
                     track: track, videoID: videoID, videoDuration: videoDuration,
                     allowed: allowed, snapshot: snapshot, player: player, onLikely: onLikely
                 )
@@ -140,7 +184,8 @@ final class SongClipTiming {
                     track: track, videoID: videoID, videoDuration: videoDuration,
                     allowed: allowed, player: player
                 )
-            }
+            },
+            onLikely: { @MainActor map in onLikely(map) }
         )
         guard !Task.isCancelled else { return (nil, true) }
 
@@ -179,12 +224,8 @@ final class SongClipTiming {
             log.notice("The song falls \(String(format: "%+.1f", map.offset ?? 0)) s into its clip (\(shift.lines) lines and \(shift.words) words agree)")
             return (map, false)
         case .cannotTell(let reason):
-            // Only record permanent incompatibility when Whisper actually read
-            // the clip without matching AND there were no transient audio errors.
+            // A transcript mismatch alone cannot establish incompatible recordings.
             let said = reason.contains("did not say")
-            if said && !transientAudioFailure {
-                maps.rememberIncompatible(videoID: videoID, track: track)
-            }
             if !Task.isCancelled { log.info("Where the song falls in its clip could not be heard (\(reason))") }
             return (nil, !said || transientAudioFailure)
         }
@@ -275,7 +316,7 @@ final class SongClipTiming {
             map = offsetMap(offset, songDuration: track.duration, videoDuration: videoDuration)
         }
         log.notice("Aligned clip to song via captions: \(String(format: "%+.2f", offset)) s (\(match.lines) lines, \(match.words) words)")
-        return map
+        return map.provisional
     }
 
     private func waitForReadyPlayer(
@@ -300,13 +341,9 @@ final class SongClipTiming {
     private func waitForSyncedLyrics(track: Track, patience: TimeInterval) async -> [LyricLine] {
         let waitUntil = Date().addingTimeInterval(patience)
         while Date() < waitUntil, !Task.isCancelled {
-            if let synced = lyrics.lyrics, let query = lyrics.query,
-               TrackMatching.coreTitle(query.title) == TrackMatching.coreTitle(track.title),
-               synced.lines.count >= LyricShiftEstimator.minimumLines {
-                let shift = lyrics.songOffset
-                return shift == 0 ? synced.lines : synced.lines.map {
-                    LyricLine(start: max(0, $0.start - shift), end: $0.end.map { max(0, $0 - shift) }, text: $0.text, words: $0.words)
-                }
+            if let synced = lyrics.lyrics, let query = lyrics.query {
+                let lines = SongClip.alignmentLines(synced, query: query, authority: lyrics.timingAuthority, track: track)
+                if lines.count >= LyricShiftEstimator.minimumLines { return lines }
             }
             if !settings.lyrics.enabled { return [] }
             if let query = lyrics.query, TrackMatching.coreTitle(query.title) == TrackMatching.coreTitle(track.title),

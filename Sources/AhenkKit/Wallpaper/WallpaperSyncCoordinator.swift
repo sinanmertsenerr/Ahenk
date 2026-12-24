@@ -17,6 +17,7 @@ public struct WallpaperSyncCoordinator: Sendable {
         public var stableTrackID: String
         public var recordingID: String?
         public var songKey: String
+        public var duration: TimeInterval
 
         public init(
             generation: UInt64,
@@ -24,7 +25,7 @@ public struct WallpaperSyncCoordinator: Sendable {
             playerID: PlayerID,
             stableTrackID: String,
             recordingID: String?,
-            songKey: String
+            songKey: String, duration: TimeInterval = 0
         ) {
             self.generation = generation
             self.source = source
@@ -32,6 +33,7 @@ public struct WallpaperSyncCoordinator: Sendable {
             self.stableTrackID = stableTrackID
             self.recordingID = recordingID
             self.songKey = songKey
+            self.duration = duration
         }
 
         public static func from(snapshot: NowPlayingSnapshot, generation: UInt64) -> TrackSession {
@@ -42,7 +44,7 @@ public struct WallpaperSyncCoordinator: Sendable {
                 playerID: PlayerID(snapshot: snapshot),
                 stableTrackID: track.id.hasPrefix("meta:") ? "" : track.id,
                 recordingID: SongClip.recordingID(track),
-                songKey: WallpaperSongStore.songKey(title: track.title, artist: track.artist)
+                songKey: WallpaperSongStore.songKey(title: track.title, artist: track.artist), duration: track.duration
             )
         }
 
@@ -52,9 +54,11 @@ public struct WallpaperSyncCoordinator: Sendable {
             let track = snapshot.track
             guard track.source == source,
                   PlayerID(snapshot: snapshot) == playerID,
+                  duration <= 0 || track.duration <= 0 || abs(duration - track.duration) <= 3,
                   WallpaperSongStore.songKey(title: track.title, artist: track.artist) == songKey
             else { return false }
-            if !stableTrackID.isEmpty, !track.id.hasPrefix("meta:"), track.id != stableTrackID {
+            if !stableTrackID.isEmpty, !track.id.hasPrefix("meta:"), track.id != stableTrackID,
+               recordingID == nil || recordingID != SongClip.recordingID(track) {
                 return false
             }
             if let recordingID, let liveRecording = SongClip.recordingID(track), liveRecording != recordingID {
@@ -166,6 +170,7 @@ public struct WallpaperSyncCoordinator: Sendable {
     }
 
     /// Bounded presentation deadline for hiding `.pending` unverified clips behind artwork.
+    public static let provisionalGrace: TimeInterval = 2.5
     public static let defaultDelayedRevealDeadline: TimeInterval = 12
     public static let maxPairingRetries = 3
     public static let maxHearingRetries = 3
@@ -208,16 +213,46 @@ public struct WallpaperSyncCoordinator: Sendable {
         return generation
     }
 
-    /// Updates `session` metadata if the snapshot still belongs to the same track
-    /// (for example when a `meta:` ID or non-breaking field refines), or returns
-    /// `true` if the track/player/recording actually changed and callers must
-    /// invalidate outgoing sync immediately.
-    public func trackChanged(comparedTo snapshot: NowPlayingSnapshot?) -> Bool {
-        switch (session, snapshot) {
-        case (nil, nil): return false
-        case (nil, .some), (.some, nil): return true
-        case (let active?, let live?): return !active.matches(live)
+    /// A bridge may identify a tab only after MediaRemote announces the
+    /// song. Never merge two known tabs, distinct recordings or editions.
+    private func enrichedSession(_ snapshot: NowPlayingSnapshot) -> TrackSession? {
+        guard let active = session else { return nil }
+        var next = TrackSession.from(snapshot: snapshot, generation: generation)
+        let youtube: Set<MusicSource> = [.youtube, .youtubeMusic]
+        let handoff = (active.playerID.instance == nil) != (next.playerID.instance == nil)
+        guard active.source == next.source || (handoff && youtube.contains(active.source) && youtube.contains(next.source)),
+              active.playerID == next.playerID || (handoff && next.source.isBrowserBased),
+              active.duration <= 0 || next.duration <= 0 || abs(active.duration - next.duration) <= 3 else { return nil }
+        if let old = active.recordingID, let new = next.recordingID {
+            guard old == new else { return nil }
+        } else if !active.stableTrackID.isEmpty, !next.stableTrackID.isEmpty,
+                  active.stableTrackID != next.stableTrackID {
+            return nil
         }
+        if active.songKey != next.songKey {
+            let old = active.songKey.components(separatedBy: "|")
+            let new = next.songKey.components(separatedBy: "|")
+            guard old.count == 2, new.count == 2, !old[1].isEmpty, old[1] == new[1],
+                  old[0].isEmpty || new[0].isEmpty || new[0].hasPrefix(old[0] + " ")
+                    || old[0].hasPrefix(new[0] + " ")
+                    || (active.recordingID != nil && active.recordingID == next.recordingID) else { return nil }
+        }
+        if next.stableTrackID.isEmpty { next.stableTrackID = active.stableTrackID }
+        if next.recordingID == nil { next.recordingID = active.recordingID }
+        if next.duration <= 0 { next.duration = active.duration }
+        return next
+    }
+
+    public func trackChanged(comparedTo snapshot: NowPlayingSnapshot?) -> Bool {
+        guard let snapshot else { return session != nil }
+        return enrichedSession(snapshot) == nil
+    }
+
+    /// Preserve in-flight lookups, player ownership, retries and reveal deadlines.
+    public mutating func updateSession(snapshot: NowPlayingSnapshot) -> Bool {
+        guard let next = enrichedSession(snapshot) else { return false }
+        session = next
+        return true
     }
 
     private mutating func resetPerSessionState() {
@@ -446,7 +481,8 @@ public struct WallpaperSyncCoordinator: Sendable {
         guess: SongClipMap?,
         isManualPick: Bool,
         now: Date,
-        deadline: TimeInterval = defaultDelayedRevealDeadline
+        deadline: TimeInterval = defaultDelayedRevealDeadline,
+        provisionalDeadline: TimeInterval = provisionalGrace
     ) -> (delayed: Bool, wakeAt: Date?) {
         guard !isManualPick else {
             delayedRevealStarted.removeValue(forKey: candidateID)
@@ -465,7 +501,11 @@ public struct WallpaperSyncCoordinator: Sendable {
             delayedRevealStarted[candidateID] = now
             return now
         }()
-        let expireAt = started.addingTimeInterval(max(0, deadline))
+        // Keep the original duration-based budget even if a provisional
+        // caption estimate replaces a large-gap guess (or vice versa).
+        let confidence = guess?.confidence ?? active?.confidence
+        let grace = confidence == .provisional ? min(deadline, provisionalDeadline) : deadline
+        let expireAt = started.addingTimeInterval(max(0, grace))
         if now >= expireAt {
             return (false, nil)
         }
@@ -483,12 +523,13 @@ public struct WallpaperSyncCoordinator: Sendable {
         guess: SongClipMap?,
         isManualPick: Bool,
         now: Date,
-        deadline: TimeInterval = defaultDelayedRevealDeadline
+        deadline: TimeInterval = defaultDelayedRevealDeadline,
+        provisionalDeadline: TimeInterval = provisionalGrace
     ) -> (visible: WallpaperCandidate?, preload: WallpaperCandidate?, wakeAt: Date?) {
         guard let choice else { return (nil, nil, nil) }
         let reveal = needsDelayedReveal(
             candidateID: choice.id, map: map, guess: guess,
-            isManualPick: isManualPick, now: now, deadline: deadline
+            isManualPick: isManualPick, now: now, deadline: deadline, provisionalDeadline: provisionalDeadline
         )
         guard reveal.delayed else {
             return (choice, nil, nil)

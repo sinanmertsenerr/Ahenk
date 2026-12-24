@@ -68,6 +68,26 @@ public enum AudioClipAligner {
     static let likelyRatio = 1.15
     static let likelySplitDisagreement: TimeInterval = 0.15
 
+    /// Check a single uninterrupted stretch of a site pairing. Search only
+    /// the two seconds either side of its local offset. Never replace a cut
+    /// map with the one offset measured from this window.
+    public static func refine(
+        _ map: SongClipMap, song: HeldSound, clip: HeldSound, songPlaybackRate: Double = 1
+    ) -> SongClipMap? {
+        guard map.isVerified, (4_000...384_000).contains(song.sampleRate),
+              (4_000...384_000).contains(clip.sampleRate), (0.25...4).contains(songPlaybackRate),
+              map.segments.contains(where: {
+                  song.start >= $0.song && song.start + song.seconds * songPlaybackRate <= $0.song + $0.duration
+              }) else { return nil }
+        let expected = map.videoPosition(song: song.start) - song.start
+        let samples = ClipSampleBuffer.resample(song.samples, from: song.sampleRate, to: clip.sampleRate)
+        guard let match = align(
+            songSamples: samples, songStart: song.start, clipSamples: clip.samples, clipStart: clip.start,
+            sampleRate: clip.sampleRate, allowedOffsets: (expected - 2)...(expected + 2), songPlaybackRate: songPlaybackRate
+        ), match.isConfident, match.splitDisagreement <= confidentSplitDisagreement else { return nil }
+        return map.shifted(by: match.offset - expected)
+    }
+
     /// Aligns clip mono PCM (`clipSamples` starting at `clipStart`) against song mono PCM
     /// (`songSamples` starting at `songStart`), searching lags where `videoTime - songTime`
     /// lies inside `allowedOffsets`. Retry with longer buffers if the initial

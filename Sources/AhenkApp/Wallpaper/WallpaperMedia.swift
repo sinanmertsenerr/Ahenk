@@ -122,7 +122,11 @@ class WallpaperMediaView: NSView {
 final class SharedVideoPlayer {
     let candidateID: String
     let player: AVQueuePlayer
-    var loops = true
+    private var playback: VideoSync.NativePlayback
+    var loops: Bool {
+        get { playback.loops }
+        set { playback.loops = newValue }
+    }
     var onFailure: ((WallpaperMediaFailure) -> Void)?
     /// Views showing it; released when the last one goes.
     var users = 0
@@ -133,7 +137,8 @@ final class SharedVideoPlayer {
     private var failedObserver: NSObjectProtocol?
     private let isFile: Bool
 
-    init(candidate: WallpaperCandidate, url: URL, plan: WallpaperPowerPlan) {
+    init(candidate: WallpaperCandidate, url: URL, plan: WallpaperPowerPlan, loops: Bool = true) {
+        playback = VideoSync.NativePlayback(loops: loops)
         candidateID = candidate.id
         isFile = url.isFileURL
         let asset = AVURLAsset(url: url)
@@ -149,7 +154,7 @@ final class SharedVideoPlayer {
         player.automaticallyWaitsToMinimizeStalling = false
         item.preferredForwardBufferDuration = 4
         apply(plan)
-        if isFile {
+        if isFile && loops && candidate.kind != .songVideo {
             // Seamless loops for files on this Mac.
             looper = AVPlayerLooper(player: player, templateItem: item)
         } else {
@@ -179,7 +184,8 @@ final class SharedVideoPlayer {
     }
 
     func setPlaying(_ playing: Bool) {
-        if playing {
+        playback.wantsPlaying = playing
+        if playback.shouldPlay {
             if player.rate == 0 { player.play() }
         } else if player.rate != 0 {
             player.pause()
@@ -188,7 +194,11 @@ final class SharedVideoPlayer {
 
     func seek(to seconds: TimeInterval) {
         let time = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
-        player.seek(to: time, toleranceBefore: .zero, toleranceAfter: CMTime(seconds: 0.2, preferredTimescale: 600))
+        let held = playback.holdingEnd
+        playback.didSeek()
+        let tolerance = loops ? CMTime(seconds: 0.2, preferredTimescale: 600) : .zero
+        player.seek(to: time, toleranceBefore: .zero, toleranceAfter: tolerance)
+        if held, playback.shouldPlay { player.play() }
     }
 
     var currentTime: TimeInterval? {
@@ -223,11 +233,16 @@ final class SharedVideoPlayer {
     }
 
     private func reachedEnd() {
-        // A following video goes round as well: its last frame would
-        // otherwise stand still until the next song.
+        guard playback.reachedEnd() else {
+            player.pause()
+            return
+        }
         player.seek(to: .zero) { [weak self] finished in
             guard finished else { return }
-            Task { @MainActor in self?.player.play() }
+            Task { @MainActor in
+                guard let self, self.playback.shouldPlay, self.loops else { return }
+                self.player.play()
+            }
         }
     }
 }

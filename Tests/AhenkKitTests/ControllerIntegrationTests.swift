@@ -389,14 +389,231 @@ struct ControllerIntegrationTests {
         )
         #expect(atDeadline.visible?.id == video.id && atDeadline.preload == nil)
 
-        // Close-length `.provisional` clips (`needsDelayedReveal == false`) reveal immediately without hiding behind artwork.
+        // Close-length guesses get a shorter grace, explicitly configurable.
         let closeGuess = SongClip.guess(songDuration: 186, videoDuration: 188)
-        #expect(closeGuess?.confidence == .provisional && closeGuess?.needsDelayedReveal == false)
-        let immediate = deadlineCoord.presentationTarget(
+        #expect(closeGuess?.confidence == .provisional && closeGuess?.needsDelayedReveal == true)
+        let waiting = deadlineCoord.presentationTarget(
             choice: video, ordered: ordered, allowsVideo: true,
-            map: nil, guess: closeGuess, isManualPick: false, now: t0, deadline: 12
+            map: nil, guess: closeGuess, isManualPick: false, now: t0, provisionalDeadline: 2
         )
-        #expect(immediate.visible?.id == video.id && immediate.preload == nil)
+        #expect(waiting.visible == .artwork && waiting.preload == video && waiting.wakeAt == t0 + 2)
+    }
+
+    @Test("Low Life retains one lookup through metadata enrichment and cues the verified intro")
+    func lowLife() throws {
+        var coordinator = WallpaperSyncCoordinator()
+        let video = WallpaperCandidate.youtube(
+            YouTubeVideo(id: "ahenkVid001", title: "Low Life", channel: "Future", duration: 314), kind: .songVideo
+        )
+        let initial = snapshot(id: "meta:1", instance: nil, title: "Low Life", artist: "Future", duration: 0)
+        let generation = coordinator.beginSession(snapshot: initial)
+        #expect(coordinator.beginPairing(candidateID: video.id, isRetry: false) == true)
+        #expect(coordinator.beginEmbedCheck(candidateID: video.id) == true)
+        let url = "https://music.youtube.com/watch?v=ahenkSng001"
+        let updates = [
+            snapshot(id: "meta:2", instance: nil, title: "Low Life", artist: "Future", duration: 312),
+            snapshot(id: url, instance: nil, title: "Low Life", artist: "Future", duration: 313),
+            snapshot(id: url, title: "Low Life", artist: "Future", duration: 313),
+            snapshot(id: url, title: "Low Life", artist: "Future & The Weeknd", duration: 314)
+        ]
+        let guess = SongClip.guess(songDuration: 313, videoDuration: 314)
+        for (index, update) in updates.enumerated() {
+            #expect(coordinator.updateSession(snapshot: update) == true)
+            #expect(coordinator.session?.matches(update) == true && coordinator.generation == generation)
+            let plan = coordinator.presentationTarget(
+                choice: video, ordered: [video, .artwork], allowsVideo: true, map: nil, guess: guess,
+                isManualPick: false, now: t0 + Double(index) * 0.25
+            )
+            #expect(plan.visible == .artwork && plan.preload == video && plan.wakeAt == t0 + 2.5)
+        }
+        #expect(coordinator.embedChecking.contains(video.id))
+        #expect(coordinator.pairingState[video.id] == .inFlight(retryQueued: false))
+        let map = SongClipMap(offset: 1.02)
+        #expect(coordinator.finishPairing(candidateID: video.id, generation: generation, outcome: .mapped(map)).accepted)
+        let plan = coordinator.presentationTarget(
+            choice: video, ordered: [video, .artwork], allowsVideo: true, map: map, guess: guess,
+            isManualPick: false, now: t0 + 1.3
+        )
+        #expect(plan.visible == video && plan.preload == nil)
+        let target = map.videoPosition(song: 11.3)
+        #expect(abs(target - 12.32) < 0.001)
+        var prime = VideoSync.Priming()
+        #expect(prime.step(at: 0, frame: frame(11.3), target: target, rate: 1, source: .bridge) == .cue(target + 1))
+        #expect(prime.step(at: 0.25, frame: frame(target + 1), target: target + 0.25, rate: 1, source: .bridge) == .pause)
+        #expect(prime.step(at: 0.9, frame: frame(target + 1, paused: true), target: target + 0.9, rate: 1, source: .bridge) == .wait)
+        #expect(prime.step(at: 0.96, frame: frame(target + 1, paused: true), target: target + 0.96, rate: 1, source: .bridge) == .play)
+        for t in [1.01, 1.09, 1.15] {
+            let step = prime.step(at: t, frame: frame(target + t, count: Int(t * 100)), target: target + t, rate: 1, source: .bridge)
+            #expect(step == (t < 1.15 ? .wait : .finish(.locked(errorMs: 0))))
+        }
+        #expect(prime.playStartLead < 0.05)
+        #expect(coordinator.updateSession(snapshot: snapshot(id: url, instance: "other", title: "Low Life", artist: "Future", duration: 314)) == false)
+        #expect(coordinator.updateSession(snapshot: snapshot(id: url, title: "Low Life", artist: "Future", duration: 330)) == false)
+    }
+
+    private func frame(_ time: Double, count: Int = 1, paused: Bool = false, seeking: Bool = false) -> YouTubeEmbed.Frame {
+        YouTubeEmbed.Frame(status: [
+            "time": time, "at": t0.timeIntervalSince1970 * 1000, "rate": 1.0, "readyState": 4,
+            "paused": paused, "seeking": seeking, "serial": 1, "bufferedAhead": 2.0, "presented": count
+        ], now: t0)!
+    }
+
+    @Test("Prime timeout requires fresh advancing frames and a small residual")
+    func primeDeadline() {
+        func result(_ error: Double, frozen: Bool = false, buffering: Bool = false, seeking: Bool = false) -> VideoSync.Priming.Step {
+            var prime = VideoSync.Priming()
+            var step = VideoSync.Priming.Step.wait
+            for (i, t) in [0.0, 0.3, 3.8, 3.9, 4].enumerated() {
+                step = prime.step(at: t, frame: frame(20 + t + error, count: frozen ? 1 : i, seeking: seeking && t == 4),
+                                  target: 20 + t, rate: 1, source: .bridge, buffering: buffering && t == 4, canSeek: false)
+            }
+            return step
+        }
+        #expect(result(-0.2) == .finish(.locked(errorMs: -200)))
+        #expect(result(-0.251) == .finish(.retryable))
+        #expect(result(-5.465) == .finish(.retryable))
+        #expect(result(0, frozen: true) == .finish(.retryable))
+        #expect(result(0, buffering: true) == .finish(.retryable))
+        #expect(result(0, seeking: true) == .finish(.retryable))
+        var prime = VideoSync.Priming()
+        #expect(prime.step(at: 4, frame: nil, target: 2, rate: 1, source: .bridge) == .finish(.unavailable))
+    }
+
+    @Test("Frozen video mediaTime is never mistaken for advancing frames even when JS wall-clock and IPC age advance")
+    func frozenVideoClockNeverLocks() throws {
+        func frozenFrame(
+            at elapsed: Double, mediaTime: Double = 20.0, ipcAge: Double,
+            presented: Any = NSNull(), paused: Bool = false
+        ) throws -> YouTubeEmbed.Frame {
+            let now = t0.addingTimeInterval(elapsed)
+            let stampMs = (now.timeIntervalSince1970 - ipcAge) * 1000
+            return try #require(YouTubeEmbed.Frame(status: [
+                "time": mediaTime, "at": stampMs, "rate": 1.0, "readyState": 4,
+                "paused": paused, "seeking": false, "serial": 1, "bufferedAhead": 2.0,
+                "presented": presented,
+            ], now: now))
+        }
+
+        // Case 1: mediaTime stays frozen at 20.0 while JS Date.now() and IPC age grow so
+        // extrapolated `frame.time` rises from 20.01 to 20.13 (no requestVideoFrameCallback).
+        var noRVFC = VideoSync.Priming()
+        var lastStep = VideoSync.Priming.Step.wait
+        for step in 0...40 {
+            let elapsed = Double(step) * 0.1
+            let ipcAge = 0.01 + Double(step % 4) * 0.04 // extrapolated time: 20.01, 20.05, 20.09, 20.13
+            let f = try frozenFrame(at: elapsed, mediaTime: 20.0, ipcAge: ipcAge, presented: NSNull())
+            #expect(f.mediaTime == 20.0)
+            #expect(f.time > 20.0)
+            lastStep = noRVFC.step(at: elapsed, frame: f, target: f.time, rate: 1, source: .bridge, canSeek: false)
+            if case .finish(.locked) = lastStep {
+                Issue.record("frozen mediaTime must never lock (elapsed=\(elapsed), frame.time=\(f.time))")
+                return
+            }
+        }
+        #expect(lastStep == .finish(.retryable))
+
+        // Case 2: Even if `presented` increments while `mediaTime` stays frozen after release from `.holding`,
+        // `playStartLead` is not corrupted by IPC age and lock verification refuses to lock.
+        var afterRelease = VideoSync.Priming(playStartLead: 0.05)
+        let f0 = try frozenFrame(at: 0.0, mediaTime: 10.0, ipcAge: 0.0)
+        #expect(afterRelease.step(at: 0.0, frame: f0, target: 20.0, rate: 1, source: .bridge) == .cue(21.0))
+        let fCue = try frozenFrame(at: 0.25, mediaTime: 21.0, ipcAge: 0.0, presented: 1)
+        #expect(afterRelease.step(at: 0.25, frame: fCue, target: 20.25, rate: 1, source: .bridge) == .pause)
+        let fRelease = try frozenFrame(at: 0.96, mediaTime: 21.0, ipcAge: 0.0, presented: 1, paused: true)
+        #expect(afterRelease.step(at: 0.96, frame: fRelease, target: 20.96, rate: 1, source: .bridge) == .play)
+
+        var postReleaseStep = VideoSync.Priming.Step.wait
+        for step in 1...31 {
+            let elapsed = 0.96 + Double(step) * 0.1
+            let ipcAge = 0.02 + Double(step % 3) * 0.04
+            let f = try frozenFrame(at: elapsed, mediaTime: 21.0, ipcAge: ipcAge, presented: 1 + step, paused: false)
+            postReleaseStep = afterRelease.step(at: elapsed, frame: f, target: f.time, rate: 1, source: .bridge, canSeek: false)
+            if case .finish(.locked) = postReleaseStep {
+                Issue.record("frozen mediaTime after release must never lock")
+                return
+            }
+        }
+        #expect(afterRelease.playStartLead == 0.05, "frozen mediaTime with IPC age must not alter playStartLead")
+        #expect(postReleaseStep == .finish(.retryable))
+    }
+
+    @Test("SongClipMap arriving mid-cue updates target cleanly and never locks onto stale pre-map target")
+    func songClipMapMidCueUpdatesTargetCleanly() throws {
+        // 1. Map with +44.46 s intro arrives while `.holding` on the pre-map guess (offset 0):
+        //    re-cues immediately to the new map target and locks accurately without releasing stale cue.
+        var forwardPrime = VideoSync.Priming()
+        let songStart = 10.0
+        #expect(forwardPrime.step(at: 0.0, frame: frame(0.0, count: 1), target: songStart, rate: 1, source: .bridge) == .cue(11.0))
+        #expect(forwardPrime.step(at: 0.25, frame: frame(11.0, count: 2), target: songStart + 0.25, rate: 1, source: .bridge) == .pause)
+        #expect(forwardPrime.step(at: 0.50, frame: frame(11.0, count: 2, paused: true), target: songStart + 0.50, rate: 1, source: .bridge) == .wait)
+
+        // Verified map arrives at t = 0.60 with +44.46 s intro offset!
+        let introMap = SongClipMap(offset: 44.46, sharedSeconds: 106)
+        let newTarget060 = introMap.videoPosition(song: songStart + 0.60)
+        guard case .cue(let newCuePos) = forwardPrime.step(
+            at: 0.60, frame: frame(11.0, count: 2, paused: true), target: newTarget060, rate: 1, source: .bridge
+        ) else {
+            Issue.record("expected immediate re-cue when +44.46 s map arrives during .holding")
+            return
+        }
+        #expect(abs(newCuePos - (newTarget060 + 1.0)) < 0.001)
+        #expect(forwardPrime.step(at: 0.85, frame: frame(newCuePos, count: 3), target: introMap.videoPosition(song: songStart + 0.85), rate: 1, source: .bridge) == .pause)
+        #expect(forwardPrime.step(at: 1.56, frame: frame(newCuePos, count: 3, paused: true), target: introMap.videoPosition(song: songStart + 1.56), rate: 1, source: .bridge) == .play)
+        for (idx, t) in [1.61, 1.69, 1.75].enumerated() {
+            let pos = introMap.videoPosition(song: songStart + t)
+            let step = forwardPrime.step(at: t, frame: frame(pos, count: 4 + idx), target: pos, rate: 1, source: .bridge)
+            #expect(step == (t < 1.75 ? .wait : .finish(.locked(errorMs: 0))))
+        }
+
+        // 2. Map shifting target BACKWARD by -6 s arrives during `.holding`:
+        //    re-cues immediately instead of stalling paused until the 4 s deadline.
+        var backwardPrime = VideoSync.Priming()
+        #expect(backwardPrime.step(at: 0.0, frame: frame(0.0, count: 1), target: 30.0, rate: 1, source: .bridge) == .cue(31.0))
+        #expect(backwardPrime.step(at: 0.25, frame: frame(31.0, count: 2), target: 30.25, rate: 1, source: .bridge) == .pause)
+        let backwardMap = SongClipMap(offset: -6.0, sharedSeconds: 150)
+        let backTarget = backwardMap.videoPosition(song: 30.50) // 24.50 (6.5 s behind held frame 31.0)
+        guard case .cue(let backCue) = backwardPrime.step(
+            at: 0.50, frame: frame(31.0, count: 2, paused: true), target: backTarget, rate: 1, source: .bridge
+        ) else {
+            Issue.record("expected immediate re-cue when negative-offset map arrives during .holding")
+            return
+        }
+        #expect(abs(backCue - (backTarget + 1.0)) < 0.001)
+
+        // 3. Map arriving during `.following` verification wipes tightSince and never locks onto stale pre-map target.
+        var followingPrime = VideoSync.Priming()
+        #expect(followingPrime.step(at: 0.0, frame: frame(20.0, count: 1), target: 20.0, rate: 1, source: .bridge, canSeek: false) == .wait)
+        #expect(followingPrime.step(at: 0.08, frame: frame(20.08, count: 2), target: 20.08, rate: 1, source: .bridge, canSeek: false) == .wait)
+        // At t = 0.14 (which WOULD have locked on the stale target 20.14!), +10 s map arrives -> must re-cue, never lock!
+        let midFollowMap = SongClipMap(offset: 10.0, sharedSeconds: 180)
+        let mapStep = followingPrime.step(
+            at: 0.14, frame: frame(20.14, count: 3), target: midFollowMap.videoPosition(song: 20.14),
+            rate: 1, source: .bridge, canSeek: true
+        )
+        #expect(mapStep == .cue(31.14))
+    }
+
+    @Test("Keyframe undershoots have bounded forward compensation then hidden slew")
+    func compensatedCue() {
+        var prime = VideoSync.Priming()
+        for i in 0...3 {
+            let t = Double(i) * 0.5
+            let step = prime.step(at: t, frame: frame(19 + t), target: 20 + t, rate: 1, source: .bridge)
+            if i == 3 { #expect(step == .rate(1.35)) }
+            else if case .cue(let cue) = step { #expect(cue >= 21 + t && cue <= 22.5 + t) }
+            else { Issue.record("expected compensated cue") }
+        }
+    }
+
+    @Test("Audible delay precedes segment selection at non-unit speed")
+    func audibleClock() throws {
+        let song = snapshot(id: "meta:1", title: "A", elapsed: 10.1, rate: 1.5)
+        let map = try #require(SongClipMap(segments: [
+            .init(video: 0, song: 0, duration: 10), .init(video: 20, song: 10, duration: 10)
+        ]))
+        let audible = VideoSync.audibleSong(song, at: t0, delay: 0.2)
+        #expect(abs(map.videoPosition(song: audible) - 9.8) < 0.001)
+        #expect(VideoSync.audibleSong(song, at: t0, delay: 12) == 0)
     }
 
     // MARK: - 5. Late `.clip` capability / reconnect bounded retry & hearing retry
@@ -682,35 +899,27 @@ struct ControllerIntegrationTests {
         #expect(abs(match.offset - trueOffset) < 0.08)
     }
 
-    @Test("Caption alignment completes independently and wins immediately without blocking behind slow audio")
-    func captionWinsImmediatelyOverSlowAudio() async {
-        let audioCancelled = OSAllocatedUnfairLock(initialState: false)
-        let audioFinishedNormally = OSAllocatedUnfairLock(initialState: false)
-        let started = ContinuousClock.now
-        let captionMap = SongClipMap(offset: 44.46, sharedSeconds: 106, confidence: .verified)
-
+    @Test("Caption guidance remains provisional and never cancels acoustic verification")
+    func provisionalCaptions() async {
+        let captionMap = SongClipMap(offset: 44.46, sharedSeconds: 106)
+        let verified = SongClipMap(offset: 44.61, sharedSeconds: 106)
+        let (stream, continuation) = AsyncStream<SongClipMap>.makeStream()
         let outcome = await ClipAlignmentEngine.race(
             audio: {
-                do {
-                    try await Task.sleep(for: .seconds(60))
-                } catch {
-                    audioCancelled.withLock { $0 = true }
-                    return ClipAlignmentEngine.AudioRunResult(transientFailure: true)
+                for await map in stream {
+                    #expect(map == captionMap.provisional)
+                    #expect(!Task.isCancelled)
+                    return ClipAlignmentEngine.AudioRunResult(map: verified)
                 }
-                audioFinishedNormally.withLock { $0 = true }
-                return ClipAlignmentEngine.AudioRunResult()
+                return ClipAlignmentEngine.AudioRunResult(transientFailure: true)
             },
-            captions: {
-                await Task.yield()
-                return captionMap
+            captions: { captionMap },
+            onLikely: { map in
+                continuation.yield(map)
+                continuation.finish()
             }
         )
-
-        let elapsed = started.duration(to: .now)
-        #expect(outcome == .matched(captionMap, source: .captions))
-        #expect(!audioFinishedNormally.withLock { $0 }, "caption match must win without waiting for slow audio capture")
-        #expect(audioCancelled.withLock { $0 }, "slow audio task must be cancelled once captions win")
-        #expect(elapsed < .seconds(30), "caption match must not block on the 60 s audio branch")
+        #expect(outcome == .matched(verified, source: .audio))
 
         // When captions return nil quickly, race continues waiting for audio and returns audio's match.
         let audioMap = SongClipMap(offset: 12.25, sharedSeconds: 180, confidence: .verified)

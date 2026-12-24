@@ -311,12 +311,12 @@ public enum ClipAlignmentEngine {
         case noMatch(playerGone: Bool, transientFailure: Bool)
     }
 
-    /// Runs audio alignment and caption alignment concurrently; whichever
-    /// produces a confident `SongClipMap` first wins immediately and cancels
-    /// the other (captions are never blocked behind slow audio capture).
+    /// Publish word matches as soon as they arrive. Only independent sound
+    /// can win the race and cancel the other branch.
     public static func race(
         audio: @Sendable @escaping () async -> AudioRunResult,
-        captions: @Sendable @escaping () async -> SongClipMap?
+        captions: @Sendable @escaping () async -> SongClipMap?,
+        onLikely: @Sendable (SongClipMap) async -> Void = { _ in }
     ) async -> RaceOutcome {
         enum Branch: Sendable {
             case audio(AudioRunResult)
@@ -346,10 +346,7 @@ public enum ClipAlignmentEngine {
                         return .noMatch(playerGone: false, transientFailure: result.transientFailure)
                     }
                 case .captions(let map):
-                    if let map {
-                        group.cancelAll()
-                        return .matched(map, source: .captions)
-                    }
+                    if let map, !Task.isCancelled { await onLikely(map.provisional) }
                     captionsDone = true
                     if let result = audioResult {
                         return .noMatch(playerGone: result.playerGone, transientFailure: result.transientFailure)
