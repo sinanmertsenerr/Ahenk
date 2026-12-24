@@ -89,7 +89,8 @@ final class SongClipTiming {
     ) async -> ClipPairingOutcome {
         guard let bridge else { return .transient(.disconnected) }
         let started = Date()
-        let result = await bridge.clipResult(ofVideo: videoID)
+        let expectedSongID = SongClip.recordingID(liveTrack() ?? track)
+        let result = await bridge.clipResult(ofVideo: videoID, expectedSongID: expectedSongID)
         guard !Task.isCancelled else { return .transient(.timedOut) }
         let track = liveTrack() ?? track
         let outcome = ClipPairingOutcome.resolve(result, track: track, videoID: videoID, videoDuration: videoDuration)

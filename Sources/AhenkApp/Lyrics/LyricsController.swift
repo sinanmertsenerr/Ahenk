@@ -291,6 +291,13 @@ final class LyricsController {
         apply(response, choice: nil, for: query, origin: .playingSource)
     }
 
+    /// Called when the browser bridge gains `.clip` capability or reconnects:
+    /// maps album catalog lyrics onto an active music video without reloading.
+    func clipBridgeBecameAvailable() {
+        guard isStarted, phase == .synced, !mappedToVideo, clipTask == nil else { return }
+        timeWithVideo()
+    }
+
     /// Prefer the site's exact edit map. The provider's original lyrics
     /// stay in the cache, so a replay can never apply the intro twice.
     private func timeWithVideo() {

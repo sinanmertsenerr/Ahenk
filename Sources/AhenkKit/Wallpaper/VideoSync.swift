@@ -321,8 +321,8 @@ public enum VideoSync {
     }
 
     public static func audibleSong(_ snapshot: NowPlayingSnapshot, at now: Date, delay: TimeInterval) -> TimeInterval {
-        let rate = snapshot.playbackRate
-        return max(0, snapshot.elapsed(at: now) - max(0, delay) * (rate.isFinite && rate > 0 ? rate : 0))
+        guard snapshot.isPlaying else { return snapshot.elapsed(at: now) }
+        return AudibleClock.position(for: snapshot, at: now, effectsDelay: delay, outputLatency: 0)
     }
 
     /// Refreshes can be closer together than a timer tick. Repeated

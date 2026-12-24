@@ -53,6 +53,7 @@ final class AppEnvironment {
         )
         controller.onOpenSettings = { [weak self] in self?.showSettings(.lyrics) }
         controller.siteLyrics = services.siteLyrics
+        controller.clipBridge = services.browserPlayback as? BridgePlaybackRouter
         return controller
     }()
     /// The sound effects, wherever the followed player's sound can be reached.
@@ -104,10 +105,15 @@ final class AppEnvironment {
             settings: settings, nowPlaying: nowPlaying, power: power, demo: demo, lookups: lookups,
             songOverride: demo == nil ? nil : options.wallpaperSong,
             forcedKind: options.wallpaperSource.flatMap(WallpaperCandidate.Kind.init(rawValue:)),
-            clipTiming: demo == nil && !services.isDemo ? makeClipTiming() : nil
+            clipTiming: demo == nil && !services.isDemo ? makeClipTiming() : nil,
+            audibleDelay: { [weak self] in
+                guard let self else { return 0 }
+                return self.effects.soundDelay + self.audio.outputLatencySeconds
+            }
         )
-        services.onClipBridgeAvailable = { [weak controller] in
+        services.onClipBridgeAvailable = { [weak self, weak controller] in
             controller?.clipBridgeBecameAvailable()
+            self?.lyrics.clipBridgeBecameAvailable()
         }
         return controller
     }()
